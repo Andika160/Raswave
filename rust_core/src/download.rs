@@ -41,7 +41,7 @@ pub fn guess_file_name(
         }
         (None, Some(hint)) if !hint.is_empty() => format!("{sanitized}.{hint}"),
         (Some(_), _) => sanitized,
-        (None, None) => {
+        (None, _) => {
             if sanitized.is_empty() {
                 "download.bin".to_string()
             } else {
