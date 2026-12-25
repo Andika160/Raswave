@@ -19,7 +19,7 @@ jobs:
       - run: echo "${{ secrets.KEYSTORE_B64 }}" | base64 -d > "$RUNNER_TEMP/rilis.jks"
       - run: |
           LAST=$(gh release list --limit 100 --json tagName -q '.[].tagName' | sed 's/^v//' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
-          LAST=${LAST:-1.1.27}
+          LAST=${LAST:-1.2.0}
           NEXT="${LAST%.*}.$((${LAST##*.}+1))"
           BASE=$(tr -d '[:space:]' < version.txt)
           export VERSION_NAME=$(printf '%s\n%s\n' "$NEXT" "$BASE" | sort -V | tail -1)
