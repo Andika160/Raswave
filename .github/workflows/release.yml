@@ -18,11 +18,8 @@ jobs:
           gradle-version: current
       - run: echo "${{ secrets.KEYSTORE_B64 }}" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/rilis.jks"
       - run: |
-          LAST=$(gh release list --limit 100 --json tagName -q '.[].tagName' | sed 's/^v//' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
-          LAST=${LAST:-1.2.0}
-          NEXT="${LAST%.*}.$((${LAST##*.}+1))"
-          BASE=$(tr -d '[:space:]' < version.txt)
-          export VERSION_NAME=$(printf '%s\n%s\n' "$NEXT" "$BASE" | sort -V | tail -1)
+          export VERSION_NAME=$(tr -d '[:space:]' < version.txt)
+          if gh release view "v$VERSION_NAME" >/dev/null 2>&1; then echo "Versi sudah dirilis"; exit 0; fi
           IFS=. read -r A B C <<< "$VERSION_NAME"
           export VERSION_CODE=$((A*1000000 + B*1000 + C))
           export KEYSTORE_PATH="$RUNNER_TEMP/rilis.jks"
