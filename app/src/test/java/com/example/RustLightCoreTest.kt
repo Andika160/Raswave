@@ -441,4 +441,41 @@ class RustLightCoreTest {
             AppDownloadManager.resolveMimeForFileName("Raswave-1.2.0.apk", "application/octet-stream")
         )
     }
+
+    @Test
+    fun `github latest release parser computes version code and picks apk asset even when assets precede name`() {
+        assertEquals(1_002_000, AppUpdater.parseTagToVersionCode("v1.2.0"))
+        assertEquals(1_002_001, AppUpdater.parseTagToVersionCode("v1.2.1"))
+        assertEquals(2_000_000, AppUpdater.parseTagToVersionCode("v2.0.0"))
+        assertTrue(AppUpdater.parseTagToVersionCode("v1.2.1") > 1_002_000)
+
+        val ghJson = """
+            {
+              "tag_name": "v1.2.1",
+              "assets": [
+                {
+                  "name": "checksums.txt",
+                  "content_type": "text/plain",
+                  "browser_download_url": "https://github.com/Andika160/Raswave/releases/download/v1.2.1/checksums.txt"
+                },
+                {
+                  "name": "Raswave-1.2.1.apk",
+                  "content_type": "application/vnd.android.package-archive",
+                  "browser_download_url": "https://github.com/Andika160/Raswave/releases/download/v1.2.1/Raswave-1.2.1.apk"
+                }
+              ],
+              "name": "Raswave v1.2.1",
+              "body": "Perbaikan link\r\n- Tambah cek rilis GitHub"
+            }
+        """.trimIndent()
+        val release = AppUpdater.parseGithubLatestRelease(ghJson)!!
+        assertEquals("v1.2.1", release.tagName)
+        assertEquals("Raswave v1.2.1", release.name)
+        assertEquals(1_002_001, release.versionCode)
+        assertEquals("Perbaikan link\r\n- Tambah cek rilis GitHub", release.body)
+        assertEquals(
+            "https://github.com/Andika160/Raswave/releases/download/v1.2.1/Raswave-1.2.1.apk",
+            release.apkDownloadUrl
+        )
+    }
 }

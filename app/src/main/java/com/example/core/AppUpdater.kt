@@ -18,6 +18,8 @@ import java.util.concurrent.TimeUnit
 
 object AppUpdater {
 
+    const val GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/Andika160/Raswave/releases/latest"
+
     private val httpClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(10, TimeUnit.SECONDS)
@@ -86,12 +88,67 @@ object AppUpdater {
         return 0
     }
 
-    private fun versionNameToCode(name: String): Int {
-        val parts = name.trim().removePrefix("v").split('.').map { it.takeWhile(Char::isDigit).toIntOrNull() ?: 0 }
+    fun parseTagToVersionCode(tagName: String): Int {
+        val clean = tagName.trim().removePrefix("v").removePrefix("V")
+        val parts = clean.split('.').map { it.takeWhile(Char::isDigit).toIntOrNull() ?: 0 }
         val major = parts.getOrElse(0) { 0 }
         val minor = parts.getOrElse(1) { 0 }
         val patch = parts.getOrElse(2) { 0 }
-        return major * 10_000 + minor * 100 + patch
+        return major * 1_000_000 + minor * 1_000 + patch
+    }
+
+    private fun versionNameToCode(name: String): Int = parseTagToVersionCode(name)
+
+    fun parseGithubLatestRelease(jsonText: String): GithubReleaseInfo? {
+        val trimmed = jsonText.trim()
+        if (!trimmed.startsWith("{")) return null
+
+        val tagName = extractTopLevelJsonString(trimmed, "tag_name")?.trim().orEmpty()
+        if (tagName.isBlank()) return null
+
+        val releaseName = extractTopLevelJsonString(trimmed, "name")?.trim().takeUnless { it.isNullOrBlank() } ?: tagName
+        val releaseBody = extractTopLevelJsonString(trimmed, "body").orEmpty().trim()
+        val versionCode = parseTagToVersionCode(tagName)
+        if (versionCode <= 0) return null
+
+        val apkUrl = extractApkDownloadUrlFromAssets(trimmed) ?: ""
+        return GithubReleaseInfo(
+            tagName = tagName,
+            name = releaseName,
+            body = releaseBody,
+            versionCode = versionCode,
+            apkDownloadUrl = apkUrl
+        )
+    }
+
+    suspend fun checkGithubLatestRelease(
+        currentVersionCode: Int = BuildConfig.VERSION_CODE
+    ): GithubReleaseInfo? = withContext(Dispatchers.IO) {
+        runCatching {
+            val req = Request.Builder()
+                .url(GITHUB_LATEST_RELEASE_URL)
+                .header("Accept", "application/vnd.github+json")
+                .header("User-Agent", "Raswave/${BuildConfig.VERSION_NAME}")
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val body = resp.body?.string().orEmpty()
+                val release = parseGithubLatestRelease(body) ?: return@use null
+                if (release.versionCode > currentVersionCode) release else null
+            }
+        }.getOrNull()
+    }
+
+    fun openUrlInBrowser(context: Context, rawUrl: String): Boolean {
+        val trimmed = rawUrl.trim()
+        if (!trimmed.startsWith("https://", true) && !trimmed.startsWith("http://", true)) return false
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(trimmed)).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return runCatching {
+            context.startActivity(intent)
+            true
+        }.getOrDefault(false)
     }
 
     suspend fun checkUpdateFromManifest(manifestUrl: String): Result<AppUpdateInfo?> = withContext(Dispatchers.IO) {
@@ -309,17 +366,168 @@ object AppUpdater {
         }.getOrDefault(false)
     }
 
+    private fun extractApkDownloadUrlFromAssets(json: String): String? {
+        val keyIdx = json.indexOf("\"assets\"")
+        if (keyIdx < 0) return null
+        val arrStart = json.indexOf('[', keyIdx)
+        if (arrStart < 0) return null
+
+        var i = arrStart + 1
+        var firstValidUrl: String? = null
+        while (i < json.length) {
+            val ch = json[i]
+            if (ch == ']') break
+            if (ch == '{') {
+                val objEnd = findMatchingBrace(json, i)
+                if (objEnd <= i) break
+                val obj = json.substring(i, objEnd + 1)
+                val dlUrl = extractJsonString(obj, "browser_download_url").orEmpty().trim()
+                val assetName = extractJsonString(obj, "name").orEmpty().trim()
+                val contentType = extractJsonString(obj, "content_type").orEmpty().trim()
+                val isHttp = dlUrl.startsWith("https://", true) || dlUrl.startsWith("http://", true)
+                if (isHttp) {
+                    if (firstValidUrl == null) firstValidUrl = dlUrl
+                    val isApk = assetName.endsWith(".apk", ignoreCase = true) ||
+                        dlUrl.substringBefore('?').endsWith(".apk", ignoreCase = true) ||
+                        contentType.equals("application/vnd.android.package-archive", ignoreCase = true)
+                    if (isApk) return dlUrl
+                }
+                i = objEnd + 1
+            } else {
+                i++
+            }
+        }
+        return firstValidUrl
+    }
+
+    private fun findMatchingBrace(json: String, start: Int): Int {
+        var depth = 0
+        var inString = false
+        var escaped = false
+        for (i in start until json.length) {
+            val c = json[i]
+            if (inString) {
+                when {
+                    escaped -> escaped = false
+                    c == '\\' -> escaped = true
+                    c == '"' -> inString = false
+                }
+            } else {
+                when (c) {
+                    '"' -> inString = true
+                    '{' -> depth++
+                    '}' -> {
+                        depth--
+                        if (depth == 0) return i
+                    }
+                }
+            }
+        }
+        return -1
+    }
+
+    private fun extractTopLevelJsonString(json: String, targetKey: String): String? {
+        var i = json.indexOf('{')
+        if (i < 0) return null
+        i++
+        var depth = 1
+        while (i < json.length && depth > 0) {
+            val c = json[i]
+            when {
+                c.isWhitespace() || c == ',' || c == ':' -> i++
+                c == '{' || c == '[' -> { depth++; i++ }
+                c == '}' || c == ']' -> { depth--; i++ }
+                c == '"' -> {
+                    val (str, nextIdx) = readJsonStringLiteral(json, i) ?: return null
+                    if (depth == 1) {
+                        var j = nextIdx
+                        while (j < json.length && json[j].isWhitespace()) j++
+                        if (j < json.length && json[j] == ':') {
+                            j++
+                            while (j < json.length && json[j].isWhitespace()) j++
+                            if (str == targetKey) {
+                                if (j < json.length && json[j] == '"') {
+                                    return readJsonStringLiteral(json, j)?.first
+                                }
+                                return null
+                            }
+                            i = j
+                            continue
+                        }
+                    }
+                    i = nextIdx
+                }
+                else -> i++
+            }
+        }
+        return null
+    }
+
+    private fun readJsonStringLiteral(json: String, startQuote: Int): Pair<String, Int>? {
+        if (startQuote >= json.length || json[startQuote] != '"') return null
+        var i = startQuote + 1
+        var escaped = false
+        while (i < json.length) {
+            val c = json[i]
+            when {
+                escaped -> escaped = false
+                c == '\\' -> escaped = true
+                c == '"' -> {
+                    val raw = json.substring(startQuote + 1, i)
+                    return unescapeJsonString(raw) to (i + 1)
+                }
+            }
+            i++
+        }
+        return null
+    }
+
     private fun extractJsonString(json: String, key: String): String? {
-        val m = Regex(""""$key"\s*:\s*"((?:[^"\\]|\\.)*)"""").find(json) ?: return null
-        return m.groupValues[1]
-            .replace("\\\"", "\"")
-            .replace("\\n", "\n")
-            .replace("\\/", "/")
-            .replace("\\\\", "\\")
+        val m = Regex(""""${Regex.escape(key)}"\s*:\s*"((?:[^"\\]|\\.)*)"""").find(json) ?: return null
+        return unescapeJsonString(m.groupValues[1])
+    }
+
+    private fun unescapeJsonString(raw: String): String {
+        val sb = StringBuilder(raw.length)
+        var i = 0
+        while (i < raw.length) {
+            val c = raw[i]
+            if (c == '\\' && i + 1 < raw.length) {
+                val next = raw[i + 1]
+                when (next) {
+                    '"' -> { sb.append('"'); i += 2 }
+                    '\\' -> { sb.append('\\'); i += 2 }
+                    '/' -> { sb.append('/'); i += 2 }
+                    'b' -> { sb.append('\b'); i += 2 }
+                    'f' -> { sb.append('\u000C'); i += 2 }
+                    'n' -> { sb.append('\n'); i += 2 }
+                    'r' -> { sb.append('\r'); i += 2 }
+                    't' -> { sb.append('\t'); i += 2 }
+                    'u' -> {
+                        if (i + 5 < raw.length) {
+                            val code = raw.substring(i + 2, i + 6).toIntOrNull(16)
+                            if (code != null) {
+                                sb.append(code.toChar())
+                                i += 6
+                            } else {
+                                sb.append(next); i += 2
+                            }
+                        } else {
+                            sb.append(next); i += 2
+                        }
+                    }
+                    else -> { sb.append(next); i += 2 }
+                }
+            } else {
+                sb.append(c)
+                i++
+            }
+        }
+        return sb.toString()
     }
 
     private fun extractJsonInt(json: String, key: String): Int? {
-        val m = Regex(""""$key"\s*:\s*(\d+)""").find(json) ?: return null
+        val m = Regex(""""${Regex.escape(key)}"\s*:\s*(\d+)""").find(json) ?: return null
         return m.groupValues[1].toIntOrNull()
     }
 }

@@ -46,6 +46,7 @@ import com.example.ui.screens.BrowserScreen
 import com.example.ui.screens.DownloadLocationDialog
 import com.example.ui.screens.DownloadsScreen
 import com.example.ui.screens.ExtensionsScreen
+import com.example.ui.screens.GithubReleaseUpdateDialog
 import com.example.ui.screens.HistoryScreen
 import com.example.ui.screens.MemorySaverScreen
 import com.example.ui.screens.PrivacyDashboardScreen
@@ -357,6 +358,14 @@ class MainActivity : ComponentActivity() {
                         onCheckManifest = viewModel::checkForUpdates,
                         onDownloadAndInstall = viewModel::downloadAndInstallUpdate,
                         onInstallReady = viewModel::installReadyUpdateApk
+                    )
+                }
+
+                state.githubReleasePrompt?.let { release ->
+                    GithubReleaseUpdateDialog(
+                        release = release,
+                        onUpdate = viewModel::openGithubReleaseUpdate,
+                        onLater = viewModel::dismissGithubReleasePrompt
                     )
                 }
 

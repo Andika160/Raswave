@@ -111,6 +111,7 @@ import com.example.core.AppDownloadManager
 import com.example.core.AppUpdateUiState
 import com.example.core.BrowserUiState
 import com.example.core.DownloadStorageOption
+import com.example.core.GithubReleaseInfo
 import com.example.core.PendingDownloadPrompt
 import com.example.core.ProtectionLevel
 import com.example.core.ScreenRoute
@@ -1520,6 +1521,104 @@ fun AppUpdateDialog(
                     }
                     TextButton(onClick = onDismiss) {
                         Text(strings.cancel)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun GithubReleaseUpdateDialog(
+    release: GithubReleaseInfo,
+    onUpdate: () -> Unit,
+    onLater: () -> Unit
+) {
+    Dialog(onDismissRequest = onLater) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("github_release_update_dialog"),
+            shape = RoundedCornerShape(28.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 6.dp
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 24.dp, vertical = 22.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(MaterialTheme.colorScheme.primaryContainer),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.SystemUpdate,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = release.name.ifBlank { release.tagName },
+                            style = MaterialTheme.typography.titleLarge,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = release.tagName,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                if (release.body.isNotBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f, fill = false)
+                    ) {
+                        Text(
+                            text = release.body,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .verticalScroll(rememberScrollState())
+                                .padding(14.dp)
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TextButton(
+                        onClick = onLater,
+                        modifier = Modifier.testTag("github_update_later_button")
+                    ) {
+                        Text("Nanti")
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Button(
+                        onClick = onUpdate,
+                        enabled = release.apkDownloadUrl.isNotBlank(),
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier.testTag("github_update_now_button")
+                    ) {
+                        Text("Update")
                     }
                 }
             }

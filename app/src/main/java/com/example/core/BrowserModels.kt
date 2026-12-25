@@ -266,3 +266,11 @@ data class AppUpdateUiState(
     val availableUpdate: AppUpdateInfo? = null,
     val readyApkPath: String? = null
 )
+
+data class GithubReleaseInfo(
+    val tagName: String,
+    val name: String,
+    val body: String,
+    val versionCode: Int,
+    val apkDownloadUrl: String
+)

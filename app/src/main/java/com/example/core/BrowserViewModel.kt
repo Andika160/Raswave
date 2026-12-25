@@ -47,7 +47,8 @@ data class BrowserUiState(
     val extensions: List<BrowserExtension> = emptyList(),
     val isInstallingExtension: Boolean = false,
     val coldStartMs: Long = 0L,
-    val updateState: AppUpdateUiState = AppUpdateUiState()
+    val updateState: AppUpdateUiState = AppUpdateUiState(),
+    val githubReleasePrompt: GithubReleaseInfo? = null
 ) {
     val activeTab: TabItem
         get() = tabs.firstOrNull { it.id == activeTabId } ?: tabs.first()
@@ -138,6 +139,14 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     extensions = loadedExtensions,
                     coldStartMs = elapsed
                 )
+            }
+
+            // Always check GitHub latest release silently on startup; ignore errors without crashing
+            launch {
+                val latest = AppUpdater.checkGithubLatestRelease(com.example.BuildConfig.VERSION_CODE)
+                if (latest != null) {
+                    _uiState.update { st -> st.copy(githubReleasePrompt = latest) }
+                }
             }
 
             if (settings.updateManifestUrl.isNotBlank()) {
@@ -774,6 +783,19 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update {
             it.copy(updateState = it.updateState.copy(visible = false))
         }
+    }
+
+    fun dismissGithubReleasePrompt() {
+        _uiState.update { it.copy(githubReleasePrompt = null) }
+    }
+
+    fun openGithubReleaseUpdate() {
+        val release = _uiState.value.githubReleasePrompt ?: return
+        val url = release.apkDownloadUrl.trim()
+        if (url.isNotBlank()) {
+            AppUpdater.openUrlInBrowser(app, url)
+        }
+        _uiState.update { it.copy(githubReleasePrompt = null) }
     }
 
     fun checkForUpdates(manifestUrl: String) {

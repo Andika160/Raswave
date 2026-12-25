@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.rustlightbrowser.kxvpmr"
     minSdk = 24
     targetSdk = 37
-    versionCode = 10200
-    versionName = "1.2.0"
+    versionCode = System.getenv("VERSION_CODE")?.toIntOrNull() ?: 1002000
+    versionName = System.getenv("VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.2.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
