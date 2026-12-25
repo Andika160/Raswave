@@ -1,0 +1,1528 @@
+package com.example.ui.screens
+
+import android.content.Intent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items as lazyRowItems
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AcUnit
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.BookmarkAdd
+import androidx.compose.material.icons.filled.BookmarkAdded
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CreateNewFolder
+import androidx.compose.material.icons.filled.DataSaverOn
+import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.DesktopWindows
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Extension
+import androidx.compose.material.icons.filled.FindInPage
+import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.MenuBook
+import androidx.compose.material.icons.filled.PhoneAndroid
+import androidx.compose.material.icons.filled.PushPin
+import androidx.compose.material.icons.filled.Restore
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.SystemUpdate
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.outlined.BookmarkBorder
+import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.outlined.InsertDriveFile
+import androidx.compose.material.icons.outlined.IosShare
+import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import com.example.BuildConfig
+import com.example.core.AppDownloadManager
+import com.example.core.AppUpdateUiState
+import com.example.core.BrowserUiState
+import com.example.core.DownloadStorageOption
+import com.example.core.PendingDownloadPrompt
+import com.example.core.ProtectionLevel
+import com.example.core.ScreenRoute
+import com.example.core.TabItem
+import com.example.core.VisualCache
+import com.example.ui.components.EmptyStatePanel
+import com.example.ui.components.FaviconBadge
+import com.example.ui.components.GroupedNavRow
+import com.example.ui.components.GroupedSeparator
+import com.example.ui.components.InsetGroupedSection
+import com.example.ui.components.StatusPill
+import com.example.ui.components.formatBytes
+import com.example.ui.theme.LocalAppStrings
+import com.example.ui.theme.PrivateAccentDark
+import com.example.ui.theme.ShieldGreenDark
+import com.example.ui.theme.WarnAmberDark
+
+@Composable
+fun TabManagerScreen(
+    state: BrowserUiState,
+    onBack: () -> Unit,
+    onSelectTab: (Long) -> Unit,
+    onCloseTab: (Long) -> Unit,
+    onNewTab: (Boolean) -> Unit,
+    onDuplicateTab: (Long) -> Unit,
+    onPinTab: (Long) -> Unit,
+    onSuspendTab: (Long) -> Unit,
+    onRestoreClosed: () -> Unit,
+    onCloseAll: (Boolean) -> Unit
+) {
+    var selectedMode by remember { mutableStateOf(if (state.activeTab.isPrivate) "PRIVATE" else "TABS") }
+    var selectedGroup by remember { mutableStateOf("All") }
+    var searchQuery by remember { mutableStateOf("") }
+
+    val groups = remember(state.tabs) {
+        listOf("All") + state.tabs.filter { !it.isPrivate }.map { it.groupName.ifBlank { "General" } }.distinct().sorted()
+    }
+
+    val filteredTabs = remember(state.tabs, selectedMode, selectedGroup, searchQuery) {
+        state.tabs
+            .filter {
+                when (selectedMode) {
+                    "PRIVATE" -> it.isPrivate
+                    "GROUPS" -> !it.isPrivate && (selectedGroup == "All" || it.groupName.ifBlank { "General" } == selectedGroup)
+                    else -> !it.isPrivate
+                }
+            }
+            .filter {
+                searchQuery.isBlank() ||
+                    it.title.contains(searchQuery, true) ||
+                    it.url.contains(searchQuery, true) ||
+                    it.groupName.contains(searchQuery, true)
+            }
+            .sortedWith(compareByDescending<TabItem> { it.isPinned }.thenByDescending { it.lastActiveAt })
+    }
+
+    val isPrivateView = selectedMode == "PRIVATE"
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .statusBarsPadding()
+    ) {
+        // Minimal Safari Tab Overview Header with compact search capsule
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Surface(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(44.dp),
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Search,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Box(modifier = Modifier.weight(1f)) {
+                        if (searchQuery.isEmpty()) {
+                            Text(
+                                text = "Search Tabs",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        BasicTextField(
+                            value = searchQuery,
+                            onValueChange = { searchQuery = it },
+                            singleLine = true,
+                            textStyle = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface),
+                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    if (searchQuery.isNotEmpty()) {
+                        IconButton(onClick = { searchQuery = "" }) {
+                            Icon(Icons.Default.Close, contentDescription = "Clear", modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
+            }
+
+            if (state.closedTabStack.isNotEmpty() && !isPrivateView) {
+                IconButton(onClick = onRestoreClosed) {
+                    Icon(
+                        Icons.Default.Restore,
+                        contentDescription = "Restore recently closed tab",
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
+            IconButton(onClick = { onCloseAll(isPrivateView) }) {
+                Icon(
+                    Icons.Default.DeleteSweep,
+                    contentDescription = "Close all tabs",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+
+        // Section Label
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = when (selectedMode) {
+                    "PRIVATE" -> "Private Browsing"
+                    "GROUPS" -> "Tab Groups"
+                    else -> "${state.tabs.count { !it.isPrivate }} Tabs"
+                },
+                style = MaterialTheme.typography.titleMedium,
+                color = if (isPrivateView) PrivateAccentDark else MaterialTheme.colorScheme.onBackground
+            )
+            if (isPrivateView && state.tabs.any { it.isPrivate }) {
+                TextButton(
+                    onClick = { onCloseAll(true) },
+                    modifier = Modifier.testTag("tabs_exit_private_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Visibility,
+                        contentDescription = null,
+                        tint = PrivateAccentDark,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        text = "Turn Off",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = PrivateAccentDark
+                    )
+                }
+            } else if (state.closedTabStack.isNotEmpty() && !isPrivateView) {
+                Text(
+                    text = "${state.closedTabStack.size} recently closed",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .clickable { onRestoreClosed() }
+                        .padding(horizontal = 4.dp, vertical = 8.dp)
+                )
+            }
+        }
+
+        if (selectedMode == "GROUPS" && groups.size > 1) {
+            LazyRow(
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                lazyRowItems(groups) { group ->
+                    FilterChip(
+                        selected = selectedGroup == group,
+                        onClick = { selectedGroup = group },
+                        label = { Text(group) }
+                    )
+                }
+            }
+        }
+
+        // 2-Column Safari Card Grid with Real WebView Preview Thumbnails
+        if (filteredTabs.isEmpty()) {
+            Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                EmptyStatePanel(
+                    icon = if (isPrivateView) Icons.Default.VisibilityOff else Icons.Default.Add,
+                    title = if (isPrivateView) "Private Browsing Mode" else "No open tabs",
+                    message = if (isPrivateView) {
+                        "Private tabs clear cache and session data when closed and never appear in History."
+                    } else {
+                        "Tap + below to open a new tab."
+                    }
+                )
+            }
+        } else {
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(2),
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                items(filteredTabs, key = { it.id }) { tab ->
+                    SafariTabPreviewCard(
+                        tab = tab,
+                        isActive = tab.id == state.activeTabId,
+                        showGroupBadge = selectedMode == "GROUPS",
+                        onSelect = { onSelectTab(tab.id) },
+                        onClose = { onCloseTab(tab.id) },
+                        onPin = { onPinTab(tab.id) },
+                        onSuspend = { onSuspendTab(tab.id) }
+                    )
+                }
+            }
+        }
+
+        // Safari-Inspired Bottom Tab Overview Bar: + | [Tabs | Private | Groups] | Done
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.98f)
+        ) {
+            Column(modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars)) {
+                HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(58.dp)
+                        .padding(horizontal = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    IconButton(
+                        onClick = { onNewTab(isPrivateView) },
+                        modifier = Modifier.testTag("fab_new_tab")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Add,
+                            contentDescription = if (isPrivateView) "New private tab" else "New tab",
+                            tint = if (isPrivateView) PrivateAccentDark else MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(26.dp)
+                        )
+                    }
+
+                    // Segmented capsule switcher
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant
+                    ) {
+                        Row(modifier = Modifier.padding(3.dp)) {
+                            listOf("TABS" to "Tabs", "PRIVATE" to "Private", "GROUPS" to "Groups").forEach { (key, label) ->
+                                val active = selectedMode == key
+                                Surface(
+                                    onClick = { selectedMode = key },
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = if (active) MaterialTheme.colorScheme.surface else Color.Transparent
+                                ) {
+                                    Text(
+                                        text = label,
+                                        style = MaterialTheme.typography.labelMedium.copy(
+                                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium
+                                        ),
+                                        color = if (active) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    TextButton(
+                        onClick = onBack,
+                        modifier = Modifier.testTag("tabs_done_button")
+                    ) {
+                        Text(
+                            text = "Done",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SafariTabPreviewCard(
+    tab: TabItem,
+    isActive: Boolean,
+    showGroupBadge: Boolean,
+    onSelect: () -> Unit,
+    onClose: () -> Unit,
+    onPin: () -> Unit,
+    onSuspend: () -> Unit
+) {
+    val thumbVersion by VisualCache.thumbnailVersion.collectAsState()
+    val thumb = remember(tab.id, tab.isSuspended, tab.url, thumbVersion) { VisualCache.getThumbnail(tab.id) }
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(0.78f)
+                .clickable { onSelect() },
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(
+                width = if (isActive) 2.5.dp else 0.5.dp,
+                color = when {
+                    isActive && tab.isPrivate -> PrivateAccentDark
+                    isActive -> MaterialTheme.colorScheme.primary
+                    else -> MaterialTheme.colorScheme.outlineVariant
+                }
+            ),
+            shadowElevation = if (isActive) 3.dp else 1.dp
+        ) {
+            Box(modifier = Modifier.fillMaxSize()) {
+                if (thumb != null) {
+                    Image(
+                        bitmap = thumb.asImageBitmap(),
+                        contentDescription = tab.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    // Clean minimal placeholder when page hasn't been painted yet or is Start Page
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f))
+                            .padding(14.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center
+                    ) {
+                        FaviconBadge(
+                            host = tab.host,
+                            label = tab.title,
+                            size = 42.dp,
+                            cornerRadius = 12.dp
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = if (tab.isHome) "Start Page" else tab.host.ifBlank { tab.title },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                // Subtle top bar inside thumbnail with Pin / Suspend / Close
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .align(Alignment.TopCenter)
+                        .padding(6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (tab.isPinned) {
+                            Box(
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .size(26.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.9f))
+                                    .clickable { onPin() },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(Icons.Default.PushPin, contentDescription = "Unpin", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(13.dp))
+                            }
+                        }
+                        if (tab.isSuspended) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.92f))
+                                    .padding(horizontal = 6.dp, vertical = 3.dp)
+                            ) {
+                                Text("Paused", style = MaterialTheme.typography.labelSmall, color = ShieldGreenDark)
+                            }
+                        } else if (!tab.isHome && !tab.isPinned) {
+                            Box(
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .size(26.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.85f))
+                                    .clickable { onSuspend() },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(Icons.Default.AcUnit, contentDescription = "Suspend tab", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(13.dp))
+                            }
+                        }
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .background(Color.Black.copy(alpha = 0.55f))
+                            .clickable { onClose() },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Close tab",
+                            tint = Color.White,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        // Clean title & optional group label below preview card (exact Safari rhythm)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            modifier = Modifier.padding(horizontal = 4.dp)
+        ) {
+            Text(
+                text = tab.title.ifBlank { "Start Page" },
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium
+                ),
+                color = MaterialTheme.colorScheme.onBackground,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (showGroupBadge) {
+                Text(
+                    text = "· ${tab.groupName}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ShieldsBottomSheet(
+    state: BrowserUiState,
+    onDismiss: () -> Unit,
+    onToggleSiteShields: (String) -> Unit,
+    onToggleSiteJs: (String) -> Unit,
+    onSelectLevel: (ProtectionLevel) -> Unit,
+    onOpenPrivacyDashboard: () -> Unit
+) {
+    val tab = state.activeTab
+    val host = tab.host
+    val siteSetting = state.siteSettingsMap[host]
+    val siteShieldsOn = siteSetting?.shieldsEnabled ?: true
+    val siteJsOn = siteSetting?.javascriptAllowed ?: state.settings.javascriptEnabled
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.background
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                FaviconBadge(host = host, label = host.ifBlank { "R" }, size = 40.dp, cornerRadius = 11.dp)
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (host.isBlank()) "Website Settings" else host,
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = if (tab.isHttps) "Secure HTTPS connection" else if (tab.isHome) "Raswave Start Page" else "Unencrypted HTTP connection",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            InsetGroupedSection {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceAround
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text("${tab.blockedAds}", style = MaterialTheme.typography.headlineSmall, color = MaterialTheme.colorScheme.primary)
+                        Text("Ads", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text("${tab.blockedTrackers}", style = MaterialTheme.typography.headlineSmall, color = ShieldGreenDark)
+                        Text("Trackers", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(formatBytes(tab.estimatedBytesSaved), style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurface)
+                        Text("Saved*", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                if (host.isNotBlank()) {
+                    GroupedSeparator()
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Content Blockers", style = MaterialTheme.typography.bodyLarge)
+                            Text("AdBlock & Anti-Tracking for this site", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Switch(
+                            checked = siteShieldsOn,
+                            onCheckedChange = { onToggleSiteShields(host) },
+                            modifier = Modifier.testTag("site_shields_switch")
+                        )
+                    }
+                    GroupedSeparator()
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("JavaScript", style = MaterialTheme.typography.bodyLarge)
+                            Text("Disable for maximum speed & safety", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Switch(checked = siteJsOn, onCheckedChange = { onToggleSiteJs(host) })
+                    }
+                }
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ProtectionLevel.entries.forEach { level ->
+                    FilterChip(
+                        selected = state.settings.protectionLevel == level,
+                        onClick = { onSelectLevel(level) },
+                        label = { Text(level.label) }
+                    )
+                }
+            }
+
+            Button(
+                onClick = onOpenPrivacyDashboard,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Text("View Privacy Report")
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun BrowserMenuSheet(
+    state: BrowserUiState,
+    isCurrentBookmarked: Boolean,
+    isCurrentInReadingList: Boolean,
+    onDismiss: () -> Unit,
+    onNavigate: (ScreenRoute) -> Unit,
+    onNewTab: (Boolean) -> Unit,
+    onTogglePrivate: () -> Unit,
+    onToggleDataSaver: () -> Unit,
+    onBookmarkPage: () -> Unit,
+    onAddToReadingList: () -> Unit,
+    onReaderMode: () -> Unit,
+    onToggleDesktop: () -> Unit,
+    onFindInPage: () -> Unit,
+    onDownloadPage: () -> Unit,
+    onOpenWebsiteSettings: () -> Unit,
+    onSharePage: () -> Unit
+) {
+    val tab = state.activeTab
+    val strings = LocalAppStrings.current
+    val activeExtensionCount = state.extensions.count { it.enabled }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.background
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 18.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            // Top Safari-style quick action row
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                QuickMenuPill(strings.newTab, Icons.Default.Add, Modifier.weight(1f)) { onNewTab(false) }
+                QuickMenuPill(
+                    label = if (tab.isPrivate) strings.exitPrivate else strings.privateMode,
+                    icon = if (tab.isPrivate) Icons.Default.Visibility else Icons.Default.VisibilityOff,
+                    modifier = Modifier.weight(1f).testTag("menu_private_toggle"),
+                    isActive = tab.isPrivate,
+                    activeColor = PrivateAccentDark
+                ) { onTogglePrivate() }
+                QuickMenuPill(strings.bookmarks, Icons.Outlined.BookmarkBorder, Modifier.weight(1f)) { onNavigate(ScreenRoute.BOOKMARKS) }
+                QuickMenuPill(strings.history, Icons.Default.History, Modifier.weight(1f)) { onNavigate(ScreenRoute.HISTORY) }
+            }
+
+            // Page-specific actions with smart ON/OFF toggle states
+            if (!tab.isHome) {
+                InsetGroupedSection {
+                    MenuToggleRow(
+                        title = if (isCurrentBookmarked) strings.removeBookmark else strings.addBookmark,
+                        icon = if (isCurrentBookmarked) Icons.Default.BookmarkAdded else Icons.Default.BookmarkAdd,
+                        isActive = isCurrentBookmarked,
+                        activeBadge = strings.selected,
+                        testTag = "menu_bookmark_toggle"
+                    ) { onBookmarkPage(); onDismiss() }
+                    GroupedSeparator(startPadding = 52.dp)
+                    MenuToggleRow(
+                        title = if (isCurrentInReadingList) strings.removeReadingList else strings.addReadingList,
+                        icon = Icons.Default.MenuBook,
+                        isActive = isCurrentInReadingList,
+                        activeBadge = strings.selected,
+                        testTag = "menu_reading_list_toggle"
+                    ) { onAddToReadingList(); onDismiss() }
+                    GroupedSeparator(startPadding = 52.dp)
+                    MenuToggleRow(
+                        title = if (state.findInPageVisible) strings.closeFindOnPage else strings.findOnPage,
+                        icon = if (state.findInPageVisible) Icons.Default.Close else Icons.Default.FindInPage,
+                        isActive = state.findInPageVisible,
+                        activeBadge = strings.onLabel,
+                        testTag = "menu_find_toggle"
+                    ) { onFindInPage() }
+                    GroupedSeparator(startPadding = 52.dp)
+                    MenuToggleRow(
+                        title = if (tab.desktopMode) strings.exitDesktopMode else strings.desktopMode,
+                        icon = if (tab.desktopMode) Icons.Default.PhoneAndroid else Icons.Default.DesktopWindows,
+                        isActive = tab.desktopMode,
+                        activeBadge = strings.onLabel,
+                        testTag = "menu_desktop_toggle"
+                    ) { onToggleDesktop(); onDismiss() }
+                    GroupedSeparator(startPadding = 52.dp)
+                    MenuToggleRow(
+                        title = if (tab.isReaderMode) strings.exitReaderMode else strings.readerMode,
+                        icon = Icons.Default.MenuBook,
+                        isActive = tab.isReaderMode,
+                        activeBadge = strings.onLabel,
+                        testTag = "menu_reader_toggle"
+                    ) { onReaderMode() }
+                    GroupedSeparator(startPadding = 52.dp)
+                    MenuListRow(strings.share, Icons.Outlined.IosShare) { onSharePage(); onDismiss() }
+                    GroupedSeparator(startPadding = 52.dp)
+                    MenuListRow(strings.download, Icons.Default.Download) { onDownloadPage() }
+                    GroupedSeparator(startPadding = 52.dp)
+                    MenuListRow(strings.websiteSettings, Icons.Default.Tune) { onDismiss(); onOpenWebsiteSettings() }
+                }
+            }
+
+            // Browser tools & RustLight core modules
+            InsetGroupedSection {
+                GroupedNavRow(
+                    title = strings.extensions,
+                    icon = Icons.Default.Extension,
+                    iconTint = MaterialTheme.colorScheme.primary,
+                    valueText = "$activeExtensionCount ${strings.extensionsActiveCount}",
+                    onClick = { onNavigate(ScreenRoute.EXTENSIONS) }
+                )
+                GroupedSeparator(startPadding = 58.dp)
+                GroupedNavRow(
+                    title = strings.privacyReport,
+                    icon = Icons.Default.Shield,
+                    iconTint = MaterialTheme.colorScheme.primary,
+                    valueText = "${state.stats.totalAdsBlocked + state.stats.totalTrackersBlocked}",
+                    onClick = { onNavigate(ScreenRoute.PRIVACY) }
+                )
+                GroupedSeparator(startPadding = 58.dp)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onToggleDataSaver() }
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(30.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (state.settings.dataSaverEnabled) ShieldGreenDark.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surfaceVariant),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.DataSaverOn,
+                            contentDescription = null,
+                            tint = if (state.settings.dataSaverEnabled) ShieldGreenDark else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (state.settings.dataSaverEnabled) strings.dataSaverOn else strings.dataSaver,
+                            style = MaterialTheme.typography.bodyLarge.copy(
+                                fontWeight = if (state.settings.dataSaverEnabled) FontWeight.SemiBold else FontWeight.Normal
+                            ),
+                            color = if (state.settings.dataSaverEnabled) ShieldGreenDark else MaterialTheme.colorScheme.onSurface
+                        )
+                        val dsNote = when {
+                            state.stats.dataSaverEstimatedBytesSaved > 0L -> "${formatBytes(state.stats.dataSaverEstimatedBytesSaved)}*"
+                            state.settings.dataSaverEnabled -> strings.tapToTurnOff
+                            else -> ""
+                        }
+                        if (dsNote.isNotBlank()) {
+                            Text(
+                                text = dsNote,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (state.settings.dataSaverEnabled) ShieldGreenDark else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Switch(
+                        checked = state.settings.dataSaverEnabled,
+                        onCheckedChange = { onToggleDataSaver() },
+                        modifier = Modifier.testTag("menu_data_saver_toggle")
+                    )
+                }
+                GroupedSeparator(startPadding = 58.dp)
+                GroupedNavRow(
+                    title = strings.memorySaver,
+                    icon = Icons.Default.Memory,
+                    iconTint = ShieldGreenDark,
+                    valueText = state.settings.memoryMode.label.split(' ').first(),
+                    onClick = { onNavigate(ScreenRoute.MEMORY) }
+                )
+                GroupedSeparator(startPadding = 58.dp)
+                GroupedNavRow(
+                    title = strings.downloads,
+                    icon = Icons.Default.Download,
+                    iconTint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    onClick = { onNavigate(ScreenRoute.DOWNLOADS) }
+                )
+                GroupedSeparator(startPadding = 58.dp)
+                GroupedNavRow(
+                    title = strings.settings,
+                    icon = Icons.Default.Settings,
+                    iconTint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    onClick = { onNavigate(ScreenRoute.SETTINGS) }
+                )
+                GroupedSeparator(startPadding = 58.dp)
+                GroupedNavRow(
+                    title = strings.aboutRaswave,
+                    icon = Icons.Default.Info,
+                    iconTint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    onClick = { onNavigate(ScreenRoute.ABOUT) }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun QuickMenuPill(
+    label: String,
+    icon: ImageVector,
+    modifier: Modifier = Modifier,
+    isActive: Boolean = false,
+    activeColor: Color = MaterialTheme.colorScheme.primary,
+    onClick: () -> Unit
+) {
+    val contentTint = if (isActive) activeColor else MaterialTheme.colorScheme.onSurface
+    Surface(
+        onClick = onClick,
+        modifier = modifier,
+        shape = RoundedCornerShape(14.dp),
+        color = if (isActive) activeColor.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surface,
+        border = BorderStroke(
+            width = if (isActive) 1.dp else 0.5.dp,
+            color = if (isActive) activeColor.copy(alpha = 0.6f) else MaterialTheme.colorScheme.outlineVariant
+        )
+    ) {
+        Column(
+            modifier = Modifier.padding(vertical = 12.dp, horizontal = 4.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = contentTint,
+                modifier = Modifier.size(20.dp)
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium
+                ),
+                color = contentTint,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun MenuToggleRow(
+    title: String,
+    icon: ImageVector,
+    isActive: Boolean,
+    activeBadge: String,
+    testTag: String,
+    onClick: () -> Unit
+) {
+    val activeColor = MaterialTheme.colorScheme.primary
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(if (isActive) activeColor.copy(alpha = 0.08f) else Color.Transparent)
+            .clickable { onClick() }
+            .padding(horizontal = 16.dp, vertical = 13.dp)
+            .testTag(testTag),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = if (isActive) activeColor else MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.size(20.dp)
+        )
+        Spacer(Modifier.width(16.dp))
+        Text(
+            text = title,
+            style = MaterialTheme.typography.bodyLarge.copy(
+                fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal
+            ),
+            color = if (isActive) activeColor else MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.weight(1f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        if (isActive) {
+            Spacer(Modifier.width(8.dp))
+            StatusPill(text = activeBadge, color = activeColor)
+        }
+    }
+}
+
+@Composable
+private fun MenuListRow(
+    title: String,
+    icon: ImageVector,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onClick() }
+            .padding(horizontal = 16.dp, vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.size(20.dp)
+        )
+        Spacer(Modifier.width(16.dp))
+        Text(
+            text = title,
+            style = MaterialTheme.typography.bodyLarge,
+            color = MaterialTheme.colorScheme.onSurface
+        )
+    }
+}
+
+@Composable
+fun DownloadLocationDialog(
+    prompt: PendingDownloadPrompt,
+    storageOptions: List<DownloadStorageOption>,
+    preferredStoragePath: String,
+    onCustomFolderPicked: (uri: String, label: String) -> Unit,
+    onDismiss: () -> Unit,
+    onConfirm: (fileName: String, storagePath: String, dontShowAgain: Boolean) -> Unit
+) {
+    val context = LocalContext.current
+    val strings = LocalAppStrings.current
+    var fileName by remember(prompt.url, prompt.suggestedFileName) {
+        mutableStateOf(prompt.suggestedFileName)
+    }
+    var pendingPickedUri by remember { mutableStateOf<String?>(null) }
+    var selectedOption by remember(storageOptions, preferredStoragePath) {
+        mutableStateOf(
+            storageOptions.firstOrNull { it.path == (pendingPickedUri ?: preferredStoragePath) }
+                ?: storageOptions.first()
+        )
+    }
+    LaunchedEffect(storageOptions, pendingPickedUri) {
+        val target = pendingPickedUri
+        if (!target.isNullOrBlank()) {
+            val matched = storageOptions.firstOrNull { it.path == target }
+            if (matched != null) {
+                selectedOption = matched
+                pendingPickedUri = null
+            }
+        }
+    }
+
+    val folderPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            }
+            val uriStr = uri.toString()
+            val label = AppDownloadManager.extractFolderDisplayName(uriStr)
+            pendingPickedUri = uriStr
+            onCustomFolderPicked(uriStr, label)
+        }
+    }
+
+    var dropdownExpanded by remember { mutableStateOf(false) }
+    var dontShowAgain by remember { mutableStateOf(false) }
+    var nameError by remember { mutableStateOf(false) }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("download_location_dialog"),
+            shape = RoundedCornerShape(28.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 6.dp
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 24.dp, vertical = 22.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = strings.chooseWhereToDownload,
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = if (prompt.contentLengthBytes > 0L) {
+                            formatBytes(prompt.contentLengthBytes)
+                        } else {
+                            strings.sizeUnknown
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                // Editable filename row
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.InsertDriveFile,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        BasicTextField(
+                            value = fileName,
+                            onValueChange = {
+                                fileName = it
+                                nameError = false
+                            },
+                            singleLine = true,
+                            textStyle = MaterialTheme.typography.bodyLarge.copy(
+                                color = MaterialTheme.colorScheme.onSurface
+                            ),
+                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 8.dp)
+                                .testTag("download_filename_input")
+                        )
+                        HorizontalDivider(
+                            thickness = 1.dp,
+                            color = if (nameError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                        )
+                        if (nameError) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = strings.enterFileNameError,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
+                }
+
+                // Storage folder selector row + quick custom folder picker icon
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Box(modifier = Modifier.weight(1f)) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { dropdownExpanded = true }
+                                .padding(vertical = 4.dp)
+                                .testTag("download_folder_picker"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(14.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Folder,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = selectedOption.label,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Icon(
+                                        imageVector = Icons.Default.ArrowDropDown,
+                                        contentDescription = strings.chooseCustomFolder,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                HorizontalDivider(
+                                    thickness = 1.dp,
+                                    color = MaterialTheme.colorScheme.outlineVariant
+                                )
+                                if (selectedOption.freeSpaceLabel.isNotBlank()) {
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(
+                                        text = selectedOption.freeSpaceLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                        DropdownMenu(
+                            expanded = dropdownExpanded,
+                            onDismissRequest = { dropdownExpanded = false }
+                        ) {
+                            storageOptions.forEach { option ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Column {
+                                            Text(option.label, style = MaterialTheme.typography.bodyLarge)
+                                            if (option.freeSpaceLabel.isNotBlank()) {
+                                                Text(
+                                                    option.freeSpaceLabel,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                        }
+                                    },
+                                    onClick = {
+                                        selectedOption = option
+                                        dropdownExpanded = false
+                                    }
+                                )
+                            }
+                            HorizontalDivider()
+                            DropdownMenuItem(
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Default.CreateNewFolder,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                },
+                                text = {
+                                    Text(
+                                        text = strings.chooseCustomFolder,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                },
+                                onClick = {
+                                    dropdownExpanded = false
+                                    runCatching { folderPicker.launch(null) }
+                                }
+                            )
+                        }
+                    }
+
+                    IconButton(
+                        onClick = { runCatching { folderPicker.launch(null) } },
+                        modifier = Modifier.testTag("download_custom_folder_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.CreateNewFolder,
+                            contentDescription = strings.chooseCustomFolder,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+
+                // "Don't show again" checkbox row
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { dontShowAgain = !dontShowAgain }
+                        .padding(vertical = 2.dp)
+                        .testTag("download_dont_show_again"),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Checkbox(
+                        checked = dontShowAgain,
+                        onCheckedChange = { dontShowAgain = it }
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = strings.dontShowAgainLabel,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                // Actions: Cancel & Download pill button
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TextButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.testTag("download_cancel_button")
+                    ) {
+                        Text(strings.cancel)
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Button(
+                        onClick = {
+                            val trimmed = fileName.trim()
+                            if (trimmed.isBlank()) {
+                                nameError = true
+                            } else {
+                                onConfirm(trimmed, selectedOption.path, dontShowAgain)
+                            }
+                        },
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier.testTag("download_confirm_button")
+                    ) {
+                        Text(strings.download)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun AppUpdateDialog(
+    updateState: AppUpdateUiState,
+    savedManifestUrl: String,
+    onDismiss: () -> Unit,
+    onCheckManifest: (String) -> Unit,
+    onDownloadAndInstall: (String) -> Unit,
+    onInstallReady: () -> Unit
+) {
+    val strings = LocalAppStrings.current
+    var apkUrlInput by remember(updateState.availableUpdate?.apkUrl) {
+        mutableStateOf(updateState.availableUpdate?.apkUrl.orEmpty())
+    }
+    var manifestUrlInput by remember(savedManifestUrl) {
+        mutableStateOf(savedManifestUrl)
+    }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("app_update_dialog"),
+            shape = RoundedCornerShape(28.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 6.dp
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 22.dp, vertical = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(MaterialTheme.colorScheme.primaryContainer),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.SystemUpdate,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (updateState.availableUpdate != null) {
+                                "${strings.updateAvailableTitle} · v${updateState.availableUpdate.versionName}"
+                            } else {
+                                strings.appUpdatesTitle
+                            },
+                            style = MaterialTheme.typography.titleLarge,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "${strings.currentVersionLabel}: v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                Text(
+                    text = strings.updatePopupSubtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                updateState.availableUpdate?.let { info ->
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = ShieldGreenDark.copy(alpha = 0.12f),
+                        border = BorderStroke(0.5.dp, ShieldGreenDark.copy(alpha = 0.35f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = "Raswave v${info.versionName} (build ${info.versionCode})",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = ShieldGreenDark
+                            )
+                            if (info.changelog.isNotBlank()) {
+                                Text(
+                                    text = info.changelog,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (updateState.downloading || updateState.checking) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (updateState.downloading && updateState.downloadProgress > 0) {
+                            LinearProgressIndicator(
+                                progress = { updateState.downloadProgress / 100f },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Text(
+                                text = "${updateState.downloadProgress}%",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        } else {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
+                    }
+                }
+
+                updateState.statusMessage?.let { msg ->
+                    Text(
+                        text = msg,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ShieldGreenDark
+                    )
+                }
+                updateState.errorMessage?.let { err ->
+                    Text(
+                        text = err,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+
+                if (!updateState.readyApkPath.isNullOrBlank()) {
+                    Button(
+                        onClick = onInstallReady,
+                        enabled = !updateState.downloading,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("update_install_ready_button")
+                    ) {
+                        Text(strings.updateInstallReadyButton)
+                    }
+                }
+
+                OutlinedTextField(
+                    value = apkUrlInput,
+                    onValueChange = { apkUrlInput = it },
+                    label = { Text(strings.updateApkUrlHint) },
+                    placeholder = { Text("https://tmpfiles.org/.../raswave.apk") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("update_apk_url_input")
+                )
+
+                Button(
+                    onClick = { onDownloadAndInstall(apkUrlInput) },
+                    enabled = apkUrlInput.isNotBlank() && !updateState.downloading && !updateState.checking,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("update_download_install_button")
+                ) {
+                    Text(strings.updateDownloadInstallButton)
+                }
+
+                HorizontalDivider()
+
+                OutlinedTextField(
+                    value = manifestUrlInput,
+                    onValueChange = { manifestUrlInput = it },
+                    label = { Text(strings.updateManifestUrlHint) },
+                    placeholder = { Text("https://example.com/raswave-update.json") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedButton(
+                        onClick = { onCheckManifest(manifestUrlInput) },
+                        enabled = !updateState.checking && !updateState.downloading,
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text(strings.updateCheckManifestButton)
+                    }
+                    TextButton(onClick = onDismiss) {
+                        Text(strings.cancel)
+                    }
+                }
+            }
+        }
+    }
+}

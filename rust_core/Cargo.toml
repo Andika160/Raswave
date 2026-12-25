@@ -1,0 +1,23 @@
+[package]
+name = "rustlight_core"
+version = "1.0.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Ultra-lightweight Rust core engine for RustLight Browser Pro (AdBlock, Anti-Tracking, DoH LRU Cache, Memory Saver, JNI)"
+
+[lib]
+name = "rustlight_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Minimal zero-bloat dependencies for ARM64 Android APK size efficiency
+jni = { version = "0.21", default-features = false }
+url = "2.5"
+once_cell = "1.19"
+
+[profile.release]
+opt-level = "z"       # Optimize for smallest binary size
+lto = true            # Link-Time Optimization across crates
+codegen-units = 1     # Maximum dead-code elimination
+panic = "abort"       # Avoid unwinding tables (~30% smaller .so)
+strip = true          # Strip symbols for lean ARM64 artifact

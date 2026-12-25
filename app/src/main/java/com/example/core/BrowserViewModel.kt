@@ -1,0 +1,1570 @@
+package com.example.core
+
+import android.app.Application
+import android.content.Intent
+import android.view.View
+import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebStorage
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicLong
+
+data class BrowserUiState(
+    val tabs: List<TabItem> = listOf(TabItem(id = 1L, title = "New Tab")),
+    val activeTabId: Long = 1L,
+    val closedTabStack: List<TabItem> = emptyList(),
+    val currentRoute: ScreenRoute = ScreenRoute.BROWSER,
+    val settings: BrowserSettings = BrowserSettings(),
+    val stats: PrivacyStatsSnapshot = PrivacyStatsSnapshot(),
+    val deviceMemory: DeviceMemorySnapshot = DeviceMemorySnapshot(),
+    val lastDnsResult: DnsCheckResult? = null,
+    val omniboxSuggestions: List<HistoryEntity> = emptyList(),
+    val searchHints: List<String> = emptyList(),
+    val findInPageQuery: String = "",
+    val findInPageVisible: Boolean = false,
+    val securityWarning: SecurityWarningState? = null,
+    val statusMessage: String? = null,
+    val isRefreshingFilters: Boolean = false,
+    val qrShareUrl: String? = null,
+    val shieldSheetVisible: Boolean = false,
+    val menuSheetVisible: Boolean = false,
+    val siteSettingsMap: Map<String, SiteSettingEntity> = emptyMap(),
+    val protectedSiteCounts: Map<String, Int> = emptyMap(),
+    val pendingDownload: PendingDownloadPrompt? = null,
+    val extensions: List<BrowserExtension> = emptyList(),
+    val isInstallingExtension: Boolean = false,
+    val coldStartMs: Long = 0L,
+    val updateState: AppUpdateUiState = AppUpdateUiState()
+) {
+    val activeTab: TabItem
+        get() = tabs.firstOrNull { it.id == activeTabId } ?: tabs.first()
+}
+
+class BrowserViewModel(application: Application) : AndroidViewModel(application), WebViewCallbacks {
+
+    private val app = application as com.example.RustLightApp
+    private val repository = app.repository
+    private val tabIdSeq = AtomicLong(10L)
+    private val coldStartTimestamp = System.currentTimeMillis()
+
+    val adBlockEngine = AdBlockEngine()
+    val dohResolver = DohResolver(adBlockEngine)
+    val downloadManager = AppDownloadManager(
+        context = application,
+        downloadDao = repository.downloadDao,
+        scope = viewModelScope,
+        onDownloadCompleted = { localPath, fileName, _ ->
+            if (fileName.endsWith(".apk", ignoreCase = true)) {
+                val detected = AppUpdater.inspectApk(app, localPath)
+                if (detected != null) {
+                    _uiState.update { st ->
+                        st.copy(
+                            updateState = AppUpdateUiState(
+                                visible = true,
+                                availableUpdate = detected,
+                                readyApkPath = localPath,
+                                statusMessage = "Raswave v${detected.versionName} APK ready"
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    )
+    val webViewPool = WebViewPool(application, adBlockEngine, this)
+
+    private val _uiState = MutableStateFlow(BrowserUiState())
+    val uiState: StateFlow<BrowserUiState> = _uiState.asStateFlow()
+
+    val bookmarks = repository.bookmarks.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val history = repository.history.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val downloads = repository.downloads.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val customRules = repository.customRules.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val subscriptions = repository.subscriptions.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val _fullscreenView = MutableStateFlow<View?>(null)
+    val fullscreenView: StateFlow<View?> = _fullscreenView.asStateFlow()
+    private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
+    private var statsPersistJob: Job? = null
+    private var suggestJob: Job? = null
+    private val sessionPersistScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var cachedCustomRules: List<String> = emptyList()
+
+    init {
+        viewModelScope.launch {
+            val settings = repository.loadSettings()
+            val stats = repository.loadStats()
+            repository.ensureDefaultSubscriptions()
+
+            val baseRules = repository.loadBundledFilterRules()
+            adBlockEngine.clearAllAndReload(baseRules, emptyList())
+
+            var initialTabs = listOf(TabItem(id = tabIdSeq.incrementAndGet(), title = "New Tab"))
+            var initialActiveId = initialTabs.first().id
+
+            if (settings.restoreTabsOnStartup) {
+                val (restored, activeId) = repository.loadSavedTabs()
+                if (restored.isNotEmpty()) {
+                    initialTabs = restored
+                    initialActiveId = activeId ?: restored.first().id
+                    val maxId = restored.maxOf { it.id }
+                    if (maxId >= tabIdSeq.get()) tabIdSeq.set(maxId + 1L)
+                }
+            }
+            TabStateStore.pruneExcept(app, initialTabs.map { it.id }.toSet())
+
+            val loadedExtensions = ExtensionEngine.loadAll(app)
+            val elapsed = (System.currentTimeMillis() - coldStartTimestamp).coerceAtLeast(1L)
+            _uiState.update {
+                it.copy(
+                    tabs = initialTabs,
+                    activeTabId = initialActiveId,
+                    settings = settings,
+                    stats = stats.copy(loadedRuleCount = adBlockEngine.loadedRuleCount),
+                    deviceMemory = MemorySaverManager.snapshot(app, initialTabs),
+                    extensions = loadedExtensions,
+                    coldStartMs = elapsed
+                )
+            }
+
+            if (settings.updateManifestUrl.isNotBlank()) {
+                launch {
+                    AppUpdater.checkUpdateFromManifest(settings.updateManifestUrl).onSuccess { info ->
+                        if (info != null) {
+                            _uiState.update { st ->
+                                st.copy(
+                                    updateState = AppUpdateUiState(
+                                        visible = true,
+                                        availableUpdate = info
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Observe site settings and keep whitelist synced with AdBlockEngine
+            launch {
+                repository.siteSettings.collect { rows ->
+                    val map = rows.associateBy { it.host }
+                    _uiState.update { it.copy(siteSettingsMap = map) }
+                    rows.forEach { adBlockEngine.setWhitelisted(it.host, !it.shieldsEnabled) }
+                }
+            }
+
+            // Observe custom filter rules
+            launch {
+                repository.customRules.collect { rows ->
+                    cachedCustomRules = rows.filter { it.enabled }.map { it.rule }
+                    val added = adBlockEngine.addCustomRules(cachedCustomRules)
+                    _uiState.update {
+                        it.copy(stats = it.stats.copy(loadedRuleCount = adBlockEngine.loadedRuleCount))
+                    }
+                    if (added > 0) {
+                        val active = _uiState.value.activeTab
+                        webViewPool.getExisting(active.id)?.reload()
+                    }
+                }
+            }
+        }
+    }
+
+    fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        val openRoute = intent.getStringExtra("open_route")
+        if (openRoute == ScreenRoute.DOWNLOADS.name) {
+            navigateTo(ScreenRoute.DOWNLOADS)
+            return
+        }
+        val data = intent.dataString ?: return
+        if (intent.action == Intent.ACTION_VIEW && (data.startsWith("http://") || data.startsWith("https://"))) {
+            createNewTab(url = data, isPrivate = false)
+        }
+    }
+
+    fun navigateTo(route: ScreenRoute) {
+        if (route == ScreenRoute.TABS) {
+            val active = _uiState.value.activeTab
+            if (!active.isHome && !active.isSuspended) {
+                webViewPool.captureThumbnail(active.id)
+                webViewPool.saveLiveTabState(active.id)
+            }
+        }
+        _uiState.update {
+            it.copy(
+                currentRoute = route,
+                menuSheetVisible = false,
+                shieldSheetVisible = false
+            )
+        }
+        if (route == ScreenRoute.MEMORY || route == ScreenRoute.PRIVACY) {
+            refreshMemorySnapshot()
+        }
+    }
+
+    fun setMenuSheetVisible(visible: Boolean) {
+        _uiState.update { it.copy(menuSheetVisible = visible) }
+    }
+
+    fun setShieldSheetVisible(visible: Boolean) {
+        _uiState.update { it.copy(shieldSheetVisible = visible) }
+    }
+
+    fun setQrShareUrl(url: String?) {
+        _uiState.update { it.copy(qrShareUrl = url, menuSheetVisible = false) }
+    }
+
+    fun clearStatusMessage() {
+        _uiState.update { it.copy(statusMessage = null) }
+    }
+
+    fun dismissSecurityWarning() {
+        _uiState.update { it.copy(securityWarning = null) }
+    }
+
+    fun updateOmniboxQuery(query: String) {
+        val trimmed = query.trim()
+        viewModelScope.launch {
+            val matches = if (trimmed.length >= 2) {
+                repository.searchHistory(trimmed)
+            } else {
+                emptyList()
+            }
+            _uiState.update { it.copy(omniboxSuggestions = matches) }
+        }
+
+        suggestJob?.cancel()
+        val settings = _uiState.value.settings
+        val looksLikeFullUrl = trimmed.startsWith("http://", true) ||
+            trimmed.startsWith("https://", true) ||
+            (!trimmed.contains(' ') && trimmed.contains('.'))
+        if (trimmed.length < 2 || looksLikeFullUrl || !settings.searchSuggestionsEnabled || settings.dataSaverEnabled) {
+            _uiState.update { it.copy(searchHints = emptyList()) }
+            return
+        }
+        val engine = settings.searchEngine
+        suggestJob = viewModelScope.launch {
+            delay(220L)
+            val hints = SearchSuggestionClient.fetch(trimmed, engine)
+            _uiState.update { it.copy(searchHints = hints) }
+        }
+    }
+
+    fun clearSuggestions() {
+        suggestJob?.cancel()
+        _uiState.update { it.copy(omniboxSuggestions = emptyList(), searchHints = emptyList()) }
+    }
+
+    fun submitOmnibox(input: String) {
+        val settings = _uiState.value.settings
+        val resolved = UrlSanitizer.resolveUserInput(input, settings.searchEngine, settings.httpsFirst)
+        if (resolved.isBlank()) return
+        clearSuggestions()
+        loadUrlInActiveTab(resolved)
+    }
+
+    fun loadUrlInActiveTab(url: String) {
+        val current = _uiState.value.activeTab
+        val host = UrlSanitizer.extractHost(url)
+
+        if (adBlockEngine.isKnownThreatDomain(host)) {
+            _uiState.update {
+                it.copy(
+                    securityWarning = SecurityWarningState(
+                        url = url,
+                        host = host,
+                        reason = "Blocked locally by Raswave Malvertising / Crypto-Miner list.",
+                        isCertificateError = false
+                    )
+                )
+            }
+            return
+        }
+
+        val updated = current.copy(
+            url = url,
+            title = host.ifBlank { url },
+            isSuspended = false,
+            isLoading = true,
+            loadProgress = 10,
+            lastActiveAt = System.currentTimeMillis(),
+            isHttps = url.startsWith("https://", true),
+            hasTlsError = false,
+            blockedAds = 0,
+            blockedTrackers = 0,
+            blockedRequests = 0,
+            estimatedBytesSaved = 0L,
+            isReaderMode = false
+        )
+        replaceTab(updated)
+        _uiState.update { it.copy(currentRoute = ScreenRoute.BROWSER) }
+        if (webViewPool.getExisting(updated.id) != null) {
+            webViewPool.loadUrl(updated, url)
+        }
+        enforceMemoryPolicy()
+        persistNormalTabs()
+
+        // Asynchronous DoH verification (non-blocking for fast first paint)
+        viewModelScope.launch {
+            val result = dohResolver.resolveHost(host, _uiState.value.settings)
+            _uiState.update {
+                it.copy(
+                    lastDnsResult = result,
+                    stats = it.stats.copy(
+                        dnsQueries = dohResolver.totalQueries.get(),
+                        dnsBlocked = dohResolver.totalBlocked.get(),
+                        dnsCacheHits = dohResolver.cacheHits.get()
+                    )
+                )
+            }
+            if (result.blocked) {
+                webViewPool.getExisting(updated.id)?.stopLoading()
+                _uiState.update {
+                    it.copy(
+                        securityWarning = SecurityWarningState(
+                            url = url,
+                            host = host,
+                            reason = result.statusNote,
+                            isCertificateError = false
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun createNewTab(
+        url: String = "",
+        isPrivate: Boolean = false,
+        groupName: String = "General",
+        parentTabId: Long? = null
+    ) {
+        val newTab = TabItem(
+            id = tabIdSeq.incrementAndGet(),
+            url = url,
+            title = if (url.isBlank()) (if (isPrivate) "Private Tab" else "New Tab") else UrlSanitizer.extractHost(url),
+            isPrivate = isPrivate,
+            groupName = if (isPrivate) "Private" else groupName,
+            lastActiveAt = System.currentTimeMillis(),
+            isHttps = url.startsWith("https://", true),
+            parentTabId = parentTabId
+        )
+        _uiState.update {
+            it.copy(
+                tabs = it.tabs + newTab,
+                activeTabId = newTab.id,
+                currentRoute = ScreenRoute.BROWSER,
+                menuSheetVisible = false
+            )
+        }
+        enforceMemoryPolicy()
+        persistNormalTabs()
+    }
+
+    fun selectTab(tabId: Long) {
+        val prevId = _uiState.value.activeTabId
+        if (prevId != tabId) {
+            webViewPool.saveLiveTabState(prevId)
+        }
+        val target = _uiState.value.tabs.firstOrNull { it.id == tabId } ?: return
+        if (target.isSuspended) {
+            webViewPool.setPendingRestoreMode(tabId, useSavedState = true)
+        }
+        val restored = target.copy(isSuspended = false, lastActiveAt = System.currentTimeMillis())
+        replaceTab(restored)
+        _uiState.update { it.copy(activeTabId = tabId, currentRoute = ScreenRoute.BROWSER) }
+        enforceMemoryPolicy()
+    }
+
+    fun continueActiveTab() {
+        val tab = _uiState.value.activeTab
+        if (tab.url.isBlank()) return
+        webViewPool.setPendingRestoreMode(tab.id, useSavedState = true)
+        replaceTab(tab.copy(isSuspended = false, isLoading = true, loadProgress = 15, lastActiveAt = System.currentTimeMillis()))
+    }
+
+    fun reloadSuspendedTab() {
+        val tab = _uiState.value.activeTab
+        if (tab.url.isBlank()) return
+        webViewPool.setPendingRestoreMode(tab.id, useSavedState = false)
+        replaceTab(tab.copy(isSuspended = false, isLoading = true, loadProgress = 10, lastActiveAt = System.currentTimeMillis()))
+    }
+
+    fun resumeActiveTab() = continueActiveTab()
+
+    fun duplicateTab(tabId: Long) {
+        val source = _uiState.value.tabs.firstOrNull { it.id == tabId } ?: return
+        createNewTab(url = source.url, isPrivate = source.isPrivate, groupName = source.groupName)
+    }
+
+    fun togglePinTab(tabId: Long) {
+        val tab = _uiState.value.tabs.firstOrNull { it.id == tabId } ?: return
+        replaceTab(tab.copy(isPinned = !tab.isPinned))
+        persistNormalTabs()
+    }
+
+    fun suspendTab(tabId: Long) {
+        val tab = _uiState.value.tabs.firstOrNull { it.id == tabId } ?: return
+        if (tab.isHome || tab.isPinned) return
+        webViewPool.saveLiveTabState(tabId)
+        webViewPool.captureThumbnail(tabId)
+        webViewPool.suspendTab(tabId)
+        replaceTab(tab.copy(isSuspended = true, isLoading = false, loadProgress = 0))
+        refreshMemorySnapshot()
+    }
+
+    fun closeTab(tabId: Long) {
+        val state = _uiState.value
+        val target = state.tabs.firstOrNull { it.id == tabId } ?: return
+        VisualCache.removeThumbnail(tabId)
+        webViewPool.suspendTab(tabId)
+
+        val remaining = state.tabs.filterNot { it.id == tabId }
+        val newClosed = if (!target.isPrivate && !target.isHome) {
+            (listOf(target) + state.closedTabStack).take(15)
+        } else {
+            state.closedTabStack
+        }
+
+        if (target.isPrivate && remaining.none { it.isPrivate }) {
+            webViewPool.destroyAllPrivate(setOf(tabId))
+        }
+
+        if (remaining.isEmpty()) {
+            val replacement = TabItem(id = tabIdSeq.incrementAndGet(), title = "New Tab")
+            _uiState.update {
+                it.copy(tabs = listOf(replacement), activeTabId = replacement.id, closedTabStack = newClosed)
+            }
+        } else {
+            val nextActive = if (state.activeTabId == tabId) remaining.last().id else state.activeTabId
+            _uiState.update {
+                it.copy(tabs = remaining, activeTabId = nextActive, closedTabStack = newClosed)
+            }
+        }
+        persistNormalTabs()
+        refreshMemorySnapshot()
+    }
+
+    fun restoreLastClosedTab() {
+        val stack = _uiState.value.closedTabStack
+        if (stack.isEmpty()) return
+        val item = stack.first()
+        _uiState.update { it.copy(closedTabStack = stack.drop(1)) }
+        createNewTab(url = item.url, isPrivate = false, groupName = item.groupName)
+    }
+
+    fun closeAllTabs(privateOnly: Boolean = false) {
+        val state = _uiState.value
+        val toClose = if (privateOnly) state.tabs.filter { it.isPrivate } else state.tabs
+        val privateIds = toClose.filter { it.isPrivate }.map { it.id }.toSet()
+        toClose.forEach {
+            VisualCache.removeThumbnail(it.id)
+            webViewPool.suspendTab(it.id)
+        }
+        if (!privateOnly) {
+            TabStateStore.clearAll(app)
+        }
+        if (privateIds.isNotEmpty()) webViewPool.destroyAllPrivate(privateIds)
+
+        val kept = if (privateOnly) state.tabs.filterNot { it.isPrivate } else emptyList()
+        val finalTabs = kept.ifEmpty { listOf(TabItem(id = tabIdSeq.incrementAndGet(), title = "New Tab")) }
+        _uiState.update {
+            it.copy(
+                tabs = finalTabs,
+                activeTabId = finalTabs.last().id,
+                currentRoute = ScreenRoute.BROWSER
+            )
+        }
+        persistNormalTabs()
+        refreshMemorySnapshot()
+    }
+
+    fun exitPrivateMode() {
+        val state = _uiState.value
+        val privateTabs = state.tabs.filter { it.isPrivate }
+        val privateIds = privateTabs.map { it.id }.toSet()
+        privateTabs.forEach {
+            VisualCache.removeThumbnail(it.id)
+            webViewPool.suspendTab(it.id)
+        }
+        if (privateIds.isNotEmpty()) {
+            webViewPool.destroyAllPrivate(privateIds)
+        }
+
+        val kept = state.tabs.filterNot { it.isPrivate }
+        val finalTabs = kept.ifEmpty { listOf(TabItem(id = tabIdSeq.incrementAndGet(), title = "New Tab")) }
+        val nextActive = finalTabs.maxByOrNull { it.lastActiveAt }?.id ?: finalTabs.last().id
+        _uiState.update {
+            it.copy(
+                tabs = finalTabs,
+                activeTabId = nextActive,
+                currentRoute = ScreenRoute.BROWSER,
+                menuSheetVisible = false,
+                statusMessage = "Private Mode off · Session cleared"
+            )
+        }
+        persistNormalTabs()
+        refreshMemorySnapshot()
+    }
+
+    fun togglePrivateMode() {
+        if (_uiState.value.activeTab.isPrivate) {
+            exitPrivateMode()
+        } else {
+            createNewTab(isPrivate = true)
+        }
+    }
+
+    fun goBack() {
+        val state = _uiState.value
+        val tab = state.activeTab
+        val wv = webViewPool.getExisting(tab.id)
+        if (wv?.canGoBack() == true) {
+            wv.goBack()
+            return
+        }
+        val parentId = tab.parentTabId
+        if (parentId != null && state.tabs.any { it.id == parentId }) {
+            closeTab(tab.id)
+            selectTab(parentId)
+            return
+        }
+        if (!tab.isHome) {
+            VisualCache.removeThumbnail(tab.id)
+            TabStateStore.delete(app, tab.id)
+            webViewPool.suspendTab(tab.id)
+            replaceTab(
+                tab.copy(
+                    url = "",
+                    title = if (tab.isPrivate) "Private Tab" else "New Tab",
+                    canGoBack = false,
+                    canGoForward = false,
+                    isLoading = false,
+                    isSuspended = false,
+                    isHttps = false,
+                    blockedAds = 0,
+                    blockedTrackers = 0,
+                    blockedRequests = 0,
+                    estimatedBytesSaved = 0L,
+                    isReaderMode = false,
+                    parentTabId = null
+                )
+            )
+            persistNormalTabs()
+        }
+    }
+
+    fun goForward() {
+        webViewPool.getExisting(_uiState.value.activeTabId)?.goForward()
+    }
+
+    fun goHome() {
+        val tab = _uiState.value.activeTab
+        if (_uiState.value.findInPageVisible) {
+            webViewPool.getExisting(tab.id)?.clearMatches()
+        }
+        val custom = _uiState.value.settings.customHomepage.trim()
+        if (custom.startsWith("https://") || custom.startsWith("http://")) {
+            _uiState.update { it.copy(findInPageVisible = false, findInPageQuery = "") }
+            loadUrlInActiveTab(custom)
+        } else {
+            VisualCache.removeThumbnail(tab.id)
+            TabStateStore.delete(app, tab.id)
+            webViewPool.suspendTab(tab.id)
+            replaceTab(
+                tab.copy(
+                    url = "",
+                    title = if (tab.isPrivate) "Private Tab" else "New Tab",
+                    isLoading = false,
+                    canGoBack = false,
+                    canGoForward = false,
+                    isSuspended = false,
+                    isHttps = false,
+                    blockedAds = 0,
+                    blockedTrackers = 0,
+                    blockedRequests = 0,
+                    estimatedBytesSaved = 0L,
+                    isReaderMode = false
+                )
+            )
+            _uiState.update {
+                it.copy(
+                    currentRoute = ScreenRoute.BROWSER,
+                    findInPageVisible = false,
+                    findInPageQuery = ""
+                )
+            }
+            persistNormalTabs()
+        }
+    }
+
+    fun reloadOrStop() {
+        val tab = _uiState.value.activeTab
+        val wv = webViewPool.getExisting(tab.id)
+        if (tab.isLoading) {
+            wv?.stopLoading()
+            replaceTab(tab.copy(isLoading = false, loadProgress = 0))
+        } else if (!tab.isHome) {
+            if (wv != null) wv.reload() else resumeActiveTab()
+        }
+    }
+
+    fun toggleDesktopMode() {
+        val tab = _uiState.value.activeTab
+        val next = tab.copy(desktopMode = !tab.desktopMode)
+        replaceTab(next)
+        webViewPool.getExisting(tab.id)?.let { wv ->
+            webViewPool.applySettings(wv, next, _uiState.value.settings)
+            wv.reload()
+        }
+        showToast(if (next.desktopMode) "Desktop mode enabled" else "Mobile mode enabled")
+    }
+
+    fun activateReaderMode() {
+        val tab = _uiState.value.activeTab
+        if (tab.isHome) return
+        val wv = webViewPool.getExisting(tab.id)
+        if (tab.isReaderMode) {
+            replaceTab(tab.copy(isReaderMode = false))
+            wv?.reload()
+            showToast("Reader Mode off")
+        } else {
+            replaceTab(tab.copy(isReaderMode = true))
+            wv?.evaluateJavascript(FingerprintShield.READER_MODE_JS, null)
+            showToast("Reader Mode on")
+        }
+        setMenuSheetVisible(false)
+    }
+
+    fun toggleFindInPage() {
+        val nextVisible = !_uiState.value.findInPageVisible
+        setFindInPageVisible(nextVisible)
+    }
+
+    fun setFindInPageVisible(visible: Boolean) {
+        _uiState.update { it.copy(findInPageVisible = visible, findInPageQuery = if (!visible) "" else it.findInPageQuery, menuSheetVisible = false) }
+        if (!visible) webViewPool.getExisting(_uiState.value.activeTabId)?.clearMatches()
+    }
+
+    fun updateFindInPage(query: String) {
+        _uiState.update { it.copy(findInPageQuery = query) }
+        val wv = webViewPool.getExisting(_uiState.value.activeTabId)
+        if (query.isBlank()) wv?.clearMatches() else wv?.findAllAsync(query)
+    }
+
+    fun findNext(forward: Boolean) {
+        webViewPool.getExisting(_uiState.value.activeTabId)?.findNext(forward)
+    }
+
+    fun toggleBookmarkCurrentPage() {
+        val tab = _uiState.value.activeTab
+        if (tab.isHome) return
+        val existing = bookmarks.value.filter {
+            it.url == tab.url && !it.folder.equals("Reading List", ignoreCase = true)
+        }
+        viewModelScope.launch {
+            if (existing.isNotEmpty()) {
+                existing.forEach { repository.deleteBookmark(it.id) }
+                showToast("Removed from Bookmarks")
+            } else {
+                repository.addBookmark(tab.title, tab.url)
+                showToast("Saved to Bookmarks")
+            }
+        }
+    }
+
+    fun addToReadingList() {
+        val tab = _uiState.value.activeTab
+        if (tab.isHome) return
+        val existing = bookmarks.value.filter {
+            it.url == tab.url && it.folder.equals("Reading List", ignoreCase = true)
+        }
+        viewModelScope.launch {
+            if (existing.isNotEmpty()) {
+                existing.forEach { repository.deleteBookmark(it.id) }
+                showToast("Removed from Reading List")
+            } else {
+                repository.addBookmark(tab.title, tab.url, "Reading List")
+                showToast("Added to Reading List")
+            }
+        }
+    }
+
+    fun downloadCurrentPage() {
+        val tab = _uiState.value.activeTab
+        if (tab.isHome || !tab.url.startsWith("http")) return
+        val fileName = (tab.host.ifBlank { "page" }).replace('.', '_') + ".html"
+        setMenuSheetVisible(false)
+        onDownloadRequested(
+            url = tab.url,
+            contentDisposition = "attachment; filename=\"$fileName\"",
+            mimeType = "text/html",
+            contentLength = 0L
+        )
+    }
+
+    fun availableStorageLocations(): List<DownloadStorageOption> {
+        val s = _uiState.value.settings
+        return downloadManager.availableStorageLocations(
+            customTreeUri = s.customDownloadTreeUri,
+            customFolderLabel = s.customDownloadFolderLabel
+        )
+    }
+
+    fun saveCustomDownloadFolder(treeUri: String, label: String) {
+        updateSettings {
+            it.copy(
+                customDownloadTreeUri = treeUri,
+                customDownloadFolderLabel = label,
+                preferredDownloadStoragePath = treeUri
+            )
+        }
+    }
+
+    fun confirmDownload(fileName: String, storagePath: String, dontShowAgain: Boolean) {
+        val prompt = _uiState.value.pendingDownload ?: return
+        updateSettings { s ->
+            s.copy(
+                preferredDownloadStoragePath = storagePath,
+                askWhereToDownload = if (dontShowAgain) false else s.askWhereToDownload
+            )
+        }
+        val savedName = downloadManager.enqueue(
+            url = prompt.url,
+            contentDisposition = prompt.contentDisposition,
+            mimeType = prompt.mimeType,
+            customFileName = fileName,
+            targetDirPath = storagePath,
+            estimatedSizeBytes = prompt.contentLengthBytes
+        )
+        _uiState.update { it.copy(pendingDownload = null) }
+        if (savedName != null) {
+            showToast("Downloading $savedName")
+        }
+    }
+
+    fun dismissPendingDownload() {
+        _uiState.update { it.copy(pendingDownload = null) }
+    }
+
+    fun openUpdateDialog() {
+        _uiState.update {
+            it.copy(
+                menuSheetVisible = false,
+                updateState = it.updateState.copy(visible = true, errorMessage = null)
+            )
+        }
+    }
+
+    fun dismissUpdateDialog() {
+        _uiState.update {
+            it.copy(updateState = it.updateState.copy(visible = false))
+        }
+    }
+
+    fun checkForUpdates(manifestUrl: String) {
+        val trimmed = manifestUrl.trim()
+        updateSettings { it.copy(updateManifestUrl = trimmed) }
+        if (trimmed.isBlank()) {
+            _uiState.update {
+                it.copy(updateState = it.updateState.copy(errorMessage = "Enter a manifest JSON URL"))
+            }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    updateState = it.updateState.copy(
+                        checking = true,
+                        errorMessage = null,
+                        statusMessage = null
+                    )
+                )
+            }
+            val result = AppUpdater.checkUpdateFromManifest(trimmed)
+            result.onSuccess { info ->
+                _uiState.update {
+                    it.copy(
+                        updateState = it.updateState.copy(
+                            checking = false,
+                            availableUpdate = info,
+                            statusMessage = if (info == null) "Up to date" else null
+                        )
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        updateState = it.updateState.copy(
+                            checking = false,
+                            errorMessage = err.message ?: "Failed to check updates"
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun downloadAndInstallUpdate(apkOrPageUrl: String) {
+        val target = apkOrPageUrl.trim()
+        if (target.isBlank()) {
+            _uiState.update {
+                it.copy(updateState = it.updateState.copy(errorMessage = "Enter an APK download URL"))
+            }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    updateState = it.updateState.copy(
+                        downloading = true,
+                        downloadProgress = 0,
+                        errorMessage = null,
+                        statusMessage = null
+                    )
+                )
+            }
+            val result = AppUpdater.downloadAndVerifyUpdateApk(app, target) { pct ->
+                _uiState.update {
+                    it.copy(updateState = it.updateState.copy(downloadProgress = pct))
+                }
+            }
+            result.onSuccess { info ->
+                val path = info.localApkPath
+                _uiState.update {
+                    it.copy(
+                        updateState = it.updateState.copy(
+                            downloading = false,
+                            downloadProgress = 100,
+                            availableUpdate = info,
+                            readyApkPath = path
+                        )
+                    )
+                }
+                if (!path.isNullOrBlank()) {
+                    val started = AppUpdater.installApk(app, path)
+                    if (!started && !AppUpdater.canInstallPackages(app)) {
+                        _uiState.update {
+                            it.copy(
+                                updateState = it.updateState.copy(
+                                    statusMessage = "Allow \"Install unknown apps\" for Raswave, then tap Install"
+                                )
+                            )
+                        }
+                    }
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        updateState = it.updateState.copy(
+                            downloading = false,
+                            errorMessage = err.message ?: "Download failed"
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun installReadyUpdateApk() {
+        val path = _uiState.value.updateState.readyApkPath ?: return
+        val started = AppUpdater.installApk(app, path)
+        if (!started) {
+            if (!AppUpdater.canInstallPackages(app)) {
+                _uiState.update {
+                    it.copy(
+                        updateState = it.updateState.copy(
+                            statusMessage = "Enable \"Install unknown apps\" for Raswave in Android Settings, then tap Install"
+                        )
+                    )
+                }
+            } else {
+                _uiState.update {
+                    it.copy(
+                        updateState = it.updateState.copy(
+                            errorMessage = "Could not open package installer"
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun installDownloadedApk(dl: DownloadEntity) {
+        val started = AppUpdater.installApk(app, dl.localPath)
+        if (!started) {
+            if (!AppUpdater.canInstallPackages(app)) {
+                showToast("Enable \"Install unknown apps\" for Raswave in Settings, then try again")
+            } else {
+                showToast("Cannot open ${dl.fileName}")
+            }
+        }
+    }
+
+    fun addBookmark(title: String, url: String, folder: String) {
+        viewModelScope.launch {
+            repository.addBookmark(title, url, folder)
+            showToast("Bookmark added")
+        }
+    }
+
+    fun addFavorite(title: String, url: String) {
+        val cleanedUrl = UrlSanitizer.resolveUserInput(url, _uiState.value.settings.searchEngine, _uiState.value.settings.httpsFirst)
+        if (!cleanedUrl.startsWith("http://", true) && !cleanedUrl.startsWith("https://", true)) {
+            showToast("Enter a valid website URL")
+            return
+        }
+        val cleanTitle = title.trim().ifBlank { UrlSanitizer.extractHost(cleanedUrl) }
+        viewModelScope.launch {
+            if (repository.isInFolder(cleanedUrl, "Favorites")) {
+                showToast("Already in Favorites")
+            } else {
+                repository.addBookmark(cleanTitle, cleanedUrl, "Favorites")
+                showToast("Added $cleanTitle to Favorites")
+            }
+            VisualCache.ensureFavicon(getApplication(), cleanedUrl, forceRetry = true)
+        }
+    }
+
+    fun toggleDataSaver() {
+        updateSettings { it.copy(dataSaverEnabled = !it.dataSaverEnabled) }
+        val enabled = _uiState.value.settings.dataSaverEnabled
+        showToast(if (enabled) "Data Saver enabled" else "Data Saver disabled")
+    }
+
+    fun deleteBookmark(id: Long) = viewModelScope.launch { repository.deleteBookmark(id) }
+
+    fun deleteHistoryItem(id: Long) = viewModelScope.launch { repository.deleteHistoryItem(id) }
+
+    fun clearHistory() = viewModelScope.launch {
+        repository.clearHistory()
+        showToast("Browsing history cleared")
+    }
+
+    fun toggleSiteShields(host: String) {
+        val norm = UrlSanitizer.normalizeHost(host)
+        if (norm.isBlank()) return
+        val existing = _uiState.value.siteSettingsMap[norm] ?: SiteSettingEntity(norm)
+        val updated = existing.copy(shieldsEnabled = !existing.shieldsEnabled)
+        _uiState.update { st -> st.copy(siteSettingsMap = st.siteSettingsMap + (norm to updated)) }
+        adBlockEngine.setWhitelisted(norm, !updated.shieldsEnabled)
+        viewModelScope.launch {
+            repository.upsertSiteSetting(updated)
+            webViewPool.getExisting(_uiState.value.activeTabId)?.reload()
+            showToast(if (updated.shieldsEnabled) "Shields ON for $norm" else "Shields paused for $norm")
+        }
+    }
+
+    fun toggleSiteJavascript(host: String) {
+        val norm = UrlSanitizer.normalizeHost(host)
+        if (norm.isBlank()) return
+        val existing = _uiState.value.siteSettingsMap[norm] ?: SiteSettingEntity(norm)
+        val updated = existing.copy(javascriptAllowed = !existing.javascriptAllowed)
+        _uiState.update { st -> st.copy(siteSettingsMap = st.siteSettingsMap + (norm to updated)) }
+        viewModelScope.launch {
+            repository.upsertSiteSetting(updated)
+            val tab = _uiState.value.activeTab
+            webViewPool.getExisting(tab.id)?.let {
+                webViewPool.applySettings(it, tab, _uiState.value.settings)
+                it.reload()
+            }
+        }
+    }
+
+    fun addCustomRule(rule: String) {
+        val cleaned = rule.trim()
+        if (cleaned.isEmpty()) return
+        viewModelScope.launch {
+            repository.addCustomRule(cleaned)
+            showToast("Custom filter rule added")
+        }
+    }
+
+    fun toggleCustomRule(id: Long, enabled: Boolean) = viewModelScope.launch {
+        repository.setCustomRuleEnabled(id, enabled)
+    }
+
+    fun deleteCustomRule(id: Long) = viewModelScope.launch {
+        repository.deleteCustomRule(id)
+    }
+
+    fun addSubscription(name: String, url: String) {
+        val cleanName = name.trim()
+        val cleanUrl = url.trim()
+        if (cleanName.isBlank() || !cleanUrl.startsWith("https://")) {
+            showToast("Enter a name and an HTTPS filter list URL")
+            return
+        }
+        viewModelScope.launch {
+            repository.addSubscription(cleanName, cleanUrl)
+            showToast("Filter subscription added")
+        }
+    }
+
+    fun deleteSubscription(id: Long) = viewModelScope.launch {
+        repository.deleteSubscription(id)
+        val baseRules = repository.loadBundledFilterRules()
+        adBlockEngine.clearAllAndReload(baseRules, cachedCustomRules)
+        _uiState.update { it.copy(stats = it.stats.copy(loadedRuleCount = adBlockEngine.loadedRuleCount)) }
+    }
+
+    fun updateFilterLists() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isRefreshingFilters = true) }
+            val enabledSubs = subscriptions.value.filter { it.enabled }
+            var totalFetched = 0
+            enabledSubs.forEach { sub ->
+                runCatching { totalFetched += repository.refreshSubscription(sub) }
+            }
+            val baseRules = repository.loadBundledFilterRules(enabledSubs.map { it.id }.toSet())
+            adBlockEngine.clearAllAndReload(baseRules, cachedCustomRules)
+            _uiState.update {
+                it.copy(
+                    isRefreshingFilters = false,
+                    stats = it.stats.copy(loadedRuleCount = adBlockEngine.loadedRuleCount),
+                    statusMessage = if (enabledSubs.isEmpty()) {
+                        "Core filters reloaded (${adBlockEngine.loadedRuleCount} rules)"
+                    } else {
+                        "Updated ${enabledSubs.size} lists (+$totalFetched remote rules)"
+                    }
+                )
+            }
+        }
+    }
+
+    fun toggleSubscription(sub: FilterSubscriptionEntity) {
+        viewModelScope.launch {
+            val nextEnabled = !sub.enabled
+            repository.setSubscriptionEnabled(sub.id, nextEnabled)
+            val baseRules = repository.loadBundledFilterRules()
+            adBlockEngine.clearAllAndReload(baseRules, cachedCustomRules)
+            _uiState.update { it.copy(stats = it.stats.copy(loadedRuleCount = adBlockEngine.loadedRuleCount)) }
+        }
+    }
+
+    fun updateSettings(transform: (BrowserSettings) -> BrowserSettings) {
+        val next = transform(_uiState.value.settings)
+        _uiState.update { it.copy(settings = next) }
+        _uiState.value.tabs.forEach { tab ->
+            webViewPool.getExisting(tab.id)?.let { webViewPool.applySettings(it, tab, next) }
+        }
+        viewModelScope.launch { repository.saveSettings(next) }
+        enforceMemoryPolicy()
+    }
+
+    fun toggleExtension(id: String) {
+        val current = _uiState.value.extensions
+        val target = current.firstOrNull { it.id == id } ?: return
+        val nextEnabled = !target.enabled
+        val updated = current.map { if (it.id == id) it.copy(enabled = nextEnabled) else it }
+        _uiState.update { it.copy(extensions = updated) }
+        ExtensionEngine.saveEnabledStates(app, updated)
+        val active = _uiState.value.activeTab
+        if (!active.isHome && !active.isSuspended) {
+            if (nextEnabled) {
+                webViewPool.injectExtensionsNow(active.id)
+            } else {
+                webViewPool.getExisting(active.id)?.reload()
+            }
+        }
+        showToast(
+            if (nextEnabled) "${target.name} enabled" else "${target.name} disabled"
+        )
+    }
+
+    fun installExtensionFromScript(name: String, rawScript: String) {
+        val cleaned = rawScript.trim()
+        if (cleaned.isEmpty()) {
+            showToast("Script cannot be empty")
+            return
+        }
+        val parsed = ExtensionEngine.parseUserScript(cleaned, fallbackName = name)
+        val updated = _uiState.value.extensions + parsed
+        _uiState.update { it.copy(extensions = updated) }
+        ExtensionEngine.saveCustomExtensions(app, updated)
+        ExtensionEngine.saveEnabledStates(app, updated)
+        val active = _uiState.value.activeTab
+        if (!active.isHome && !active.isSuspended) {
+            webViewPool.injectExtensionsNow(active.id)
+        }
+        showToast("Installed ${parsed.name}")
+    }
+
+    fun installExtensionFromUrl(url: String) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isInstallingExtension = true) }
+            val result = ExtensionEngine.fetchScriptFromUrl(url)
+            _uiState.update { it.copy(isInstallingExtension = false) }
+            result.onSuccess { script ->
+                val fallback = url.substringAfterLast('/').substringBefore('?').removeSuffix(".user.js").removeSuffix(".js")
+                installExtensionFromScript(fallback.ifBlank { "Userscript" }, script)
+            }.onFailure { err ->
+                showToast("Install failed: ${err.message ?: "network error"}")
+            }
+        }
+    }
+
+    fun deleteExtension(id: String) {
+        val target = _uiState.value.extensions.firstOrNull { it.id == id } ?: return
+        if (target.isBuiltIn) return
+        val updated = _uiState.value.extensions.filterNot { it.id == id }
+        _uiState.update { it.copy(extensions = updated) }
+        ExtensionEngine.saveCustomExtensions(app, updated)
+        ExtensionEngine.saveEnabledStates(app, updated)
+        showToast("Removed ${target.name}")
+    }
+
+    fun applyProtectionLevel(level: ProtectionLevel) {
+        updateSettings { s ->
+            when (level) {
+                ProtectionLevel.STANDARD -> s.copy(
+                    protectionLevel = level,
+                    adBlockEnabled = true,
+                    antiTrackingEnabled = true,
+                    blockThirdPartyScripts = false,
+                    blockThirdPartyCookies = true,
+                    stripTrackingParams = true,
+                    httpsFirst = true,
+                    fingerprintProtectionEnabled = true
+                )
+                ProtectionLevel.STRICT -> s.copy(
+                    protectionLevel = level,
+                    adBlockEnabled = true,
+                    antiTrackingEnabled = true,
+                    blockThirdPartyScripts = true,
+                    blockThirdPartyCookies = true,
+                    stripTrackingParams = true,
+                    httpsFirst = true,
+                    fingerprintProtectionEnabled = true,
+                    sendDoNotTrack = true,
+                    referrerPolicyStrict = true
+                )
+                ProtectionLevel.CUSTOM -> s.copy(protectionLevel = level)
+            }
+        }
+    }
+
+    fun optimizeMemoryNow() {
+        val state = _uiState.value
+        val toSuspend = MemorySaverManager.selectTabsToSuspend(
+            tabs = state.tabs,
+            activeTabId = state.activeTabId,
+            mode = MemoryMode.ULTRA_SAVER,
+            forceLowRam = true
+        )
+        toSuspend.forEach { suspendTab(it) }
+        webViewPool.clearWebViewCaches()
+        val freed = MemorySaverManager.clearAppCache(app)
+        dohResolver.clearCache()
+        refreshMemorySnapshot()
+        showToast("Suspended ${toSuspend.size} tab(s), cleared ${freed / 1024} KB cache")
+    }
+
+    fun clearBrowsingData() {
+        viewModelScope.launch {
+            repository.clearHistory()
+            TabStateStore.clearAll(app)
+            webViewPool.clearWebViewCaches()
+            MemorySaverManager.clearAppCache(app)
+            dohResolver.clearCache()
+            runCatching {
+                WebStorage.getInstance().deleteAllData()
+                CookieManager.getInstance().removeAllCookies(null)
+                CookieManager.getInstance().flush()
+            }
+            refreshMemorySnapshot()
+            showToast("Cache, cookies, and history cleared")
+        }
+    }
+
+    fun refreshMemorySnapshot() {
+        _uiState.update { it.copy(deviceMemory = MemorySaverManager.snapshot(app, it.tabs)) }
+    }
+
+    fun clearDnsCache() {
+        dohResolver.clearCache()
+        showToast("DNS cache cleared")
+    }
+
+    fun testDohEndpoint(host: String) {
+        viewModelScope.launch {
+            val res = dohResolver.resolveHost(host, _uiState.value.settings)
+            _uiState.update {
+                it.copy(
+                    lastDnsResult = res,
+                    stats = it.stats.copy(
+                        dnsQueries = dohResolver.totalQueries.get(),
+                        dnsBlocked = dohResolver.totalBlocked.get(),
+                        dnsCacheHits = dohResolver.cacheHits.get()
+                    ),
+                    statusMessage = "${res.host}: ${res.statusNote} (${res.latencyMs}ms)"
+                )
+            }
+        }
+    }
+
+    fun clearFinishedDownloads() = viewModelScope.launch { repository.clearFinishedDownloads() }
+
+    private fun enforceMemoryPolicy() {
+        val state = _uiState.value
+        val mem = MemorySaverManager.snapshot(app, state.tabs)
+        val forceLow = state.settings.lowRamMode || mem.isLowMemory
+        val toSuspend = MemorySaverManager.selectTabsToSuspend(
+            tabs = state.tabs,
+            activeTabId = state.activeTabId,
+            mode = state.settings.memoryMode,
+            forceLowRam = forceLow
+        )
+        toSuspend.forEach { tabId ->
+            webViewPool.saveLiveTabState(tabId)
+            webViewPool.suspendTab(tabId)
+            _uiState.update { st ->
+                st.copy(tabs = st.tabs.map { if (it.id == tabId) it.copy(isSuspended = true, isLoading = false) else it })
+            }
+        }
+        _uiState.update { it.copy(deviceMemory = mem) }
+    }
+
+    private fun replaceTab(updated: TabItem) {
+        _uiState.update { st ->
+            st.copy(tabs = st.tabs.map { if (it.id == updated.id) updated else it })
+        }
+    }
+
+    fun saveSessionOnBackground() {
+        val st = _uiState.value
+        val liveSnapshots = webViewPool.saveAllLiveStates(st.tabs)
+        val mergedTabs = if (liveSnapshots.isEmpty()) st.tabs else {
+            st.tabs.map { tab ->
+                val snap = liveSnapshots[tab.id]
+                if (snap != null && snap.url.isNotBlank() && !snap.url.startsWith("about:")) {
+                    tab.copy(
+                        url = snap.url,
+                        title = snap.title.ifBlank { tab.title },
+                        canGoBack = snap.canGoBack,
+                        canGoForward = snap.canGoForward,
+                        isHttps = snap.url.startsWith("https://", true),
+                        lastActiveAt = if (tab.id == st.activeTabId) System.currentTimeMillis() else tab.lastActiveAt
+                    )
+                } else tab
+            }
+        }
+        if (mergedTabs !== st.tabs) {
+            _uiState.update { it.copy(tabs = mergedTabs) }
+        }
+        if (st.settings.restoreTabsOnStartup) {
+            sessionPersistScope.launch { repository.saveTabs(mergedTabs, st.activeTabId) }
+        }
+    }
+
+    private fun persistNormalTabs() {
+        val st = _uiState.value
+        if (st.settings.restoreTabsOnStartup) {
+            sessionPersistScope.launch { repository.saveTabs(st.tabs, st.activeTabId) }
+        }
+    }
+
+    @Synchronized
+    private fun scheduleStatsPersist() {
+        statsPersistJob?.cancel()
+        statsPersistJob = viewModelScope.launch {
+            delay(1500L)
+            repository.saveStats(_uiState.value.stats)
+        }
+    }
+
+    private fun showToast(msg: String) {
+        _uiState.update { it.copy(statusMessage = msg) }
+    }
+
+    // === WebViewCallbacks ===
+
+    override fun onPageStarted(tabId: Long, url: String) {
+        _uiState.update { st ->
+            st.copy(
+                tabs = st.tabs.map {
+                    if (it.id == tabId) it.copy(
+                        url = url,
+                        isLoading = true,
+                        loadProgress = 12,
+                        isHttps = url.startsWith("https://", true),
+                        isReaderMode = false,
+                        lastActiveAt = System.currentTimeMillis()
+                    ) else it
+                }
+            )
+        }
+    }
+
+    override fun onPageFinished(tabId: Long, url: String, title: String, canBack: Boolean, canForward: Boolean) {
+        _uiState.update { st ->
+            st.copy(
+                tabs = st.tabs.map {
+                    if (it.id == tabId) it.copy(
+                        url = url,
+                        title = title,
+                        isLoading = false,
+                        loadProgress = 100,
+                        canGoBack = canBack,
+                        canGoForward = canForward,
+                        isHttps = url.startsWith("https://", true)
+                    ) else it
+                }
+            )
+        }
+        persistNormalTabs()
+    }
+
+    override fun onNavigationStateChanged(
+        tabId: Long,
+        url: String,
+        title: String,
+        canBack: Boolean,
+        canForward: Boolean
+    ) {
+        _uiState.update { st ->
+            st.copy(
+                tabs = st.tabs.map {
+                    if (it.id == tabId) {
+                        val nextUrl = if (url.isNotBlank() && !url.startsWith("about:")) url else it.url
+                        it.copy(
+                            url = nextUrl,
+                            title = title.ifBlank { it.title },
+                            canGoBack = canBack,
+                            canGoForward = canForward,
+                            isHttps = nextUrl.startsWith("https://", true)
+                        )
+                    } else it
+                }
+            )
+        }
+    }
+
+    override fun onTitleChanged(tabId: Long, title: String) {
+        _uiState.update { st ->
+            st.copy(tabs = st.tabs.map { if (it.id == tabId) it.copy(title = title) else it })
+        }
+    }
+
+    override fun onProgressChanged(tabId: Long, progress: Int) {
+        _uiState.update { st ->
+            st.copy(tabs = st.tabs.map { if (it.id == tabId) it.copy(loadProgress = progress, isLoading = progress < 100) else it })
+        }
+    }
+
+    override fun onRequestFiltered(tabId: Long) {
+        _uiState.update { st ->
+            st.copy(stats = st.stats.copy(totalRequestsFiltered = st.stats.totalRequestsFiltered + 1))
+        }
+    }
+
+    override fun onDataSaved(tabId: Long, estimatedBytes: Long) {
+        _uiState.update { st ->
+            val updatedTabs = st.tabs.map {
+                if (it.id == tabId) {
+                    it.copy(estimatedBytesSaved = it.estimatedBytesSaved + estimatedBytes)
+                } else it
+            }
+            val s = st.stats
+            st.copy(
+                tabs = updatedTabs,
+                stats = s.copy(
+                    dataSaverRequestsSaved = s.dataSaverRequestsSaved + 1,
+                    dataSaverEstimatedBytesSaved = s.dataSaverEstimatedBytesSaved + estimatedBytes,
+                    totalEstimatedBytesSaved = s.totalEstimatedBytesSaved + estimatedBytes
+                )
+            )
+        }
+        scheduleStatsPersist()
+    }
+
+    override fun onRequestBlocked(tabId: Long, decision: FilterDecision) {
+        val isAdLike = decision.category == FilterCategory.AD ||
+            decision.category == FilterCategory.MALVERTISING ||
+            decision.category == FilterCategory.MINER ||
+            decision.category == FilterCategory.CUSTOM
+
+        _uiState.update { st ->
+            val updatedTabs = st.tabs.map {
+                if (it.id == tabId) {
+                    it.copy(
+                        blockedAds = it.blockedAds + if (isAdLike) 1 else 0,
+                        blockedTrackers = it.blockedTrackers + if (!isAdLike) 1 else 0,
+                        blockedRequests = it.blockedRequests + 1,
+                        estimatedBytesSaved = it.estimatedBytesSaved + decision.estimatedBytesSaved
+                    )
+                } else it
+            }
+            val s = st.stats
+            val nextStats = s.copy(
+                totalAdsBlocked = s.totalAdsBlocked + if (decision.category == FilterCategory.AD || decision.category == FilterCategory.CUSTOM) 1 else 0,
+                totalTrackersBlocked = s.totalTrackersBlocked + if (decision.category == FilterCategory.TRACKER || decision.category == FilterCategory.THIRD_PARTY) 1 else 0,
+                totalAnalyticsBlocked = s.totalAnalyticsBlocked + if (decision.category == FilterCategory.ANALYTICS) 1 else 0,
+                totalSocialBlocked = s.totalSocialBlocked + if (decision.category == FilterCategory.SOCIAL) 1 else 0,
+                totalMinersBlocked = s.totalMinersBlocked + if (decision.category == FilterCategory.MINER) 1 else 0,
+                totalFingerprintBlocked = s.totalFingerprintBlocked + if (decision.category == FilterCategory.FINGERPRINT) 1 else 0,
+                totalMalvertisingBlocked = s.totalMalvertisingBlocked + if (decision.category == FilterCategory.MALVERTISING) 1 else 0,
+                totalEstimatedBytesSaved = s.totalEstimatedBytesSaved + decision.estimatedBytesSaved
+            )
+            val blockedHost = webViewPool.getCurrentHost(tabId)
+            val nextSiteCounts = if (blockedHost.isNotBlank()) {
+                val updated = st.protectedSiteCounts.toMutableMap()
+                updated[blockedHost] = (updated[blockedHost] ?: 0) + 1
+                updated
+            } else st.protectedSiteCounts
+            st.copy(tabs = updatedTabs, stats = nextStats, protectedSiteCounts = nextSiteCounts)
+        }
+        scheduleStatsPersist()
+    }
+
+    override fun onParamsStripped(count: Int) {
+        _uiState.update { st ->
+            st.copy(stats = st.stats.copy(totalParamsStripped = st.stats.totalParamsStripped + count))
+        }
+        scheduleStatsPersist()
+    }
+
+    override fun onHttpsNavigation(upgraded: Boolean) {
+        _uiState.update { st ->
+            st.copy(
+                stats = st.stats.copy(
+                    httpsNavigations = st.stats.httpsNavigations + 1,
+                    httpUpgrades = st.stats.httpUpgrades + if (upgraded) 1 else 0
+                )
+            )
+        }
+        scheduleStatsPersist()
+    }
+
+    override fun onSecurityWarning(warning: SecurityWarningState) {
+        _uiState.update { it.copy(securityWarning = warning) }
+    }
+
+    override fun onDownloadRequested(url: String, contentDisposition: String?, mimeType: String?, contentLength: Long) {
+        if (!url.startsWith("https://", true) && !url.startsWith("http://", true)) {
+            showToast("Unsupported download link")
+            return
+        }
+        if (_uiState.value.settings.askWhereToDownload) {
+            val suggested = downloadManager.guessFileName(url, contentDisposition, mimeType)
+            _uiState.update {
+                it.copy(
+                    pendingDownload = PendingDownloadPrompt(
+                        url = url,
+                        suggestedFileName = suggested,
+                        contentDisposition = contentDisposition,
+                        mimeType = mimeType,
+                        contentLengthBytes = contentLength.coerceAtLeast(0L)
+                    )
+                )
+            }
+        } else {
+            val savedName = downloadManager.enqueue(
+                url = url,
+                contentDisposition = contentDisposition,
+                mimeType = mimeType,
+                targetDirPath = _uiState.value.settings.preferredDownloadStoragePath.ifBlank { null },
+                estimatedSizeBytes = contentLength.coerceAtLeast(0L)
+            )
+            if (savedName != null) {
+                showToast("Downloading $savedName")
+            }
+        }
+    }
+
+    override fun onShowFullscreen(view: View, callback: WebChromeClient.CustomViewCallback) {
+        fullscreenCallback = callback
+        _fullscreenView.value = view
+    }
+
+    override fun onHideFullscreen() {
+        fullscreenCallback?.onCustomViewHidden()
+        fullscreenCallback = null
+        _fullscreenView.value = null
+    }
+
+    override fun onRecordHistory(title: String, url: String) {
+        viewModelScope.launch(Dispatchers.IO) { repository.recordHistory(title, url) }
+    }
+
+    override fun onSiteSettingsLookup(host: String): SiteSettingEntity? =
+        _uiState.value.siteSettingsMap[UrlSanitizer.normalizeHost(host)]
+
+    override fun getCurrentSettings(): BrowserSettings = _uiState.value.settings
+
+    override fun isTabPrivate(tabId: Long): Boolean =
+        _uiState.value.tabs.firstOrNull { it.id == tabId }?.isPrivate ?: false
+
+    override fun onRenderProcessGone(tabId: Long, didCrash: Boolean) {
+        _uiState.update { st ->
+            st.copy(
+                tabs = st.tabs.map {
+                    if (it.id == tabId) {
+                        it.copy(isSuspended = true, isLoading = false, loadProgress = 0)
+                    } else it
+                },
+                statusMessage = if (didCrash) {
+                    "Renderer restarted after a page crash. Tap reload to restore."
+                } else {
+                    "Tab paused by Android to reclaim memory. Tap reload to resume."
+                }
+            )
+        }
+        refreshMemorySnapshot()
+    }
+
+    override fun onOpenUrlInNewTab(sourceTabId: Long, url: String) {
+        if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) return
+        val parentTab = _uiState.value.tabs.firstOrNull { it.id == sourceTabId }
+        val isPriv = parentTab?.isPrivate ?: _uiState.value.activeTab.isPrivate
+        val group = if (isPriv) "Private" else (parentTab?.groupName ?: "General")
+        val host = UrlSanitizer.extractHost(url)
+        if (adBlockEngine.isKnownThreatDomain(host)) {
+            _uiState.update {
+                it.copy(
+                    securityWarning = SecurityWarningState(
+                        url = url,
+                        host = host,
+                        reason = "Blocked locally by Raswave Malvertising / Crypto-Miner list.",
+                        isCertificateError = false
+                    )
+                )
+            }
+            return
+        }
+        viewModelScope.launch(Dispatchers.Main.immediate) {
+            if (parentTab != null && !parentTab.isHome && !parentTab.isSuspended) {
+                webViewPool.saveLiveTabState(parentTab.id)
+                webViewPool.captureThumbnail(parentTab.id)
+            }
+            createNewTab(
+                url = url,
+                isPrivate = isPriv,
+                groupName = group,
+                parentTabId = parentTab?.id
+            )
+        }
+    }
+
+    override fun getEnabledExtensions(): List<BrowserExtension> =
+        _uiState.value.extensions.filter { it.enabled }
+
+    override fun onCleared() {
+        super.onCleared()
+        webViewPool.destroyAll()
+    }
+}

@@ -1,0 +1,22 @@
+<resources>
+    <string name="app_name">Raswave</string>
+    <string name="app_full_name">Raswave Browser</string>
+    <string name="search_or_enter_url">Search or enter URL</string>
+    <string name="private_mode_label">Private Session</string>
+    <string name="nav_back">Back</string>
+    <string name="nav_forward">Forward</string>
+    <string name="nav_home">Home</string>
+    <string name="nav_tabs">Tabs</string>
+    <string name="nav_menu">Menu</string>
+    <string name="shield_status">Shields</string>
+    <string name="reload_page">Reload</string>
+    <string name="stop_loading">Stop</string>
+    <string name="close_label">Close</string>
+    <string name="new_tab">New Tab</string>
+    <string name="new_private_tab">Private Tab</string>
+    <string name="data_saved_estimate_note">Estimated from blocked request types</string>
+    <string name="doh_limitation_note">Android WebView resolves DNS internally through the OS stack. In-app DoH actively verifies navigation hosts, preflight safety checks, and filter list updates without altering Android Private DNS settings.</string>
+    <string name="private_limitation_note">Private tabs never save history, form data, or session state and clear cache/WebStorage on close. Android WebView uses a shared CookieManager singleton, so third-party cookies are blocked during private sessions.</string>
+    <string name="fingerprint_limitation_note">JavaScript mitigations reduce Canvas, WebGL, and AudioContext entropy. Full network-layer and Chromium binary fingerprint isolation requires a custom rendering engine beyond Android WebView.</string>
+    <string name="rust_core_status_fallback">Kotlin Engine Active (rust_core JNI ready — build ARM64 .so via cargo-ndk)</string>
+</resources>

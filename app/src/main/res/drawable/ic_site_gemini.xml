@@ -1,0 +1,26 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="64dp"
+    android:height="64dp"
+    android:viewportWidth="64"
+    android:viewportHeight="64">
+    <!-- Clean white tile -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M0,0h64v64h-64z" />
+    <!-- Google Gemini signature 4-point spark gradient -->
+    <path android:pathData="M32,10 C33.5,23 41,30.5 54,32 C41,33.5 33.5,41 32,54 C30.5,41 23,33.5 10,32 C23,30.5 30.5,23 32,10 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="12"
+                android:startY="12"
+                android:endX="52"
+                android:endY="52"
+                android:type="linear">
+                <item android:color="#4285F4" android:offset="0.0" />
+                <item android:color="#7B61FF" android:offset="0.52" />
+                <item android:color="#D96570" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+</vector>

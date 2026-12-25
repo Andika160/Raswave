@@ -1,0 +1,169 @@
+package com.example.core
+
+import android.content.Context
+import android.os.Bundle
+import android.os.Parcel
+import android.webkit.WebView
+import java.io.File
+import java.util.concurrent.Executors
+
+data class SavedTabWebState(
+    val webViewBundle: Bundle?,
+    val scrollX: Int,
+    val scrollY: Int,
+    val url: String
+)
+
+data class LiveTabSnapshot(
+    val url: String,
+    val title: String,
+    val canGoBack: Boolean,
+    val canGoForward: Boolean
+)
+
+/**
+ * Persists per-tab WebView state (back/forward navigation history + scroll position)
+ * to app-private files so closing and reopening Raswave can resume previous progress.
+ */
+object TabStateStore {
+
+    private const val DIR_NAME = "tab_states"
+    private const val KEY_WEB_BUNDLE = "wv_bundle"
+    private const val KEY_SCROLL_X = "scroll_x"
+    private const val KEY_SCROLL_Y = "scroll_y"
+    private const val KEY_URL = "url"
+
+    private val ioExecutor = Executors.newSingleThreadExecutor()
+
+    private fun stateDir(context: Context): File = File(context.filesDir, DIR_NAME)
+
+    private fun stateFile(context: Context, tabId: Long): File =
+        File(stateDir(context), "tab_${tabId}.state")
+
+    /**
+     * Must be invoked on the Main thread because it reads WebView state.
+     * Marshals the Bundle synchronously and writes bytes asynchronously on a dedicated IO thread.
+     */
+    fun saveFromWebView(context: Context, tabId: Long, webView: WebView): LiveTabSnapshot? {
+        val currentUrl = webView.url.orEmpty()
+        val currentTitle = webView.title.orEmpty()
+        val canBack = webView.canGoBack()
+        val canFwd = webView.canGoForward()
+
+        val webBundle = Bundle()
+        val history = runCatching { webView.saveState(webBundle) }.getOrNull()
+        val wrapper = Bundle().apply {
+            if (history != null && history.size > 0) {
+                putBundle(KEY_WEB_BUNDLE, webBundle)
+            }
+            putInt(KEY_SCROLL_X, webView.scrollX)
+            putInt(KEY_SCROLL_Y, webView.scrollY)
+            putString(KEY_URL, currentUrl)
+        }
+
+        val bytes = marshalBundle(wrapper)
+        if (bytes != null) {
+            val appCtx = context.applicationContext
+            ioExecutor.execute {
+                writeBytesAtomic(stateDir(appCtx), stateFile(appCtx, tabId), bytes)
+            }
+        }
+
+        return LiveTabSnapshot(
+            url = currentUrl,
+            title = currentTitle,
+            canGoBack = canBack,
+            canGoForward = canFwd
+        )
+    }
+
+    fun load(context: Context, tabId: Long): SavedTabWebState? {
+        val file = stateFile(context, tabId)
+        if (!file.exists()) return null
+        return runCatching {
+            val bytes = file.readBytes()
+            val bundle = unmarshalBundle(bytes) ?: return null
+            val webBundle = bundle.getBundle(KEY_WEB_BUNDLE)
+            SavedTabWebState(
+                webViewBundle = webBundle,
+                scrollX = bundle.getInt(KEY_SCROLL_X, 0),
+                scrollY = bundle.getInt(KEY_SCROLL_Y, 0),
+                url = bundle.getString(KEY_URL).orEmpty()
+            )
+        }.onFailure {
+            runCatching { file.delete() }
+        }.getOrNull()
+    }
+
+    fun delete(context: Context, tabId: Long) {
+        val appCtx = context.applicationContext
+        ioExecutor.execute {
+            runCatching { stateFile(appCtx, tabId).delete() }
+        }
+    }
+
+    fun clearAll(context: Context) {
+        val appCtx = context.applicationContext
+        ioExecutor.execute {
+            runCatching {
+                stateDir(appCtx).listFiles()?.forEach { it.delete() }
+            }
+        }
+    }
+
+    fun pruneExcept(context: Context, activeTabIds: Set<Long>) {
+        val appCtx = context.applicationContext
+        ioExecutor.execute {
+            runCatching {
+                stateDir(appCtx).listFiles()?.forEach { file ->
+                    val name = file.name
+                    if (name.startsWith("tab_") && name.endsWith(".state")) {
+                        val id = name.removePrefix("tab_").removeSuffix(".state").toLongOrNull()
+                        if (id == null || id !in activeTabIds) {
+                            file.delete()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    internal fun marshalBundle(bundle: Bundle): ByteArray? {
+        val parcel = Parcel.obtain()
+        return try {
+            parcel.writeBundle(bundle)
+            parcel.marshall()
+        } catch (_: Throwable) {
+            null
+        } finally {
+            parcel.recycle()
+        }
+    }
+
+    internal fun unmarshalBundle(bytes: ByteArray): Bundle? {
+        if (bytes.isEmpty()) return null
+        val parcel = Parcel.obtain()
+        return try {
+            parcel.unmarshall(bytes, 0, bytes.size)
+            parcel.setDataPosition(0)
+            parcel.readBundle(TabStateStore::class.java.classLoader)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            parcel.recycle()
+        }
+    }
+
+    private fun writeBytesAtomic(dir: File, target: File, bytes: ByteArray) {
+        runCatching {
+            if (!dir.exists()) dir.mkdirs()
+            val tmp = File(dir, "${target.name}.tmp")
+            tmp.writeBytes(bytes)
+            if (target.exists()) target.delete()
+            if (!tmp.renameTo(target)) {
+                target.writeBytes(bytes)
+                tmp.delete()
+            }
+        }
+    }
+}

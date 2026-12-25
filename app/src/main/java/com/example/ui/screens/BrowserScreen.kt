@@ -1,0 +1,1645 @@
+package com.example.ui.screens
+
+import android.view.ViewGroup
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.MoreHoriz
+import androidx.compose.material.icons.filled.NorthWest
+import androidx.compose.material.icons.filled.Public
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.Home
+import androidx.compose.material.icons.outlined.IosShare
+import androidx.compose.material.icons.outlined.MenuBook
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.example.core.BookmarkEntity
+import com.example.core.BrowserSettings
+import com.example.core.BrowserUiState
+import com.example.core.HistoryEntity
+import com.example.core.StartPageBackground
+import com.example.core.TabItem
+import com.example.core.ThemeMode
+import com.example.core.UrlSanitizer
+import com.example.core.VisualCache
+import com.example.core.WebViewPool
+import com.example.ui.components.FaviconBadge
+import com.example.ui.components.GroupedSeparator
+import com.example.ui.components.InsetGroupedSection
+import com.example.ui.components.SettingToggleRow
+import com.example.ui.components.formatBytes
+import com.example.ui.components.formatTimeShort
+import com.example.ui.components.hasBundledSiteLogo
+import kotlinx.coroutines.delay
+import com.example.ui.theme.LocalAppStrings
+import com.example.ui.theme.PrivateAccentDark
+import com.example.ui.theme.PrivatePillDark
+import com.example.ui.theme.ShieldGreenDark
+import com.example.ui.theme.ShieldGreenLight
+import com.example.ui.theme.StartBgDuskDark
+import com.example.ui.theme.StartBgDuskLight
+import com.example.ui.theme.StartBgMistDark
+import com.example.ui.theme.StartBgMistLight
+import com.example.ui.theme.StartBgSandDark
+import com.example.ui.theme.StartBgSandLight
+import com.example.ui.theme.StartBgSlateDark
+import com.example.ui.theme.StartBgSlateLight
+import com.example.ui.theme.WarnAmberDark
+
+private data class FavoritePreset(val label: String, val url: String, val bookmarkId: Long? = null)
+
+private val DefaultFavorites = listOf(
+    FavoritePreset("Facebook", "https://www.facebook.com"),
+    FavoritePreset("Google", "https://www.google.com"),
+    FavoritePreset("Instagram", "https://www.instagram.com"),
+    FavoritePreset("YouTube", "https://www.youtube.com"),
+    FavoritePreset("X", "https://x.com"),
+    FavoritePreset("ChatGPT", "https://chatgpt.com"),
+    FavoritePreset("Claude", "https://claude.ai"),
+    FavoritePreset("Gemini", "https://gemini.google.com")
+)
+
+private fun normalizeFavKey(url: String): String =
+    url.trim().trimEnd('/').lowercase().replace("://www.", "://")
+
+@Composable
+fun BrowserScreen(
+    state: BrowserUiState,
+    webViewPool: WebViewPool,
+    bookmarks: List<BookmarkEntity>,
+    history: List<HistoryEntity>,
+    onSubmitUrl: (String) -> Unit,
+    onOmniboxQueryChange: (String) -> Unit,
+    onClearSuggestions: () -> Unit,
+    onBack: () -> Unit,
+    onForward: () -> Unit,
+    onHome: () -> Unit,
+    onReloadOrStop: () -> Unit,
+    onSharePage: () -> Unit,
+    onOpenTabs: () -> Unit,
+    onOpenMenu: () -> Unit,
+    onOpenShields: () -> Unit,
+    onOpenPrivacy: () -> Unit,
+    onFindQueryChange: (String) -> Unit,
+    onFindNext: (Boolean) -> Unit,
+    onCloseFind: () -> Unit,
+    onContinueSuspendedTab: () -> Unit,
+    onReloadSuspendedTab: () -> Unit,
+    onExitPrivate: () -> Unit,
+    onAddFavorite: (String, String) -> Unit,
+    onDeleteFavorite: (Long) -> Unit,
+    onUpdateSettings: ((BrowserSettings) -> BrowserSettings) -> Unit
+) {
+    val strings = LocalAppStrings.current
+    val activeTab = state.activeTab
+    val focusManager = LocalFocusManager.current
+    var isEditing by remember { mutableStateOf(false) }
+    var searchInput by remember { mutableStateOf("") }
+    var showEditStartPage by remember { mutableStateOf(false) }
+    val searchFocusRequester = remember { FocusRequester() }
+
+    val animDuration = if (state.settings.reduceMotion) 0 else 180
+    val isDark = when (state.settings.themeMode) {
+        ThemeMode.SYSTEM -> isSystemInDarkTheme()
+        ThemeMode.DARK -> true
+        ThemeMode.LIGHT -> false
+    }
+
+    val startPageBgColor = when (state.settings.startPageBackground) {
+        StartPageBackground.CLEAN -> MaterialTheme.colorScheme.background
+        StartPageBackground.MIST -> if (isDark) StartBgMistDark else StartBgMistLight
+        StartPageBackground.SAND -> if (isDark) StartBgSandDark else StartBgSandLight
+        StartPageBackground.SLATE -> if (isDark) StartBgSlateDark else StartBgSlateLight
+        StartPageBackground.DUSK -> if (isDark) StartBgDuskDark else StartBgDuskLight
+    }
+
+    LaunchedEffect(isEditing) {
+        if (isEditing) {
+            searchInput = activeTab.url
+            runCatching { searchFocusRequester.requestFocus() }
+        }
+    }
+
+    BackHandler(enabled = isEditing) {
+        isEditing = false
+        focusManager.clearFocus()
+        onClearSuggestions()
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(if (activeTab.isHome) startPageBgColor else MaterialTheme.colorScheme.background)
+            .imePadding()
+    ) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            // Subtle top status safe area
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(
+                        if (activeTab.isHome) startPageBgColor else MaterialTheme.colorScheme.surface
+                    )
+                    .statusBarsPadding()
+            )
+
+            // Find on Page bar when active
+            AnimatedVisibility(
+                visible = state.findInPageVisible,
+                enter = fadeIn(tween(animDuration)),
+                exit = fadeOut(tween(animDuration))
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.surface)
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    BasicTextField(
+                        value = state.findInPageQuery,
+                        onValueChange = onFindQueryChange,
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface),
+                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                            .testTag("find_in_page_input")
+                    )
+                    IconButton(onClick = { onFindNext(false) }) {
+                        Icon(Icons.Default.KeyboardArrowUp, contentDescription = "Previous match")
+                    }
+                    IconButton(onClick = { onFindNext(true) }) {
+                        Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Next match")
+                    }
+                    IconButton(onClick = onCloseFind) {
+                        Icon(Icons.Default.Close, contentDescription = "Close find bar")
+                    }
+                }
+            }
+
+            // Main Viewport: Start Page, Recovery Panel, or Full-Bleed WebView
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+            ) {
+                when {
+                    activeTab.isHome -> SafariStartPage(
+                        state = state,
+                        activeTab = activeTab,
+                        bookmarks = bookmarks,
+                        history = history,
+                        isDark = isDark,
+                        onOpenUrl = { onSubmitUrl(it) },
+                        onOpenPrivacy = onOpenPrivacy,
+                        onEditStartPage = { showEditStartPage = true },
+                        onExitPrivate = onExitPrivate,
+                        onAddFavorite = onAddFavorite,
+                        onDeleteFavorite = onDeleteFavorite
+                    )
+
+                    activeTab.isSuspended -> SuspendedTabRecoveryPanel(
+                        tab = activeTab,
+                        onContinue = onContinueSuspendedTab,
+                        onReload = onReloadSuspendedTab
+                    )
+
+                    else -> key(activeTab.id, activeTab.isSuspended) {
+                        AndroidView(
+                            modifier = Modifier.fillMaxSize(),
+                            factory = { activityCtx ->
+                                val wv = webViewPool.getOrCreate(activeTab, activityCtx)
+                                (wv.parent as? ViewGroup)?.removeView(wv)
+                                if (wv.url.isNullOrBlank() && activeTab.url.isNotBlank()) {
+                                    webViewPool.restoreOrLoadTab(activeTab, activityCtx)
+                                }
+                                wv
+                            },
+                            update = { _ -> }
+                        )
+                    }
+                }
+
+                // Focused Search Interface Overlay docked directly above keyboard
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = isEditing,
+                    enter = fadeIn(tween(animDuration)),
+                    exit = fadeOut(tween(animDuration))
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(MaterialTheme.colorScheme.background.copy(alpha = 0.96f))
+                            .clickable {
+                                isEditing = false
+                                focusManager.clearFocus()
+                                onClearSuggestions()
+                            }
+                    ) {
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .align(Alignment.BottomCenter)
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                            reverseLayout = false
+                        ) {
+                            val trimmedQuery = searchInput.trim()
+                            val bmMatches = if (trimmedQuery.length >= 2) {
+                                bookmarks.filter {
+                                    it.title.contains(trimmedQuery, true) || it.url.contains(trimmedQuery, true)
+                                }.take(3)
+                            } else emptyList()
+
+                            if (state.omniboxSuggestions.isNotEmpty()) {
+                                item {
+                                    Text(
+                                        "HISTORY",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                                    )
+                                }
+                                items(state.omniboxSuggestions.take(4), key = { "hi_${it.id}" }) { item ->
+                                    SuggestionRow(
+                                        icon = Icons.Outlined.History,
+                                        title = item.title,
+                                        subtitle = item.url,
+                                        onClick = {
+                                            isEditing = false
+                                            focusManager.clearFocus()
+                                            onClearSuggestions()
+                                            onSubmitUrl(item.url)
+                                        },
+                                        onFillQuery = {
+                                            searchInput = item.url
+                                            onOmniboxQueryChange(item.url)
+                                        }
+                                    )
+                                }
+                            }
+
+                            if (bmMatches.isNotEmpty()) {
+                                item {
+                                    Text(
+                                        "BOOKMARKS",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                                    )
+                                }
+                                items(bmMatches, key = { "bm_${it.id}" }) { bm ->
+                                    SuggestionRow(
+                                        icon = Icons.Default.Bookmark,
+                                        title = bm.title,
+                                        subtitle = bm.url,
+                                        onClick = {
+                                            isEditing = false
+                                            focusManager.clearFocus()
+                                            onClearSuggestions()
+                                            onSubmitUrl(bm.url)
+                                        }
+                                    )
+                                }
+                            }
+
+                            if (state.searchHints.isNotEmpty()) {
+                                item {
+                                    Text(
+                                        "SUGGESTIONS",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                                    )
+                                }
+                                items(state.searchHints, key = { "hint_$it" }) { hint ->
+                                    SuggestionRow(
+                                        icon = Icons.Default.Search,
+                                        title = hint,
+                                        subtitle = null,
+                                        onClick = {
+                                            isEditing = false
+                                            focusManager.clearFocus()
+                                            onClearSuggestions()
+                                            onSubmitUrl(hint)
+                                        },
+                                        onFillQuery = {
+                                            searchInput = hint
+                                            onOmniboxQueryChange(hint)
+                                        }
+                                    )
+                                }
+                            }
+
+                            if (trimmedQuery.isNotEmpty()) {
+                                val isUrlLike = trimmedQuery.startsWith("http://", true) ||
+                                    trimmedQuery.startsWith("https://", true) ||
+                                    (!trimmedQuery.contains(' ') && trimmedQuery.contains('.'))
+                                item(key = "direct_query_hint") {
+                                    SuggestionRow(
+                                        icon = if (isUrlLike) Icons.Default.Public else Icons.Default.Search,
+                                        title = if (isUrlLike) "Go to $trimmedQuery" else "Search for \"$trimmedQuery\"",
+                                        subtitle = if (isUrlLike) "Open website" else state.settings.searchEngine.label,
+                                        highlight = true,
+                                        onClick = {
+                                            isEditing = false
+                                            focusManager.clearFocus()
+                                            onClearSuggestions()
+                                            onSubmitUrl(trimmedQuery)
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // === Floating Bottom Address Bar + Compact Safari Toolbar ===
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(
+                        if (isEditing) MaterialTheme.colorScheme.background
+                        else if (activeTab.isHome) startPageBgColor
+                        else MaterialTheme.colorScheme.surface.copy(alpha = 0.98f)
+                    )
+                    .windowInsetsPadding(WindowInsets.navigationBars)
+            ) {
+                // Hairline loading progress bar right above the search bar
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(2.5.dp)
+                ) {
+                    if (activeTab.isLoading) {
+                        LinearProgressIndicator(
+                            progress = { (activeTab.loadProgress / 100f).coerceIn(0.06f, 1f) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(2.5.dp)
+                                .testTag("page_loading_bar"),
+                            color = if (activeTab.isPrivate) PrivateAccentDark else MaterialTheme.colorScheme.primary,
+                            trackColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                        )
+                    }
+                }
+
+                // Floating Pill Address Bar
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    val pillBg = when {
+                        activeTab.isPrivate && isDark -> PrivatePillDark
+                        activeTab.isPrivate -> Color(0xFFECEBF8)
+                        else -> MaterialTheme.colorScheme.surface
+                    }
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .widthIn(max = 620.dp)
+                            .height(48.dp)
+                            .shadow(
+                                elevation = if (isDark) 2.dp else 5.dp,
+                                shape = RoundedCornerShape(24.dp),
+                                ambientColor = Color.Black.copy(alpha = 0.08f),
+                                spotColor = Color.Black.copy(alpha = 0.10f)
+                            )
+                            .clickable(enabled = !isEditing) { isEditing = true },
+                        shape = RoundedCornerShape(24.dp),
+                        color = pillBg,
+                        border = BorderStroke(
+                            width = if (isEditing) 1.5.dp else 0.5.dp,
+                            color = if (isEditing) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+                        )
+                    ) {
+                        if (isEditing) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(start = 14.dp, end = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Search,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Box(modifier = Modifier.weight(1f)) {
+                                    if (searchInput.isEmpty()) {
+                                        Text(
+                                            text = if (activeTab.isPrivate) strings.searchPrivatelyPlaceholder else strings.searchOrEnterPlaceholder,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    BasicTextField(
+                                        value = searchInput,
+                                        onValueChange = {
+                                            searchInput = it
+                                            onOmniboxQueryChange(it)
+                                        },
+                                        singleLine = true,
+                                        textStyle = MaterialTheme.typography.bodyLarge.copy(
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        ),
+                                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                                        keyboardActions = KeyboardActions(
+                                            onGo = {
+                                                isEditing = false
+                                                focusManager.clearFocus()
+                                                onClearSuggestions()
+                                                onSubmitUrl(searchInput)
+                                            }
+                                        ),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .focusRequester(searchFocusRequester)
+                                            .testTag("omnibox_input")
+                                    )
+                                }
+                                if (searchInput.isNotEmpty()) {
+                                    IconButton(
+                                        onClick = {
+                                            searchInput = ""
+                                            onClearSuggestions()
+                                        },
+                                        modifier = Modifier.testTag("omnibox_clear_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Close,
+                                            contentDescription = "Clear",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                                TextButton(
+                                    onClick = {
+                                        isEditing = false
+                                        focusManager.clearFocus()
+                                        onClearSuggestions()
+                                    }
+                                ) {
+                                    Text(strings.cancel, style = MaterialTheme.typography.labelLarge)
+                                }
+                            }
+                        } else {
+                            // Collapsed Safari-style Address Pill
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(horizontal = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                IconButton(
+                                    onClick = onOpenShields,
+                                    modifier = Modifier.testTag("shields_button")
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = when {
+                                                activeTab.isPrivate -> Icons.Default.VisibilityOff
+                                                activeTab.isHome -> Icons.Default.Shield
+                                                activeTab.isHttps -> Icons.Default.Lock
+                                                else -> Icons.Default.LockOpen
+                                            },
+                                            contentDescription = "Website security & shields",
+                                            tint = when {
+                                                activeTab.isPrivate -> PrivateAccentDark
+                                                activeTab.isHome -> MaterialTheme.colorScheme.primary
+                                                activeTab.isHttps -> if (isDark) ShieldGreenDark else ShieldGreenLight
+                                                else -> WarnAmberDark
+                                            },
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+
+                                // Centered domain / placeholder
+                                Row(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(horizontal = 4.dp),
+                                    horizontalArrangement = Arrangement.Center,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = when {
+                                            activeTab.isHome && activeTab.isPrivate -> strings.searchPrivately
+                                            activeTab.isHome -> strings.searchOrEnterWebsite
+                                            else -> activeTab.host.ifBlank { activeTab.url }
+                                        },
+                                        style = MaterialTheme.typography.bodyMedium.copy(
+                                            fontWeight = if (activeTab.isHome) FontWeight.Normal else FontWeight.Medium
+                                        ),
+                                        color = if (activeTab.isHome) {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurface
+                                        },
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        textAlign = TextAlign.Center
+                                    )
+                                    if (activeTab.blockedRequests > 0) {
+                                        Spacer(Modifier.width(6.dp))
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(CircleShape)
+                                                .background(MaterialTheme.colorScheme.primaryContainer)
+                                                .padding(horizontal = 6.dp, vertical = 1.dp)
+                                        ) {
+                                            Text(
+                                                text = activeTab.blockedRequests.coerceAtMost(99).toString(),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                        }
+                                    }
+                                }
+
+                                IconButton(
+                                    onClick = {
+                                        if (activeTab.isHome) isEditing = true else onReloadOrStop()
+                                    },
+                                    modifier = Modifier.testTag("omnibox_reload_button")
+                                ) {
+                                    Icon(
+                                        imageVector = when {
+                                            activeTab.isHome -> Icons.Default.Search
+                                            activeTab.isLoading -> Icons.Default.Close
+                                            else -> Icons.Default.Refresh
+                                        },
+                                        contentDescription = when {
+                                            activeTab.isHome -> "Search"
+                                            activeTab.isLoading -> "Stop"
+                                            else -> "Reload"
+                                        },
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(19.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Compact Safari-Inspired Bottom Toolbar (hidden while typing to maximize screen)
+                if (!isEditing) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .padding(horizontal = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceEvenly
+                    ) {
+                        val iconColor = if (activeTab.isPrivate) PrivateAccentDark else MaterialTheme.colorScheme.primary
+                        val disabledColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
+
+                        IconButton(
+                            onClick = onBack,
+                            enabled = activeTab.canGoBack || !activeTab.isHome,
+                            modifier = Modifier.testTag("bottom_back_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = "Back",
+                                tint = if (activeTab.canGoBack || !activeTab.isHome) iconColor else disabledColor,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = onForward,
+                            enabled = activeTab.canGoForward,
+                            modifier = Modifier.testTag("bottom_forward_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                                contentDescription = "Forward",
+                                tint = if (activeTab.canGoForward) iconColor else disabledColor,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = onHome,
+                            enabled = !activeTab.isHome || state.settings.customHomepage.isNotBlank(),
+                            modifier = Modifier.testTag("bottom_home_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Home,
+                                contentDescription = "Home",
+                                tint = if (!activeTab.isHome || state.settings.customHomepage.isNotBlank()) iconColor else disabledColor,
+                                modifier = Modifier.size(23.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = onSharePage,
+                            enabled = !activeTab.isHome,
+                            modifier = Modifier.testTag("bottom_share_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.IosShare,
+                                contentDescription = "Share",
+                                tint = if (!activeTab.isHome) iconColor else disabledColor,
+                                modifier = Modifier.size(21.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = onOpenTabs,
+                            modifier = Modifier.testTag("bottom_tabs_button")
+                        ) {
+                            // Clean Safari-inspired overlapping tabs icon with count
+                            Box(
+                                modifier = Modifier
+                                    .size(24.dp)
+                                    .border(1.6.dp, iconColor, RoundedCornerShape(6.dp)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = state.tabs.size.coerceAtMost(99).toString(),
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = iconColor
+                                )
+                            }
+                        }
+                        IconButton(
+                            onClick = onOpenMenu,
+                            modifier = Modifier.testTag("bottom_menu_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.MoreHoriz,
+                                contentDescription = "Page menu",
+                                tint = iconColor,
+                                modifier = Modifier.size(24.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showEditStartPage) {
+        EditStartPageSheet(
+            settings = state.settings,
+            isDark = isDark,
+            onDismiss = { showEditStartPage = false },
+            onUpdateSettings = onUpdateSettings
+        )
+    }
+}
+
+@Composable
+private fun SuggestionRow(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    title: String,
+    subtitle: String?,
+    highlight: Boolean = false,
+    onClick: () -> Unit,
+    onFillQuery: (() -> Unit)? = null
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onClick() },
+        shape = RoundedCornerShape(12.dp),
+        color = if (highlight) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f) else MaterialTheme.colorScheme.surface
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 14.dp, end = if (onFillQuery != null) 4.dp else 14.dp, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = if (highlight) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(Modifier.width(12.dp))
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(vertical = 5.dp)
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontWeight = if (highlight) FontWeight.Medium else FontWeight.Normal
+                    ),
+                    color = if (highlight) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (!subtitle.isNullOrBlank()) {
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            if (onFillQuery != null) {
+                IconButton(onClick = onFillQuery) {
+                    Icon(
+                        imageVector = Icons.Default.NorthWest,
+                        contentDescription = "Insert into search bar",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun SafariStartPage(
+    state: BrowserUiState,
+    activeTab: TabItem,
+    bookmarks: List<BookmarkEntity>,
+    history: List<HistoryEntity>,
+    isDark: Boolean,
+    onOpenUrl: (String) -> Unit,
+    onOpenPrivacy: () -> Unit,
+    onEditStartPage: () -> Unit,
+    onExitPrivate: () -> Unit,
+    onAddFavorite: (String, String) -> Unit,
+    onDeleteFavorite: (Long) -> Unit
+) {
+    val strings = LocalAppStrings.current
+    var showAddFavorite by remember { mutableStateOf(false) }
+    var pendingDeleteFav by remember { mutableStateOf<FavoritePreset?>(null) }
+    val s = state.settings
+    val stats = state.stats
+    val totalBlocked = stats.totalAdsBlocked +
+        stats.totalTrackersBlocked +
+        stats.totalAnalyticsBlocked +
+        stats.totalSocialBlocked +
+        stats.totalMinersBlocked +
+        stats.totalFingerprintBlocked +
+        stats.totalMalvertisingBlocked
+
+    val readingList = remember(bookmarks) {
+        bookmarks.filter { it.folder.equals("Reading List", ignoreCase = true) }
+    }
+    val favoriteBookmarks = remember(bookmarks) {
+        bookmarks.filterNot { it.folder.equals("Reading List", ignoreCase = true) }
+    }
+    val frequentlyVisited = remember(history) {
+        history
+            .groupBy { UrlSanitizer.extractHost(it.url) }
+            .filter { it.key.isNotBlank() }
+            .entries
+            .sortedByDescending { it.value.size }
+            .take(6)
+            .map { it.value.first() }
+    }
+
+    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .widthIn(max = 660.dp),
+            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(26.dp)
+        ) {
+            // Minimal Brand Wordmark Header (small logo + clean editorial spacing)
+            item {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(30.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(
+                                if (activeTab.isPrivate) PrivateAccentDark else MaterialTheme.colorScheme.primary
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = if (activeTab.isPrivate) Icons.Default.VisibilityOff else Icons.Default.Shield,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (activeTab.isPrivate) strings.privateBrowsingTitle else "Raswave",
+                            style = MaterialTheme.typography.headlineMedium,
+                            color = MaterialTheme.colorScheme.onBackground
+                        )
+                        if (activeTab.isPrivate) {
+                            Text(
+                                text = strings.privateBrowsingSubtitle,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    if (activeTab.isPrivate) {
+                        Surface(
+                            onClick = onExitPrivate,
+                            shape = RoundedCornerShape(999.dp),
+                            color = PrivateAccentDark.copy(alpha = 0.16f),
+                            border = BorderStroke(0.8.dp, PrivateAccentDark.copy(alpha = 0.5f)),
+                            modifier = Modifier.testTag("exit_private_button")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Visibility,
+                                    contentDescription = strings.turnOffPrivate,
+                                    tint = PrivateAccentDark,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Text(
+                                    text = strings.turnOffPrivate,
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = PrivateAccentDark
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Favorites Grid (Safari style with authentic brand logos + add/remove custom)
+            if (s.showFavorites) {
+                item {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = strings.favorites,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onBackground
+                            )
+                            IconButton(
+                                onClick = { showAddFavorite = true },
+                                modifier = Modifier.testTag("add_favorite_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Add,
+                                    contentDescription = "Add favorite",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                        }
+                        val favs = remember(favoriteBookmarks) {
+                            val userFavs = favoriteBookmarks.map {
+                                FavoritePreset(it.title, it.url, bookmarkId = it.id)
+                            }
+                            (DefaultFavorites + userFavs).distinctBy { normalizeFavKey(it.url) }
+                        }
+                        val gridEntries: List<FavoritePreset?> = remember(favs) { favs + null }
+                        val rows = remember(gridEntries) { gridEntries.chunked(4) }
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(16.dp)
+                        ) {
+                            rows.forEach { rowItems ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    rowItems.forEach { fav ->
+                                        if (fav != null) {
+                                            Column(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .clip(RoundedCornerShape(12.dp))
+                                                    .combinedClickable(
+                                                        onClick = { onOpenUrl(fav.url) },
+                                                        onLongClick = {
+                                                            if (fav.bookmarkId != null) {
+                                                                pendingDeleteFav = fav
+                                                            }
+                                                        }
+                                                    )
+                                                    .padding(vertical = 2.dp),
+                                                horizontalAlignment = Alignment.CenterHorizontally
+                                            ) {
+                                                FaviconBadge(
+                                                    host = UrlSanitizer.extractHost(fav.url),
+                                                    label = fav.label,
+                                                    size = 56.dp,
+                                                    cornerRadius = 15.dp
+                                                )
+                                                Spacer(Modifier.height(6.dp))
+                                                Text(
+                                                    text = fav.label,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onBackground,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    textAlign = TextAlign.Center
+                                                )
+                                            }
+                                        } else {
+                                            Column(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .clip(RoundedCornerShape(12.dp))
+                                                    .clickable { showAddFavorite = true }
+                                                    .padding(vertical = 2.dp)
+                                                    .testTag("add_favorite_tile"),
+                                                horizontalAlignment = Alignment.CenterHorizontally
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(56.dp)
+                                                        .clip(RoundedCornerShape(15.dp))
+                                                        .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f))
+                                                        .border(
+                                                            width = 1.dp,
+                                                            color = MaterialTheme.colorScheme.outlineVariant,
+                                                            shape = RoundedCornerShape(15.dp)
+                                                        ),
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Default.Add,
+                                                        contentDescription = "Add custom favorite",
+                                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        modifier = Modifier.size(24.dp)
+                                                    )
+                                                }
+                                                Spacer(Modifier.height(6.dp))
+                                                Text(
+                                                    text = strings.add,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    textAlign = TextAlign.Center
+                                                )
+                                            }
+                                        }
+                                    }
+                                    repeat(4 - rowItems.size) {
+                                        Spacer(Modifier.weight(1f))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Privacy Report Minimal Editorial Card (Safari style)
+            if (s.showPrivacyReport) {
+                item {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = strings.privacyReport,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onBackground
+                        )
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onOpenPrivacy() },
+                            shape = RoundedCornerShape(18.dp),
+                            color = MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(18.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(16.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(44.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(MaterialTheme.colorScheme.primaryContainer),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Shield,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = if (totalBlocked == 0L) "Shields Ready" else "$totalBlocked Trackers & Ads Blocked",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Spacer(Modifier.height(2.dp))
+                                    val baseSummary = if (stats.loadedRuleCount > 0) {
+                                        "${stats.loadedRuleCount} filter rules · ${if (s.dohEnabled) "DoH active" else "DoH off"}"
+                                    } else {
+                                        "Real-time request filtering active"
+                                    }
+                                    val dataSaverSummary = when {
+                                        stats.dataSaverEstimatedBytesSaved > 0L -> " · Data Saver: ${formatBytes(stats.dataSaverEstimatedBytesSaved)} saved*"
+                                        s.dataSaverEnabled -> " · Data Saver on"
+                                        else -> ""
+                                    }
+                                    Text(
+                                        text = baseSummary + dataSaverSummary,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Frequently Visited (strictly from real history)
+            if (s.showFrequentlyVisited && frequentlyVisited.isNotEmpty()) {
+                item {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = strings.frequentlyVisited,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onBackground
+                        )
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            items(frequentlyVisited, key = { "freq_${it.id}" }) { item ->
+                                val host = UrlSanitizer.extractHost(item.url)
+                                Surface(
+                                    modifier = Modifier
+                                        .width(120.dp)
+                                        .clickable { onOpenUrl(item.url) },
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = MaterialTheme.colorScheme.surface,
+                                    border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant)
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        FaviconBadge(host = host, label = item.title, size = 32.dp, cornerRadius = 8.dp)
+                                        Text(
+                                            text = item.title.ifBlank { host },
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = host,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Reading List (real bookmarks in "Reading List" folder)
+            if (s.showReadingList && readingList.isNotEmpty()) {
+                item {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = strings.readingList,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onBackground
+                        )
+                        InsetGroupedSection {
+                            readingList.take(4).forEachIndexed { idx, item ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { onOpenUrl(item.url) }
+                                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.MenuBook,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(Modifier.width(12.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(item.title, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(UrlSanitizer.extractHost(item.url), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                                    }
+                                }
+                                if (idx < readingList.take(4).lastIndex) GroupedSeparator(startPadding = 46.dp)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Recently Visited
+            if (s.showRecentlyVisited && history.isNotEmpty() && !activeTab.isPrivate) {
+                item {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = strings.recentlyVisited,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onBackground
+                        )
+                        InsetGroupedSection {
+                            history.take(4).forEachIndexed { idx, item ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { onOpenUrl(item.url) }
+                                        .padding(horizontal = 16.dp, vertical = 11.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    FaviconBadge(host = UrlSanitizer.extractHost(item.url), label = item.title, size = 28.dp, cornerRadius = 7.dp)
+                                    Spacer(Modifier.width(12.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(item.title, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(formatTimeShort(item.visitedAt), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                }
+                                if (idx < history.take(4).lastIndex) GroupedSeparator(startPadding = 56.dp)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Edit Start Page Pill Button (Safari signature footer)
+            item {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp, bottom = 12.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Surface(
+                        onClick = onEditStartPage,
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier.testTag("edit_start_page_button")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Tune,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = strings.editStartPage,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showAddFavorite) {
+        val context = LocalContext.current
+        var nameInput by remember { mutableStateOf("") }
+        var urlInput by remember { mutableStateOf("") }
+        var urlError by remember { mutableStateOf<String?>(null) }
+        var isCheckingIcon by remember { mutableStateOf(false) }
+
+        val trimmedUrl = urlInput.trim()
+        val normalizedUrl = if (trimmedUrl.contains("://")) trimmedUrl else "https://$trimmedUrl"
+        val previewHost = if (trimmedUrl.isNotBlank()) UrlSanitizer.extractHost(normalizedUrl) else ""
+        val hasValidDomain = previewHost.contains('.') && previewHost.substringAfterLast('.').length >= 2
+
+        val faviconVersion by VisualCache.faviconVersion.collectAsState()
+        val hasBundled = remember(previewHost) { hasValidDomain && hasBundledSiteLogo(previewHost) }
+        val hasCachedIcon = remember(previewHost, faviconVersion) {
+            hasValidDomain && !hasBundled && VisualCache.getFavicon(context, previewHost) != null
+        }
+
+        LaunchedEffect(previewHost, hasValidDomain, hasBundled) {
+            if (!hasValidDomain || hasBundled) {
+                isCheckingIcon = false
+                return@LaunchedEffect
+            }
+            if (VisualCache.getFavicon(context, previewHost) != null) {
+                isCheckingIcon = false
+                return@LaunchedEffect
+            }
+            isCheckingIcon = true
+            delay(400)
+            VisualCache.ensureFavicon(context, normalizedUrl, forceRetry = true)
+            isCheckingIcon = false
+        }
+
+        AlertDialog(
+            onDismissRequest = { showAddFavorite = false },
+            title = { Text(strings.addFavoriteTitle) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            if (hasValidDomain) {
+                                FaviconBadge(
+                                    host = previewHost,
+                                    label = nameInput.ifBlank { previewHost },
+                                    size = 46.dp,
+                                    cornerRadius = 12.dp,
+                                    autoFetch = false
+                                )
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .size(46.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(MaterialTheme.colorScheme.surface),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Public,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                }
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = nameInput.trim().ifBlank {
+                                        if (hasValidDomain) previewHost else strings.favoriteUrlLabel
+                                    },
+                                    style = MaterialTheme.typography.titleSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Spacer(Modifier.height(2.dp))
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    if (isCheckingIcon) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(12.dp),
+                                            strokeWidth = 1.6.dp
+                                        )
+                                    }
+                                    Text(
+                                        text = when {
+                                            !hasValidDomain -> strings.favoriteWebIconWaiting
+                                            hasBundled || hasCachedIcon -> strings.favoriteWebIconMatched
+                                            isCheckingIcon -> strings.favoriteWebIconChecking
+                                            else -> strings.favoriteWebIconDefault
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (hasBundled || hasCachedIcon) {
+                                            ShieldGreenDark
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        maxLines = 2
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = nameInput,
+                        onValueChange = { nameInput = it },
+                        label = { Text(strings.favoriteNameLabel) },
+                        placeholder = { Text("e.g. Tokopedia") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("favorite_name_input")
+                    )
+                    OutlinedTextField(
+                        value = urlInput,
+                        onValueChange = {
+                            urlInput = it
+                            urlError = null
+                        },
+                        label = { Text(strings.favoriteUrlLabel) },
+                        placeholder = { Text("example.com") },
+                        isError = urlError != null,
+                        supportingText = urlError?.let { msg -> { Text(msg) } },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("favorite_url_input")
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (trimmedUrl.isNotBlank() && hasValidDomain) {
+                            onAddFavorite(nameInput.trim(), normalizedUrl)
+                            showAddFavorite = false
+                        } else {
+                            urlError = strings.favoriteUrlError
+                        }
+                    },
+                    modifier = Modifier.testTag("save_favorite_button")
+                ) {
+                    Text(strings.add)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAddFavorite = false }) { Text(strings.cancel) }
+            }
+        )
+    }
+
+    pendingDeleteFav?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteFav = null },
+            title = { Text(strings.removeFavoriteTitle) },
+            text = { Text("Remove \"${target.label}\" from your Start Page favorites?") },
+            confirmButton = {
+                Button(onClick = {
+                    target.bookmarkId?.let(onDeleteFavorite)
+                    pendingDeleteFav = null
+                }) {
+                    Text(strings.delete)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteFav = null }) { Text(strings.cancel) }
+            }
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun EditStartPageSheet(
+    settings: BrowserSettings,
+    isDark: Boolean,
+    onDismiss: () -> Unit,
+    onUpdateSettings: ((BrowserSettings) -> BrowserSettings) -> Unit
+) {
+    val strings = LocalAppStrings.current
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.background
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(18.dp)
+        ) {
+            Text(strings.customizeStartPage, style = MaterialTheme.typography.headlineSmall)
+
+            InsetGroupedSection {
+                SettingToggleRow(strings.favorites, null, settings.showFavorites, { v -> onUpdateSettings { it.copy(showFavorites = v) } }, "sp_favs")
+                GroupedSeparator()
+                SettingToggleRow(strings.privacyReport, null, settings.showPrivacyReport, { v -> onUpdateSettings { it.copy(showPrivacyReport = v) } }, "sp_privacy")
+                GroupedSeparator()
+                SettingToggleRow(strings.frequentlyVisited, null, settings.showFrequentlyVisited, { v -> onUpdateSettings { it.copy(showFrequentlyVisited = v) } }, "sp_freq")
+                GroupedSeparator()
+                SettingToggleRow(strings.readingList, null, settings.showReadingList, { v -> onUpdateSettings { it.copy(showReadingList = v) } }, "sp_reading")
+                GroupedSeparator()
+                SettingToggleRow(strings.recentlyVisited, null, settings.showRecentlyVisited, { v -> onUpdateSettings { it.copy(showRecentlyVisited = v) } }, "sp_recent")
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = strings.startPageBackground.uppercase(),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(start = 6.dp)
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    StartPageBackground.entries.forEach { preset ->
+                        val swatch = when (preset) {
+                            StartPageBackground.CLEAN -> MaterialTheme.colorScheme.surface
+                            StartPageBackground.MIST -> if (isDark) StartBgMistDark else StartBgMistLight
+                            StartPageBackground.SAND -> if (isDark) StartBgSandDark else StartBgSandLight
+                            StartPageBackground.SLATE -> if (isDark) StartBgSlateDark else StartBgSlateLight
+                            StartPageBackground.DUSK -> if (isDark) StartBgDuskDark else StartBgDuskLight
+                        }
+                        val selected = settings.startPageBackground == preset
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.clickable { onUpdateSettings { it.copy(startPageBackground = preset) } }
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(swatch)
+                                    .border(
+                                        width = if (selected) 2.5.dp else 1.dp,
+                                        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+                                        shape = RoundedCornerShape(14.dp)
+                                    )
+                            )
+                            Text(preset.label, style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SuspendedTabRecoveryPanel(
+    tab: TabItem,
+    onContinue: () -> Unit,
+    onReload: () -> Unit
+) {
+    val strings = LocalAppStrings.current
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .padding(24.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Surface(
+            shape = RoundedCornerShape(22.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+            modifier = Modifier.widthIn(max = 380.dp)
+        ) {
+            Column(
+                modifier = Modifier.padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Memory,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(32.dp)
+                )
+                Text(strings.tabPaused, style = MaterialTheme.typography.headlineSmall)
+                Text(
+                    text = tab.host.ifBlank { tab.url },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = strings.tabPausedSubtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(
+                        onClick = onContinue,
+                        modifier = Modifier.testTag("resume_tab_button")
+                    ) {
+                        Text(strings.continueLabel)
+                    }
+                    OutlinedButton(
+                        onClick = onReload,
+                        modifier = Modifier.testTag("reload_suspended_tab_button")
+                    ) {
+                        Text(strings.reload)
+                    }
+                }
+            }
+        }
+    }
+}

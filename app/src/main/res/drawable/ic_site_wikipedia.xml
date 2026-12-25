@@ -1,0 +1,17 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="64dp"
+    android:height="64dp"
+    android:viewportWidth="64"
+    android:viewportHeight="64">
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M0,0h64v64h-64z" />
+    <!-- Left serif W stroke -->
+    <path
+        android:fillColor="#111111"
+        android:pathData="M8,18 L18.5,18 L18.5,20.2 L16,20.6 C15.2,20.8 15,21.4 15.4,22.4 L22.8,41.2 L29.2,25.5 L26.9,21.2 C26.4,20.4 25.8,20.2 24.4,20.2 L24.4,18 L34.2,18 L34.2,20.2 L32.2,20.5 C31.4,20.7 31.3,21.3 31.7,22.1 L39.2,41.2 L46.2,22.4 C46.6,21.3 46.3,20.7 45.2,20.5 L43,20.2 L43,18 L55.5,18 L55.5,20.2 L53.4,20.5 C52.2,20.8 51.4,21.5 50.8,23.2 L40.3,48 L38.1,48 L30.8,29.5 L23.4,48 L21.1,48 L11.1,22.6 C10.6,21.2 10.1,20.7 9,20.5 L8,20.2 Z" />
+    <!-- Overlapping inner serif V for Wikipedia's signature double-V W -->
+    <path
+        android:fillColor="#111111"
+        android:pathData="M29.8,18 L39.6,18 L39.6,20.2 L37.7,20.5 C36.9,20.7 36.7,21.3 37.1,22.3 L39.5,28 L37.4,33.2 L32.4,22 C31.9,21 31.5,20.6 29.8,20.2 Z" />
+</vector>

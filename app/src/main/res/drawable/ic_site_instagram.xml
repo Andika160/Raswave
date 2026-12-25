@@ -1,0 +1,39 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="64dp"
+    android:height="64dp"
+    android:viewportWidth="64"
+    android:viewportHeight="64">
+    <!-- Signature Instagram radial gradient -->
+    <path android:pathData="M0,0h64v64h-64z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="16"
+                android:centerY="60"
+                android:gradientRadius="72"
+                android:type="radial">
+                <item android:color="#FEDA75" android:offset="0.0" />
+                <item android:color="#FA7E1E" android:offset="0.28" />
+                <item android:color="#D62976" android:offset="0.58" />
+                <item android:color="#962FBF" android:offset="0.82" />
+                <item android:color="#4F5BD5" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Rounded camera outline -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M23,13 L41,13 C46.5,13 51,17.5 51,23 L51,41 C51,46.5 46.5,51 41,51 L23,51 C17.5,51 13,46.5 13,41 L13,23 C13,17.5 17.5,13 23,13 Z"
+        android:strokeWidth="4"
+        android:strokeColor="#FFFFFF" />
+    <!-- Lens circle -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M32,22.5 A9.5,9.5 0 1,1 31.99,22.5 Z"
+        android:strokeWidth="4"
+        android:strokeColor="#FFFFFF" />
+    <!-- Flash dot -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M43,18.8 A2.4,2.4 0 1,1 42.99,18.8 Z" />
+</vector>

@@ -1,0 +1,17 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="64dp"
+    android:height="64dp"
+    android:viewportWidth="64"
+    android:viewportHeight="64">
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M0,0h64v64h-64z" />
+    <!-- YouTube red rounded rectangle -->
+    <path
+        android:fillColor="#FF0000"
+        android:pathData="M53.8,22.2 C53.3,20.2 51.7,18.6 49.7,18.1 C46.1,17.1 32,17.1 32,17.1 C32,17.1 17.9,17.1 14.3,18.1 C12.3,18.6 10.7,20.2 10.2,22.2 C9.2,25.8 9.2,32 9.2,32 C9.2,32 9.2,38.2 10.2,41.8 C10.7,43.8 12.3,45.4 14.3,45.9 C17.9,46.9 32,46.9 32,46.9 C32,46.9 46.1,46.9 49.7,45.9 C51.7,45.4 53.3,43.8 53.8,41.8 C54.8,38.2 54.8,32 54.8,32 C54.8,32 54.8,25.8 53.8,22.2 Z" />
+    <!-- Centered white play triangle -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M27.4,38.6 L39.2,32 L27.4,25.4 Z" />
+</vector>

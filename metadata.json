@@ -1,0 +1,6 @@
+{
+  "name": "Raswave",
+  "description": "Raswave — lightweight privacy-focused Android browser with AdBlock, anti-tracking, DNS-over-HTTPS, Data Saver, fingerprinting mitigation, and Memory Saver.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

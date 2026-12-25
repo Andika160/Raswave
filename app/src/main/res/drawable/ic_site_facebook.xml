@@ -1,0 +1,13 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="64dp"
+    android:height="64dp"
+    android:viewportWidth="64"
+    android:viewportHeight="64">
+    <path
+        android:fillColor="#1877F2"
+        android:pathData="M0,0h64v64h-64z" />
+    <!-- Crisp white Facebook 'f' -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M37.5,64 L37.5,41 L45.3,41 L46.6,32 L37.5,32 L37.5,26.2 C37.5,23.6 38.2,21.8 42,21.8 L47,21.8 L47,13.6 C46.1,13.5 43.2,13.2 39.7,13.2 C32.5,13.2 27.6,17.6 27.6,25.6 L27.6,32 L19.8,32 L19.8,41 L27.6,41 L27.6,64 Z" />
+</vector>

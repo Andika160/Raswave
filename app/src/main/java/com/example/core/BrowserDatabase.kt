@@ -1,0 +1,248 @@
+package com.example.core
+
+import androidx.room.Dao
+import androidx.room.Database
+import androidx.room.Entity
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.PrimaryKey
+import androidx.room.Query
+import androidx.room.RoomDatabase
+import kotlinx.coroutines.flow.Flow
+
+@Entity(tableName = "bookmarks")
+data class BookmarkEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val title: String,
+    val url: String,
+    val folder: String = "General",
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "history")
+data class HistoryEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val title: String,
+    val url: String,
+    val visitedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "downloads")
+data class DownloadEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val fileName: String,
+    val url: String,
+    val localPath: String,
+    val mimeType: String,
+    val totalBytes: Long = 0L,
+    val downloadedBytes: Long = 0L,
+    val status: String = "QUEUED", // QUEUED, DOWNLOADING, PAUSED, COMPLETED, FAILED, CANCELLED
+    val sha256: String = "",
+    val errorMessage: String = "",
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "custom_rules")
+data class CustomFilterRuleEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val rule: String,
+    val enabled: Boolean = true,
+    val source: String = "USER",
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "filter_subscriptions")
+data class FilterSubscriptionEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val name: String,
+    val url: String,
+    val enabled: Boolean = true,
+    val lastUpdatedAt: Long = 0L,
+    val ruleCount: Int = 0
+)
+
+@Entity(tableName = "site_settings")
+data class SiteSettingEntity(
+    @PrimaryKey val host: String,
+    val shieldsEnabled: Boolean = true,
+    val javascriptAllowed: Boolean = true,
+    val desktopMode: Boolean = false
+)
+
+@Entity(tableName = "saved_tabs")
+data class SavedTabEntity(
+    @PrimaryKey val id: Long,
+    val url: String,
+    val title: String,
+    val isPinned: Boolean,
+    val groupName: String,
+    val desktopMode: Boolean,
+    val lastActiveAt: Long,
+    val isActive: Boolean
+)
+
+@Entity(tableName = "kv_settings")
+data class KvSettingEntity(
+    @PrimaryKey val key: String,
+    val value: String
+)
+
+@Dao
+interface BookmarkDao {
+    @Query("SELECT * FROM bookmarks ORDER BY folder ASC, createdAt DESC")
+    fun observeAll(): Flow<List<BookmarkEntity>>
+
+    @Query("SELECT DISTINCT folder FROM bookmarks ORDER BY folder ASC")
+    fun observeFolders(): Flow<List<String>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insert(entity: BookmarkEntity)
+
+    @Query("DELETE FROM bookmarks WHERE id = :id")
+    suspend fun deleteById(id: Long)
+
+    @Query("SELECT COUNT(*) FROM bookmarks WHERE url = :url AND folder != 'Reading List'")
+    suspend fun countByUrlExcludingReadingList(url: String): Int
+
+    @Query("SELECT COUNT(*) FROM bookmarks WHERE url = :url AND folder = :folder")
+    suspend fun countByUrlInFolder(url: String, folder: String): Int
+}
+
+@Dao
+interface HistoryDao {
+    @Query("SELECT * FROM history ORDER BY visitedAt DESC LIMIT 300")
+    fun observeRecent(): Flow<List<HistoryEntity>>
+
+    @Query("SELECT * FROM history WHERE title LIKE '%' || :q || '%' OR url LIKE '%' || :q || '%' ORDER BY visitedAt DESC LIMIT 12")
+    suspend fun search(q: String): List<HistoryEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insert(entity: HistoryEntity)
+
+    @Query("DELETE FROM history WHERE id = :id")
+    suspend fun deleteById(id: Long)
+
+    @Query("DELETE FROM history")
+    suspend fun clearAll()
+}
+
+@Dao
+interface DownloadDao {
+    @Query("SELECT * FROM downloads ORDER BY createdAt DESC")
+    fun observeAll(): Flow<List<DownloadEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insert(entity: DownloadEntity): Long
+
+    @Query("UPDATE downloads SET downloadedBytes = :downloaded, totalBytes = :total, status = :status, sha256 = :sha, errorMessage = :err WHERE id = :id")
+    suspend fun updateProgress(
+        id: Long,
+        downloaded: Long,
+        total: Long,
+        status: String,
+        sha: String = "",
+        err: String = ""
+    )
+
+    @Query("UPDATE downloads SET localPath = :localPath WHERE id = :id")
+    suspend fun updateLocalPath(id: Long, localPath: String)
+
+    @Query("DELETE FROM downloads WHERE id = :id")
+    suspend fun deleteById(id: Long)
+
+    @Query("DELETE FROM downloads WHERE status IN ('COMPLETED', 'FAILED', 'CANCELLED')")
+    suspend fun clearFinished()
+}
+
+@Dao
+interface FilterDao {
+    @Query("SELECT * FROM custom_rules ORDER BY createdAt DESC")
+    fun observeCustomRules(): Flow<List<CustomFilterRuleEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertRule(entity: CustomFilterRuleEntity)
+
+    @Query("UPDATE custom_rules SET enabled = :enabled WHERE id = :id")
+    suspend fun setRuleEnabled(id: Long, enabled: Boolean)
+
+    @Query("DELETE FROM custom_rules WHERE id = :id")
+    suspend fun deleteRule(id: Long)
+
+    @Query("SELECT * FROM filter_subscriptions ORDER BY id ASC")
+    fun observeSubscriptions(): Flow<List<FilterSubscriptionEntity>>
+
+    @Query("SELECT * FROM filter_subscriptions ORDER BY id ASC")
+    suspend fun getSubscriptionsOnce(): List<FilterSubscriptionEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertSubscription(entity: FilterSubscriptionEntity): Long
+
+    @Query("UPDATE filter_subscriptions SET enabled = :enabled WHERE id = :id")
+    suspend fun setSubscriptionEnabled(id: Long, enabled: Boolean)
+
+    @Query("UPDATE filter_subscriptions SET lastUpdatedAt = :updatedAt, ruleCount = :ruleCount WHERE id = :id")
+    suspend fun updateSubscriptionMeta(id: Long, updatedAt: Long, ruleCount: Int)
+
+    @Query("DELETE FROM filter_subscriptions WHERE id = :id")
+    suspend fun deleteSubscription(id: Long)
+}
+
+@Dao
+interface SiteSettingDao {
+    @Query("SELECT * FROM site_settings ORDER BY host ASC")
+    fun observeAll(): Flow<List<SiteSettingEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: SiteSettingEntity)
+
+    @Query("DELETE FROM site_settings WHERE host = :host")
+    suspend fun delete(host: String)
+}
+
+@Dao
+interface SavedTabDao {
+    @Query("SELECT * FROM saved_tabs ORDER BY isPinned DESC, lastActiveAt DESC")
+    suspend fun getAll(): List<SavedTabEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(tabs: List<SavedTabEntity>)
+
+    @Query("DELETE FROM saved_tabs")
+    suspend fun clearAll()
+}
+
+@Dao
+interface KvSettingDao {
+    @Query("SELECT * FROM kv_settings")
+    suspend fun getAll(): List<KvSettingEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun put(entry: KvSettingEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun putAll(entries: List<KvSettingEntity>)
+}
+
+@Database(
+    entities = [
+        BookmarkEntity::class,
+        HistoryEntity::class,
+        DownloadEntity::class,
+        CustomFilterRuleEntity::class,
+        FilterSubscriptionEntity::class,
+        SiteSettingEntity::class,
+        SavedTabEntity::class,
+        KvSettingEntity::class
+    ],
+    version = 1,
+    exportSchema = false
+)
+abstract class BrowserDatabase : RoomDatabase() {
+    abstract fun bookmarkDao(): BookmarkDao
+    abstract fun historyDao(): HistoryDao
+    abstract fun downloadDao(): DownloadDao
+    abstract fun filterDao(): FilterDao
+    abstract fun siteSettingDao(): SiteSettingDao
+    abstract fun savedTabDao(): SavedTabDao
+    abstract fun kvSettingDao(): KvSettingDao
+}

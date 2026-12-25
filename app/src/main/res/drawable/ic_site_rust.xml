@@ -1,0 +1,30 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="64dp"
+    android:height="64dp"
+    android:viewportWidth="64"
+    android:viewportHeight="64">
+    <!-- Clean light background for high-contrast Rust gear -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M0,0h64v64h-64z" />
+    <!-- Outer gear teeth -->
+    <path
+        android:fillColor="#111111"
+        android:pathData="M32,8 L35.5,8 L36.6,12.5 A19.5,19.5 0 0,1 40.8,14 L44.6,11.2 L47.2,13.4 L45.2,17.7 A19.5,19.5 0 0,1 48,21.5 L52.6,21.4 L53.8,24.7 L49.9,27.3 A19.5,19.5 0 0,1 50.4,32 L54.6,34.1 L53.8,37.6 L49.2,37.9 A19.5,19.5 0 0,1 47.1,42.3 L49.5,46.4 L46.9,49 L42.9,46.5 A19.5,19.5 0 0,1 38.4,48.6 L38.1,53.2 L34.6,54 L32.5,49.8 A19.5,19.5 0 0,1 27.8,49.3 L25.2,53.2 L21.9,52 L22,47.4 A19.5,19.5 0 0,1 18.2,44.6 L13.9,46.6 L11.7,44 L14.5,40.2 A19.5,19.5 0 0,1 13,36 L8.5,34.9 L8.5,31.4 L13,30.3 A19.5,19.5 0 0,1 14.5,26.1 L11.7,22.3 L13.9,19.7 L18.2,21.7 A19.5,19.5 0 0,1 22,18.9 L21.9,14.3 L25.2,13.1 L27.8,17 A19.5,19.5 0 0,1 31.4,16.5 Z" />
+    <!-- Inner gear cutout -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M32,16.8 A15.2,15.2 0 1,1 31.99,16.8 Z" />
+    <!-- Bold serif R inside Rust cog -->
+    <path
+        android:fillColor="#111111"
+        android:pathData="M21,22 L34.5,22 C39.8,22 42.5,24.6 42.5,28.8 C42.5,32 40.6,34.4 37.5,35.4 L43,43 L37.2,43 L32.4,35.8 L27,35.8 L27,43 L21,43 Z M27,26.8 L27,31.2 L33.6,31.2 C35.6,31.2 36.8,30.2 36.8,29 C36.8,27.8 35.6,26.8 33.6,26.8 Z" />
+    <!-- Horizontal rivet bars -->
+    <path
+        android:fillColor="#111111"
+        android:pathData="M18.5,39.5h12v3.5h-12z" />
+    <!-- Top cog rivet dot -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M32,12.5 A1.8,1.8 0 1,1 31.99,12.5 Z" />
+</vector>

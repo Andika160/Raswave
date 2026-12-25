@@ -1,0 +1,268 @@
+package com.example.core
+
+enum class ThemeMode(val label: String) {
+    SYSTEM("System"),
+    DARK("Dark"),
+    LIGHT("Light")
+}
+
+enum class ProtectionLevel(val label: String, val subtitle: String) {
+    STANDARD("Standard", "Blocks ads, trackers, miners, and malicious domains with high site compatibility."),
+    STRICT("Strict", "Adds third-party script/pixel blocking, strict HTTPS-first, and stronger fingerprinting mitigation."),
+    CUSTOM("Custom", "Uses your individual filter, cookie, referrer, and script controls.")
+}
+
+enum class MemoryMode(
+    val label: String,
+    val maxActiveTabs: Int,
+    val suspendAfterSecs: Long,
+    val autoClearCacheMb: Long,
+    val summary: String
+) {
+    BALANCED("Balanced", 3, 180L, 96L, "Ideal for 3 GB RAM devices. Suspends idle tabs after 3 min."),
+    PERFORMANCE("Performance", 6, 600L, 160L, "Keeps up to 6 live tabs ready for instant switching."),
+    ULTRA_SAVER("Ultra Saver", 1, 45L, 48L, "Aggressive 2 GB RAM optimization. Only 1 active WebView kept live.")
+}
+
+enum class DohProvider(val label: String, val endpoint: String, val blocksThreats: Boolean) {
+    CLOUDFLARE("Cloudflare", "https://cloudflare-dns.com/dns-query", false),
+    CLOUDFLARE_SECURITY("Cloudflare Security", "https://security.cloudflare-dns.com/dns-query", true),
+    QUAD9("Quad9 (Malware Block)", "https://dns.quad9.net:5053/dns-query", true),
+    ADGUARD("AdGuard DNS (Ad Block)", "https://dns.adguard-dns.com/resolve", true),
+    GOOGLE("Google DoH", "https://dns.google/resolve", false),
+    CUSTOM("Custom Endpoint", "", false)
+}
+
+enum class SearchEngine(val label: String, val searchUrlTemplate: String, val homeUrl: String) {
+    DUCKDUCKGO("DuckDuckGo", "https://duckduckgo.com/?q=%s", "https://duckduckgo.com"),
+    BRAVE("Brave Search", "https://search.brave.com/search?q=%s", "https://search.brave.com"),
+    STARTPAGE("Startpage", "https://www.startpage.com/sp/search?query=%s", "https://www.startpage.com"),
+    GOOGLE("Google", "https://www.google.com/search?q=%s", "https://www.google.com")
+}
+
+enum class FilterCategory(val code: String, val label: String) {
+    AD("AD", "Ads"),
+    TRACKER("TRACKER", "Trackers"),
+    ANALYTICS("ANALYTICS", "Analytics"),
+    SOCIAL("SOCIAL", "Social"),
+    MINER("MINER", "Crypto Miners"),
+    FINGERPRINT("FINGERPRINT", "Fingerprinting"),
+    MALVERTISING("MALVERTISING", "Malvertising"),
+    THIRD_PARTY("THIRD_PARTY", "Third-Party"),
+    CUSTOM("CUSTOM", "Custom Rules"),
+    ALLOWED("ALLOWED", "Allowed");
+
+    companion object {
+        fun fromCode(code: String): FilterCategory =
+            entries.firstOrNull { it.code == code } ?: AD
+    }
+}
+
+enum class AppLanguage(
+    val code: String,
+    val label: String,
+    val acceptLanguageHeader: String
+) {
+    ENGLISH("en", "English", "en-US,en;q=0.9"),
+    INDONESIAN("id", "Bahasa Indonesia", "id-ID,id;q=0.9,en-US;q=0.8")
+}
+
+enum class ScreenRoute {
+    BROWSER,
+    TABS,
+    PRIVACY,
+    BOOKMARKS,
+    HISTORY,
+    DOWNLOADS,
+    MEMORY,
+    EXTENSIONS,
+    SETTINGS,
+    ABOUT
+}
+
+data class FilterDecision(
+    val blocked: Boolean,
+    val category: FilterCategory,
+    val matchedRule: String,
+    val estimatedBytesSaved: Long
+)
+
+data class TabItem(
+    val id: Long,
+    val url: String = "",
+    val title: String = "New Tab",
+    val isPrivate: Boolean = false,
+    val isPinned: Boolean = false,
+    val isSuspended: Boolean = false,
+    val desktopMode: Boolean = false,
+    val groupName: String = "General",
+    val lastActiveAt: Long = System.currentTimeMillis(),
+    val blockedAds: Int = 0,
+    val blockedTrackers: Int = 0,
+    val blockedRequests: Int = 0,
+    val estimatedBytesSaved: Long = 0L,
+    val isLoading: Boolean = false,
+    val loadProgress: Int = 0,
+    val canGoBack: Boolean = false,
+    val canGoForward: Boolean = false,
+    val isHttps: Boolean = false,
+    val hasTlsError: Boolean = false,
+    val hasUnsavedForm: Boolean = false,
+    val isReaderMode: Boolean = false,
+    val parentTabId: Long? = null
+) {
+    val isHome: Boolean get() = url.isBlank()
+    val host: String get() = UrlSanitizer.extractHost(url)
+    val estimatedRamMb: Double
+        get() = when {
+            isHome -> 2.5
+            isSuspended -> 0.4
+            else -> 42.0
+        }
+}
+
+enum class StartPageBackground(val label: String) {
+    CLEAN("Clean"),
+    MIST("Mist"),
+    SAND("Sand"),
+    SLATE("Slate"),
+    DUSK("Dusk")
+}
+
+data class BrowserSettings(
+    val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    val dynamicColor: Boolean = false,
+    val protectionLevel: ProtectionLevel = ProtectionLevel.STANDARD,
+    val adBlockEnabled: Boolean = true,
+    val antiTrackingEnabled: Boolean = true,
+    val blockThirdPartyScripts: Boolean = false,
+    val blockThirdPartyCookies: Boolean = true,
+    val stripTrackingParams: Boolean = true,
+    val sendDoNotTrack: Boolean = true,
+    val referrerPolicyStrict: Boolean = true,
+    val fingerprintProtectionEnabled: Boolean = true,
+    val httpsFirst: Boolean = true,
+    val blockPopups: Boolean = true,
+    val safeBrowsingEnabled: Boolean = true,
+    val dohEnabled: Boolean = true,
+    val dohProvider: DohProvider = DohProvider.CLOUDFLARE_SECURITY,
+    val customDohEndpoint: String = "",
+    val memoryMode: MemoryMode = MemoryMode.BALANCED,
+    val lowRamMode: Boolean = false,
+    val searchEngine: SearchEngine = SearchEngine.DUCKDUCKGO,
+    val customHomepage: String = "",
+    val textZoomPercent: Int = 100,
+    val restoreTabsOnStartup: Boolean = true,
+    val javascriptEnabled: Boolean = true,
+    val showFavorites: Boolean = true,
+    val showFrequentlyVisited: Boolean = true,
+    val showRecentlyVisited: Boolean = true,
+    val showReadingList: Boolean = true,
+    val showPrivacyReport: Boolean = true,
+    val startPageBackground: StartPageBackground = StartPageBackground.CLEAN,
+    val reduceMotion: Boolean = false,
+    val dataSaverEnabled: Boolean = false,
+    val dataSaverBlockImages: Boolean = false,
+    val dataSaverBlockFontsAndMedia: Boolean = true,
+    val dataSaverPreferCache: Boolean = true,
+    val askWhereToDownload: Boolean = true,
+    val searchSuggestionsEnabled: Boolean = true,
+    val openCrossSiteLinksInNewTab: Boolean = true,
+    val language: AppLanguage = AppLanguage.ENGLISH,
+    val updateManifestUrl: String = "",
+    val customDownloadTreeUri: String = "",
+    val customDownloadFolderLabel: String = "",
+    val preferredDownloadStoragePath: String = ""
+)
+
+data class DownloadStorageOption(
+    val id: String,
+    val label: String,
+    val freeSpaceLabel: String,
+    val path: String
+)
+
+data class PendingDownloadPrompt(
+    val url: String,
+    val suggestedFileName: String,
+    val contentDisposition: String?,
+    val mimeType: String?,
+    val contentLengthBytes: Long
+)
+
+data class PrivacyStatsSnapshot(
+    val totalAdsBlocked: Long = 0L,
+    val totalTrackersBlocked: Long = 0L,
+    val totalAnalyticsBlocked: Long = 0L,
+    val totalSocialBlocked: Long = 0L,
+    val totalMinersBlocked: Long = 0L,
+    val totalFingerprintBlocked: Long = 0L,
+    val totalMalvertisingBlocked: Long = 0L,
+    val totalRequestsFiltered: Long = 0L,
+    val totalParamsStripped: Long = 0L,
+    val totalEstimatedBytesSaved: Long = 0L,
+    val httpsNavigations: Long = 0L,
+    val httpUpgrades: Long = 0L,
+    val dnsQueries: Long = 0L,
+    val dnsBlocked: Long = 0L,
+    val dnsCacheHits: Long = 0L,
+    val loadedRuleCount: Int = 0,
+    val dataSaverRequestsSaved: Long = 0L,
+    val dataSaverEstimatedBytesSaved: Long = 0L
+)
+
+data class DeviceMemorySnapshot(
+    val totalRamMb: Long = 0L,
+    val availableRamMb: Long = 0L,
+    val isLowMemory: Boolean = false,
+    val appHeapUsedMb: Double = 0.0,
+    val appHeapMaxMb: Double = 0.0,
+    val webViewCacheMb: Double = 0.0,
+    val liveTabCount: Int = 0,
+    val suspendedTabCount: Int = 0
+)
+
+data class SitePermissionEntry(
+    val host: String,
+    val shieldsEnabled: Boolean = true,
+    val javascriptAllowed: Boolean = true,
+    val desktopMode: Boolean = false
+)
+
+data class WebApiAuditItem(
+    val capability: String,
+    val status: AuditStatus,
+    val detail: String
+)
+
+enum class AuditStatus(val label: String) {
+    ENFORCED("Enforced"),
+    PARTIAL("Partial (JS)"),
+    UNSUPPORTED("WebView Limit")
+}
+
+data class SecurityWarningState(
+    val url: String,
+    val host: String,
+    val reason: String,
+    val isCertificateError: Boolean
+)
+
+data class AppUpdateInfo(
+    val versionName: String,
+    val versionCode: Int,
+    val apkUrl: String,
+    val changelog: String = "",
+    val localApkPath: String? = null
+)
+
+data class AppUpdateUiState(
+    val visible: Boolean = false,
+    val checking: Boolean = false,
+    val downloading: Boolean = false,
+    val downloadProgress: Int = 0,
+    val statusMessage: String? = null,
+    val errorMessage: String? = null,
+    val availableUpdate: AppUpdateInfo? = null,
+    val readyApkPath: String? = null
+)

@@ -1,0 +1,13 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="64dp"
+    android:height="64dp"
+    android:viewportWidth="64"
+    android:viewportHeight="64">
+    <path
+        android:fillColor="#000000"
+        android:pathData="M0,0h64v64h-64z" />
+    <!-- Iconic X geometric mark -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M36.3,29.1 L49.5,14 L46.4,14 L34.9,27.1 L25.8,14 L15.2,14 L29,34 L15.2,50 L18.3,50 L30.4,36.1 L40,50 L50.6,50 Z M32,34.1 L30.6,32.1 L19.5,16.4 L24.3,16.4 L33.2,29.1 L34.6,31.1 L46.3,47.7 L41.5,47.7 Z" />
+</vector>
