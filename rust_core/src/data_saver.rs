@@ -45,11 +45,12 @@ pub fn should_open_cross_site_in_new_tab(
         return false;
     }
 
-    if is_same_site(&current_lower, &target_lower) {
+    let current_host = extract_host(&current_lower);
+    let target_host = extract_host(&target_lower);
+    if is_same_site(&current_host, &target_host) {
         return false;
     }
 
-    let target_host = extract_host(&target_lower);
     // Never disrupt OAuth / SSO sign-in redirects by isolating them in a new tab.
     if OAUTH_HOST_HINTS.iter().any(|h| target_host == *h || target_host.ends_with(&format!(".{h}")))
         && OAUTH_PATH_HINTS.iter().any(|p| target_lower.contains(p))

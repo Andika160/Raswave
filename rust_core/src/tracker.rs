@@ -86,7 +86,12 @@ pub fn extract_host(raw_url: &str) -> String {
 }
 
 pub fn registrable_domain(host: &str) -> String {
-    let clean = normalize_host(host);
+    let trimmed = host.trim();
+    let clean = if trimmed.contains("://") || trimmed.contains('/') {
+        extract_host(trimmed)
+    } else {
+        normalize_host(trimmed)
+    };
     let parts: Vec<&str> = clean.split('.').filter(|p| !p.is_empty()).collect();
     if parts.len() <= 2 {
         return clean;

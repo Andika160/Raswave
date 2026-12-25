@@ -24,8 +24,8 @@
 -keep class com.example.core.*Entity { *; }
 -keep class * extends androidx.room.RoomDatabase { *; }
 
-# Keep JNI native bridge signatures for optional rust_core library
--keepclasseswithmembernames class com.example.core.NativeBridge {
+# Keep JNI native bridge class & method names intact under R8 full mode
+-keep class com.example.core.NativeBridge {
     native <methods>;
 }
 
