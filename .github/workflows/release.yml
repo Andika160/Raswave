@@ -25,12 +25,12 @@ jobs:
           export VERSION_NAME=$(printf '%s\n%s\n' "$NEXT" "$BASE" | sort -V | tail -1)
           IFS=. read -r A B C <<< "$VERSION_NAME"
           export VERSION_CODE=$((A*1000000 + B*1000 + C))
-          export KEYSTORE_FILE="$RUNNER_TEMP/rilis.jks"
+          export KEYSTORE_PATH="$RUNNER_TEMP/rilis.jks"
+          keytool -changealias -keystore "$KEYSTORE_PATH" -alias app -destalias upload -storepass "$STORE_PASSWORD"
           gradle assembleRelease
           cp app/build/outputs/apk/release/*.apk app.apk
           gh release create "v$VERSION_NAME" app.apk --title "$VERSION_NAME" --generate-notes
         env:
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-          KEY_ALIAS: app
           GH_TOKEN: ${{ github.token }}
