@@ -44,7 +44,7 @@ object SearchSuggestionClient {
         SearchEngine.DUCKDUCKGO -> "https://duckduckgo.com/ac/?q=$encodedQuery&type=list"
         SearchEngine.GOOGLE -> "https://suggestqueries.google.com/complete/search?client=firefox&q=$encodedQuery"
         SearchEngine.BRAVE -> "https://search.brave.com/api/suggest?q=$encodedQuery"
-        SearchEngine.STARTPAGE -> "https://www.startpage.com/osuggestions?q=$encodedQuery"
+        SearchEngine.BING -> "https://api.bing.com/osjson.aspx?query=$encodedQuery"
     }
 
     /**
@@ -55,10 +55,15 @@ object SearchSuggestionClient {
     fun parseSuggestions(rawJson: String, currentQuery: String = "", limit: Int = 6): List<String> {
         val trimmed = rawJson.trim()
         if (trimmed.isEmpty() || !trimmed.startsWith('[')) return emptyList()
+        val normalizedCurrent = currentQuery.trim().lowercase()
+        NativeBridge.parseSearchSuggestions(trimmed, limit + 1)?.let { parsed ->
+            return parsed
+                .filter { it.isNotBlank() && it.lowercase() != normalizedCurrent }
+                .take(limit)
+        }
 
         val results = ArrayList<String>(limit)
         val seenLower = HashSet<String>(limit * 2)
-        val normalizedCurrent = currentQuery.trim().lowercase()
 
         fun addCandidate(raw: String) {
             val clean = unescapeJsonString(raw).trim()

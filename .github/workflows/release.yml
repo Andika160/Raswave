@@ -16,6 +16,29 @@ jobs:
       - uses: gradle/actions/setup-gradle@v5
         with:
           gradle-version: current
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust_core
+      - name: Install cargo-ndk and ensure Android NDK
+        run: |
+          cargo install cargo-ndk --locked
+          if [ -z "${ANDROID_NDK_HOME:-}" ]; then
+            NDK_DIR=$(ls -d "$ANDROID_SDK_ROOT"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$NDK_DIR" ]; then
+              echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+            else
+              echo "::error::ANDROID_NDK_HOME not found in runner"
+              exit 1
+            fi
+          fi
+      - name: Test and build Rust native core
+        run: |
+          cargo test --manifest-path rust_core/Cargo.toml
+          (cd rust_core && cargo ndk -t arm64-v8a -t armeabi-v7a -o ../app/src/main/jniLibs build --release)
+          ls -lh app/src/main/jniLibs/arm64-v8a/librustlight_core.so app/src/main/jniLibs/armeabi-v7a/librustlight_core.so
       - run: echo "${{ secrets.KEYSTORE_B64 }}" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/rilis.jks"
       - run: |
           export VERSION_NAME=$(tr -d '[:space:]' < version.txt)

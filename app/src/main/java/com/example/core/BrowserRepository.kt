@@ -220,7 +220,12 @@ class BrowserRepository(
             customDohEndpoint = map["customDohEndpoint"] ?: "",
             memoryMode = runCatching { MemoryMode.valueOf(map["memoryMode"] ?: "BALANCED") }.getOrDefault(MemoryMode.BALANCED),
             lowRamMode = map["lowRamMode"]?.toBooleanStrictOrNull() ?: false,
-            searchEngine = runCatching { SearchEngine.valueOf(map["searchEngine"] ?: "DUCKDUCKGO") }.getOrDefault(SearchEngine.DUCKDUCKGO),
+            searchEngine = runCatching {
+                when (val saved = map["searchEngine"] ?: "DUCKDUCKGO") {
+                    "STARTPAGE" -> SearchEngine.BING
+                    else -> SearchEngine.valueOf(saved)
+                }
+            }.getOrDefault(SearchEngine.DUCKDUCKGO),
             customHomepage = map["customHomepage"] ?: "",
             textZoomPercent = map["textZoomPercent"]?.toIntOrNull()?.coerceIn(75, 175) ?: 100,
             restoreTabsOnStartup = map["restoreTabsOnStartup"]?.toBooleanStrictOrNull() ?: true,

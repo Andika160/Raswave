@@ -2,7 +2,9 @@ package com.example.core
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
+import android.net.Uri
 import android.net.http.SslError
 import android.os.Build
 import android.os.Message
@@ -217,7 +219,7 @@ class WebViewPool(
             ): Boolean {
                 val rawUrl = request?.url?.toString() ?: return false
                 if (!UrlSanitizer.isSafeExternalScheme(rawUrl)) {
-                    // Reject unsafe intents (intent://, file://, javascript:) silently
+                    tryLaunchExternalApp(view?.context ?: context, rawUrl, view)
                     return true
                 }
 
@@ -503,7 +505,8 @@ class WebViewPool(
                     if (rawUrl.isBlank() || rawUrl == "about:blank") return false
                     if (!UrlSanitizer.isSafeExternalScheme(rawUrl)) {
                         handled = true
-                        cleanupTemp()
+                        tryLaunchExternalApp(parent.context, rawUrl, parent)
+                        tempWebView.post { cleanupTemp() }
                         return true
                     }
                     handled = true
@@ -552,7 +555,7 @@ class WebViewPool(
 
                     override fun onPageStarted(wv: WebView?, url: String?, favicon: Bitmap?) {
                         val u = url.orEmpty()
-                        if (u.startsWith("http://", true) || u.startsWith("https://", true)) {
+                        if (u.isNotBlank() && u != "about:blank") {
                             handleTargetUrl(u)
                         }
                     }
@@ -680,18 +683,74 @@ class WebViewPool(
 
     fun buildPrivacyHeaders(settings: BrowserSettings): Map<String, String> {
         val headers = mutableMapOf<String, String>()
-        headers["Accept-Language"] = settings.language.acceptLanguageHeader
-        if (settings.sendDoNotTrack) {
-            headers["DNT"] = "1"
-            headers["Sec-GPC"] = "1"
+        val rustHeaders = NativeBridge.buildPrivacyHeaders(
+            dnt = settings.sendDoNotTrack,
+            gpc = settings.sendDoNotTrack,
+            saveData = settings.dataSaverEnabled,
+            acceptLanguage = settings.language.acceptLanguageHeader
+        )
+        if (rustHeaders != null) {
+            headers.putAll(rustHeaders)
+        } else {
+            headers["Accept-Language"] = settings.language.acceptLanguageHeader
+            if (settings.sendDoNotTrack) {
+                headers["DNT"] = "1"
+                headers["Sec-GPC"] = "1"
+            }
+            if (settings.dataSaverEnabled) {
+                headers["Save-Data"] = "on"
+            }
         }
         if (settings.referrerPolicyStrict) {
             headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
         }
-        if (settings.dataSaverEnabled) {
-            headers["Save-Data"] = "on"
-        }
         return headers
+    }
+
+    private fun tryLaunchExternalApp(
+        hostContext: Context,
+        rawUrl: String,
+        fallbackWebView: WebView?
+    ): Boolean {
+        if (!UrlSanitizer.isAllowedExternalAppScheme(rawUrl)) return false
+        val trimmed = rawUrl.trim()
+        val lower = trimmed.lowercase()
+        return try {
+            if (lower.startsWith("intent://")) {
+                val parsed = Intent.parseUri(trimmed, Intent.URI_INTENT_SCHEME).apply {
+                    addCategory(Intent.CATEGORY_BROWSABLE)
+                    component = null
+                    selector = null
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                val innerScheme = parsed.data?.scheme?.lowercase().orEmpty()
+                if (innerScheme in UrlSanitizer.BLOCKED_APP_SCHEMES) return false
+
+                val launched = runCatching {
+                    hostContext.startActivity(parsed)
+                    true
+                }.getOrDefault(false)
+                if (launched) return true
+
+                val fallbackUrl = parsed.getStringExtra("browser_fallback_url")
+                if (!fallbackUrl.isNullOrBlank() && UrlSanitizer.isSafeWebUrl(fallbackUrl)) {
+                    fallbackWebView?.post { fallbackWebView.loadUrl(fallbackUrl) }
+                    return true
+                }
+                false
+            } else {
+                val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(trimmed)).apply {
+                    addCategory(Intent.CATEGORY_BROWSABLE)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                runCatching {
+                    hostContext.startActivity(viewIntent)
+                    true
+                }.getOrDefault(false)
+            }
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     private fun dataSaverBlockedBytes(
@@ -778,6 +837,12 @@ class WebViewPool(
             val cleanSource = UrlSanitizer.normalizeHost(sourceHost)
             val targetHost = UrlSanitizer.extractHost(targetUrl)
             if (cleanSource.isBlank() || targetHost.isBlank()) return false
+            NativeBridge.shouldOpenCrossSiteInNewTab(
+                currentUrl = "https://$cleanSource/",
+                targetUrl = targetUrl,
+                isUserGesture = hasUserGestureOrRecentTouch,
+                openExternalInNewTab = featureEnabled
+            )?.let { return it }
             if (UrlSanitizer.isSameSite(cleanSource, targetHost)) return false
 
             val lowerUrl = targetUrl.lowercase()

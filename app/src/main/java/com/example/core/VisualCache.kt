@@ -196,6 +196,7 @@ object VisualCache {
     }.getOrNull()
 
     fun extractIconCandidates(htmlHead: String, baseUrl: String): List<String> {
+        NativeBridge.extractIconCandidates(htmlHead, baseUrl)?.let { return it }
         val linkRegex = Regex("<link\\b[^>]*>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
         val relRegex = Regex("""rel\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", RegexOption.IGNORE_CASE)
         val hrefRegex = Regex("""href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", RegexOption.IGNORE_CASE)

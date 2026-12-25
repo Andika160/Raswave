@@ -105,6 +105,16 @@ class RustLightCoreTest {
         assertFalse(UrlSanitizer.isSafeExternalScheme("javascript:alert(1)"))
         assertFalse(UrlSanitizer.isSafeExternalScheme("intent://evil"))
         assertTrue(UrlSanitizer.isSafeExternalScheme("https://rust-lang.org"))
+
+        assertTrue(UrlSanitizer.isAllowedExternalAppScheme("fccommunity://verify/done?ok=1"))
+        assertTrue(UrlSanitizer.isAllowedExternalAppScheme("intent://verify#Intent;scheme=fccommunity;package=com.fc.app;end"))
+        assertTrue(UrlSanitizer.isAllowedExternalAppScheme("mailto:test@example.com"))
+        assertFalse(UrlSanitizer.isAllowedExternalAppScheme("javascript:alert(1)"))
+        assertFalse(UrlSanitizer.isAllowedExternalAppScheme("file:///etc/passwd"))
+        assertFalse(UrlSanitizer.isAllowedExternalAppScheme("content://com.example.secret"))
+        assertFalse(UrlSanitizer.isAllowedExternalAppScheme("https://example.com"))
+        assertTrue(UrlSanitizer.isSafeWebUrl("https://example.com/fallback"))
+        assertFalse(UrlSanitizer.isSafeWebUrl("javascript:alert(1)"))
     }
 
     @Test

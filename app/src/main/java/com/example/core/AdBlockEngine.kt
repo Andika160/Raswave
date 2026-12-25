@@ -52,6 +52,9 @@ class AdBlockEngine {
             added += parseRules(line, isCustom = true)
         }
         loadedRuleCount = domainRules.size + urlPatterns.size + customDomainRules.size + customUrlPatterns.size
+        if (NativeBridge.isRustNativeLoaded) {
+            NativeBridge.replaceCustomRules(rules.joinToString("\n"))
+        }
         return added
     }
 
@@ -112,6 +115,7 @@ class AdBlockEngine {
         val norm = UrlSanitizer.normalizeHost(host)
         if (norm.isBlank()) return
         if (whitelisted) whitelistedHosts.add(norm) else whitelistedHosts.remove(norm)
+        NativeBridge.setSiteWhitelisted(norm, whitelisted)
     }
 
     fun isWhitelisted(host: String): Boolean {
@@ -138,9 +142,10 @@ class AdBlockEngine {
             return allow()
         }
 
-        // Delegate to real Rust .so if bundled
+        // Delegate to real Rust .so if bundled (passing full category flag bitmask)
         if (NativeBridge.isRustNativeLoaded) {
-            NativeBridge.evaluateRequest(requestUrl, normPage, settings.blockThirdPartyScripts)?.let {
+            val mask = NativeBridge.buildFilterFlags(settings)
+            NativeBridge.evaluateRequestWithFlags(requestUrl, normPage, mask)?.let {
                 return it
             }
         }
@@ -207,6 +212,9 @@ class AdBlockEngine {
     fun isKnownThreatDomain(host: String): Boolean {
         val norm = UrlSanitizer.normalizeHost(host)
         if (norm.isBlank()) return false
+        if (NativeBridge.isRustNativeLoaded) {
+            NativeBridge.isKnownThreatDomain(norm)?.let { return it }
+        }
         if (matchesHostSet(norm, whitelistedHosts) || matchesHostSet(norm, exceptionDomains)) {
             return false
         }

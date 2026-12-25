@@ -190,7 +190,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             return
         }
         val data = intent.dataString ?: return
-        if (intent.action == Intent.ACTION_VIEW && (data.startsWith("http://") || data.startsWith("https://"))) {
+        if (intent.action == Intent.ACTION_VIEW && (data.startsWith("http://", true) || data.startsWith("https://", true))) {
             createNewTab(url = data, isPrivate = false)
         }
     }

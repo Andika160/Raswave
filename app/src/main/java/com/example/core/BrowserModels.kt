@@ -36,7 +36,7 @@ enum class DohProvider(val label: String, val endpoint: String, val blocksThreat
 enum class SearchEngine(val label: String, val searchUrlTemplate: String, val homeUrl: String) {
     DUCKDUCKGO("DuckDuckGo", "https://duckduckgo.com/?q=%s", "https://duckduckgo.com"),
     BRAVE("Brave Search", "https://search.brave.com/search?q=%s", "https://search.brave.com"),
-    STARTPAGE("Startpage", "https://www.startpage.com/sp/search?query=%s", "https://www.startpage.com"),
+    BING("Bing", "https://www.bing.com/search?q=%s", "https://www.bing.com"),
     GOOGLE("Google", "https://www.google.com/search?q=%s", "https://www.google.com")
 }
 

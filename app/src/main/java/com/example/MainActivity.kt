@@ -292,7 +292,6 @@ class MainActivity : ComponentActivity() {
                                 onOpenExtensions = { viewModel.navigateTo(ScreenRoute.EXTENSIONS) },
                                 onOpenDownloads = { viewModel.navigateTo(ScreenRoute.DOWNLOADS) },
                                 onOpenPrivacyReport = { viewModel.navigateTo(ScreenRoute.PRIVACY) },
-                                onOpenUpdates = viewModel::checkGithubUpdatesNow,
                                 onOpenAbout = { viewModel.navigateTo(ScreenRoute.ABOUT) },
                                 onClearAllData = viewModel::clearBrowsingData
                             )

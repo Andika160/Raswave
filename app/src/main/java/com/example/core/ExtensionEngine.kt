@@ -269,6 +269,21 @@ object ExtensionEngine {
         fallbackName: String = "Custom Extension",
         id: String = "ext_${UUID.randomUUID().toString().take(8)}"
     ): BrowserExtension {
+        NativeBridge.parseUserScript(rawScript, fallbackName)?.let { parsed ->
+            return BrowserExtension(
+                id = id,
+                name = parsed.name,
+                version = parsed.version,
+                author = "User",
+                descriptionEn = parsed.description.ifBlank { "Custom user extension" },
+                descriptionId = parsed.description.ifBlank { "Ekstensi skrip kustom pengguna" },
+                matchPatterns = parsed.matchPatterns,
+                runAt = parsed.runAt,
+                script = rawScript.trim(),
+                enabled = true,
+                isBuiltIn = false
+            )
+        }
         val lines = rawScript.lines()
         var inHeader = false
         var name = fallbackName.trim().ifBlank { "Custom Extension" }
@@ -341,6 +356,7 @@ object ExtensionEngine {
     fun matchesUrl(patterns: List<String>, url: String): Boolean {
         if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) return false
         if (patterns.isEmpty()) return true
+        NativeBridge.matchesUrlPatterns(patterns, url)?.let { return it }
         val lowerUrl = url.lowercase()
         val host = UrlSanitizer.extractHost(lowerUrl)
         return patterns.any { rawPattern ->

@@ -51,7 +51,10 @@ class DohResolver(
 
     fun cacheSize(): Int = synchronized(cache) { cache.size }
 
-    fun clearCache() = synchronized(cache) { cache.clear() }
+    fun clearCache() {
+        synchronized(cache) { cache.clear() }
+        NativeBridge.dnsCacheClear()
+    }
 
     suspend fun resolveHost(host: String, settings: BrowserSettings): DnsCheckResult =
         withContext(Dispatchers.IO) {
@@ -108,6 +111,23 @@ class DohResolver(
 
             val cacheKey = "$endpoint|$clean"
             val now = System.currentTimeMillis()
+            NativeBridge.dnsCacheGet(cacheKey)?.let { rustCached ->
+                cacheHits.incrementAndGet()
+                val note = if (rustCached.blocked) {
+                    "Blocked by ${settings.dohProvider.label}"
+                } else {
+                    "Verified via DoH (${rustCached.ip})"
+                }
+                return@withContext DnsCheckResult(
+                    host = clean,
+                    blocked = rustCached.blocked,
+                    resolvedIp = rustCached.ip,
+                    fromCache = true,
+                    providerName = settings.dohProvider.label,
+                    latencyMs = 0L,
+                    statusNote = note
+                )
+            }
             synchronized(cache) {
                 val cached = cache[cacheKey]
                 if (cached != null && cached.expiresAtMs > now) {
@@ -146,23 +166,33 @@ class DohResolver(
                         )
                     }
                     val body = response.body?.string().orEmpty()
-                    val json = JSONObject(body)
-                    val status = json.optInt("Status", 0)
-                    val answers = json.optJSONArray("Answer")
-                    var ip = ""
-                    var ttlSec = 300L
-                    if (answers != null) {
-                        for (i in 0 until answers.length()) {
-                            val obj = answers.optJSONObject(i) ?: continue
-                            if (obj.optInt("type") == 1) {
-                                ip = obj.optString("data")
-                                ttlSec = obj.optLong("TTL", 300L).coerceIn(30L, 3600L)
-                                break
+                    val rustAnswer = NativeBridge.parseDohJson(body)
+                    var ip: String
+                    var ttlSec: Long
+                    var status = 0
+                    if (rustAnswer != null) {
+                        ip = rustAnswer.ip
+                        ttlSec = rustAnswer.ttlSecs
+                    } else {
+                        val json = JSONObject(body)
+                        status = json.optInt("Status", 0)
+                        val answers = json.optJSONArray("Answer")
+                        ip = ""
+                        ttlSec = 300L
+                        if (answers != null) {
+                            for (i in 0 until answers.length()) {
+                                val obj = answers.optJSONObject(i) ?: continue
+                                if (obj.optInt("type") == 1) {
+                                    ip = obj.optString("data")
+                                    ttlSec = obj.optLong("TTL", 300L).coerceIn(30L, 3600L)
+                                    break
+                                }
                             }
                         }
                     }
 
-                    val isSinkhole = ip == "0.0.0.0" || ip == "::" || ip == "127.0.0.1"
+                    val isSinkhole = rustAnswer?.blocked
+                        ?: (ip == "0.0.0.0" || ip == "::" || ip == "127.0.0.1")
                     if (isSinkhole) totalBlocked.incrementAndGet()
 
                     val note = when {
@@ -172,6 +202,7 @@ class DohResolver(
                         else -> "Resolved (no A record)"
                     }
 
+                    NativeBridge.dnsCachePut(cacheKey, ip, isSinkhole, ttlSec)
                     synchronized(cache) {
                         cache[cacheKey] = CacheEntry(
                             ip = ip,

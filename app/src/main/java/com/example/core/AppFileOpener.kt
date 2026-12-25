@@ -25,6 +25,7 @@ sealed class FileOpenResult {
 object AppFileOpener {
 
     fun buildMimeCandidates(fileName: String, storedMime: String?): List<String> {
+        NativeBridge.buildMimeCandidates(fileName, storedMime)?.let { return it }
         val ext = fileName.substringAfterLast('.', "").lowercase()
         val list = linkedSetOf<String>()
         when (ext) {
@@ -48,8 +49,10 @@ object AppFileOpener {
         return list.toList()
     }
 
-    fun isApkFile(fileName: String): Boolean =
-        fileName.trim().endsWith(".apk", ignoreCase = true)
+    fun isApkFile(fileName: String): Boolean {
+        NativeBridge.isApkFile(fileName, "")?.let { return it }
+        return fileName.trim().endsWith(".apk", ignoreCase = true)
+    }
 
     /**
      * Resolves a shareable content:// URI on a background thread.

@@ -5,14 +5,15 @@ pub enum MemoryMode {
     UltraSaver,
 }
 
-#[derive(Debug, Clone)]
-pub struct MemoryPolicy {
-    pub max_active_tabs: usize,
-    pub suspend_after_secs: u64,
-    pub auto_clear_cache_mb: u64,
-}
-
 impl MemoryMode {
+    pub fn from_code(code: &str) -> Self {
+        match code.trim().to_ascii_uppercase().as_str() {
+            "PERFORMANCE" => MemoryMode::Performance,
+            "ULTRA_SAVER" => MemoryMode::UltraSaver,
+            _ => MemoryMode::Balanced,
+        }
+    }
+
     pub fn policy(&self) -> MemoryPolicy {
         match self {
             MemoryMode::Performance => MemoryPolicy {
@@ -35,6 +36,13 @@ impl MemoryMode {
 }
 
 #[derive(Debug, Clone)]
+pub struct MemoryPolicy {
+    pub max_active_tabs: usize,
+    pub suspend_after_secs: u64,
+    pub auto_clear_cache_mb: u64,
+}
+
+#[derive(Debug, Clone)]
 pub struct TabSnapshot {
     pub id: u64,
     pub is_active: bool,
@@ -42,6 +50,34 @@ pub struct TabSnapshot {
     pub is_suspended: bool,
     pub has_unsaved_form: bool,
     pub last_active_epoch_secs: u64,
+}
+
+/// Parses compact TSV rows (`id\tactive\tpinned\tsuspended\tunsaved\tlastActiveSecs`) from JNI.
+pub fn parse_tab_snapshots_tsv(raw: &str) -> Vec<TabSnapshot> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split('\t').collect();
+        if cols.len() < 6 {
+            continue;
+        }
+        let Ok(id) = cols[0].parse::<u64>() else {
+            continue;
+        };
+        let last_active_epoch_secs = cols[5].parse::<u64>().unwrap_or(0);
+        out.push(TabSnapshot {
+            id,
+            is_active: cols[1] == "1",
+            is_pinned: cols[2] == "1",
+            is_suspended: cols[3] == "1",
+            has_unsaved_form: cols[4] == "1",
+            last_active_epoch_secs,
+        });
+    }
+    out
 }
 
 /// Returns tab IDs eligible for safe WebView suspension without discarding active/pinned/dirty tabs.
@@ -76,4 +112,23 @@ pub fn select_tabs_to_suspend(
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suspends_oldest_idle_tabs_while_protecting_active_pinned_dirty() {
+        let now = 1_000u64;
+        let tabs = vec![
+            TabSnapshot { id: 1, is_active: true, is_pinned: false, is_suspended: false, has_unsaved_form: false, last_active_epoch_secs: now },
+            TabSnapshot { id: 2, is_active: false, is_pinned: true, is_suspended: false, has_unsaved_form: false, last_active_epoch_secs: 500 },
+            TabSnapshot { id: 3, is_active: false, is_pinned: false, is_suspended: false, has_unsaved_form: true, last_active_epoch_secs: 500 },
+            TabSnapshot { id: 4, is_active: false, is_pinned: false, is_suspended: false, has_unsaved_form: false, last_active_epoch_secs: 600 },
+            TabSnapshot { id: 5, is_active: false, is_pinned: false, is_suspended: false, has_unsaved_form: false, last_active_epoch_secs: 400 },
+        ];
+        let policy = MemoryMode::UltraSaver.policy();
+        assert_eq!(select_tabs_to_suspend(&tabs, &policy, now, true), vec![5, 4]);
+    }
 }

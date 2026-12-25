@@ -225,6 +225,7 @@ class AppDownloadManager(
         )
 
         fun guessFileName(url: String, contentDisposition: String?, mimeType: String?): String {
+            NativeBridge.guessFileName(url, contentDisposition, mimeType)?.let { return it }
             var candidate = extractFromContentDisposition(contentDisposition)
 
             if (candidate.isNullOrBlank()) {
@@ -330,6 +331,7 @@ class AppDownloadManager(
         }
 
         fun resolveMimeForFileName(fileName: String, fallbackMime: String?): String {
+            NativeBridge.resolveMimeForFileName(fileName, fallbackMime)?.let { return it }
             val ext = fileName.substringAfterLast('.', "").lowercase()
             return when (ext) {
                 "apk" -> "application/vnd.android.package-archive"
@@ -746,6 +748,7 @@ class AppDownloadManager(
     }
 
     private fun formatSizeShort(bytes: Long): String {
+        NativeBridge.formatBytes(bytes)?.let { return it }
         if (bytes < 1024L) return "$bytes B"
         val kb = bytes / 1024.0
         if (kb < 1024.0) return String.format(java.util.Locale.US, "%.1f KB", kb)

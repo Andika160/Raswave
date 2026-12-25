@@ -43,6 +43,9 @@ object MemorySaverManager {
         forceLowRam: Boolean,
         nowMs: Long = System.currentTimeMillis()
     ): List<Long> {
+        NativeBridge.selectTabsToSuspend(tabs, activeTabId, mode, nowMs, forceLowRam)?.let {
+            return it
+        }
         val maxLive = if (forceLowRam) 1 else mode.maxActiveTabs.coerceAtLeast(1)
         val suspendAfterMs = if (forceLowRam) 20_000L else mode.suspendAfterSecs * 1000L
 

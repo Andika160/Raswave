@@ -481,7 +481,6 @@ fun SettingsScreen(
     onOpenExtensions: () -> Unit,
     onOpenDownloads: () -> Unit,
     onOpenPrivacyReport: () -> Unit,
-    onOpenUpdates: () -> Unit,
     onOpenAbout: () -> Unit,
     onClearAllData: () -> Unit
 ) {
@@ -588,14 +587,6 @@ fun SettingsScreen(
                                 )
                                 GroupedSeparator(startPadding = 58.dp)
                                 GroupedNavRow(strings.settingsAdvanced, icon = Icons.Default.Tune, iconTint = MaterialTheme.colorScheme.onSurfaceVariant, onClick = { category = SettingsCategory.ADVANCED })
-                                GroupedSeparator(startPadding = 58.dp)
-                                GroupedNavRow(
-                                    title = strings.appUpdatesTitle,
-                                    icon = Icons.Default.SystemUpdate,
-                                    iconTint = MaterialTheme.colorScheme.primary,
-                                    valueText = "v${BuildConfig.VERSION_NAME}",
-                                    onClick = onOpenUpdates
-                                )
                                 GroupedSeparator(startPadding = 58.dp)
                                 GroupedNavRow(strings.aboutRaswave, icon = Icons.Default.Info, iconTint = MaterialTheme.colorScheme.onSurfaceVariant, onClick = onOpenAbout)
                             }

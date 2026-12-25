@@ -13,6 +13,7 @@ object UrlSanitizer {
 
     fun extractHost(rawUrl: String): String {
         if (rawUrl.isBlank()) return ""
+        NativeBridge.extractHost(rawUrl)?.let { return it }
         return try {
             val trimmed = rawUrl.trim()
             val normalized = if (trimmed.contains("://")) trimmed else "https://$trimmed"
@@ -62,11 +63,22 @@ object UrlSanitizer {
 
     fun isSameSite(hostA: String, hostB: String): Boolean {
         if (hostA.isBlank() || hostB.isBlank()) return true
+        NativeBridge.isSameSite(hostA, hostB)?.let { return it }
         return registrableDomain(hostA) == registrableDomain(hostB)
     }
 
     fun stripTrackingParams(rawUrl: String): Pair<String, Int> {
         if (rawUrl.isBlank() || !rawUrl.contains('?')) return rawUrl to 0
+        if (NativeBridge.isRustNativeLoaded) {
+            val cleaned = NativeBridge.stripTrackingParams(rawUrl)
+            if (cleaned != null) {
+                val rawQuery = rawUrl.substringAfter('?').substringBefore('#')
+                val cleanedQuery = if (cleaned.contains('?')) cleaned.substringAfter('?').substringBefore('#') else ""
+                val rawPairs = rawQuery.split('&').count { it.isNotEmpty() }
+                val cleanedPairs = if (cleanedQuery.isEmpty()) 0 else cleanedQuery.split('&').count { it.isNotEmpty() }
+                return cleaned to (rawPairs - cleanedPairs).coerceAtLeast(0)
+            }
+        }
         val hashIndex = rawUrl.indexOf('#')
         val fragment = if (hashIndex >= 0) rawUrl.substring(hashIndex) else ""
         val withoutFragment = if (hashIndex >= 0) rawUrl.substring(0, hashIndex) else rawUrl
@@ -96,6 +108,11 @@ object UrlSanitizer {
         return newUrl to removed
     }
 
+    val BLOCKED_APP_SCHEMES = setOf(
+        "javascript", "vbscript", "file", "content", "data", "blob", "about"
+    )
+    private val VALID_SCHEME_REGEX = Regex("^[a-z][a-z0-9+.-]*$")
+
     fun isSafeExternalScheme(url: String): Boolean {
         val lower = url.trim().lowercase()
         return lower.startsWith("http://") ||
@@ -103,9 +120,27 @@ object UrlSanitizer {
             lower.startsWith("about:blank")
     }
 
+    fun isSafeWebUrl(url: String): Boolean {
+        val lower = url.trim().lowercase()
+        return lower.startsWith("http://") || lower.startsWith("https://")
+    }
+
+    fun isAllowedExternalAppScheme(url: String): Boolean {
+        val trimmed = url.trim()
+        val colon = trimmed.indexOf(':')
+        if (colon <= 0) return false
+        val scheme = trimmed.substring(0, colon).lowercase()
+        if (!VALID_SCHEME_REGEX.matches(scheme)) return false
+        if (scheme == "http" || scheme == "https") return false
+        return scheme !in BLOCKED_APP_SCHEMES
+    }
+
     fun resolveUserInput(input: String, searchEngine: SearchEngine, httpsFirst: Boolean): String {
         val trimmed = input.trim()
         if (trimmed.isBlank()) return ""
+        NativeBridge.resolveUserInput(trimmed, searchEngine.searchUrlTemplate, httpsFirst)?.let {
+            if (it.isNotBlank()) return it
+        }
         if (trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)) {
             return if (httpsFirst && trimmed.startsWith("http://", true)) {
                 upgradeToHttps(trimmed)
@@ -136,6 +171,7 @@ object UrlSanitizer {
 
     fun upgradeToHttps(rawUrl: String): String {
         if (!rawUrl.startsWith("http://", ignoreCase = true)) return rawUrl
+        NativeBridge.upgradeToHttps(rawUrl)?.let { return it }
         val rest = rawUrl.substring(7)
         val hostOnly = extractHost(rawUrl)
         if (isPrivateOrLocalHost(hostOnly)) return rawUrl

@@ -13,11 +13,31 @@ android {
   compileSdk { version = release(37) { minorApiLevel = 0 } }
 
   defaultConfig {
+    val fileVersionName = rootProject.file("version.txt")
+      .takeIf { it.isFile }
+      ?.readText()
+      ?.trim()
+      ?.removePrefix("v")
+      ?.removePrefix("V")
+      ?.takeIf { it.isNotBlank() }
+      ?: "1.3.2"
+    val resolvedVersionName = System.getenv("VERSION_NAME")?.takeIf { it.isNotBlank() }?.trim() ?: fileVersionName
+    val versionParts = resolvedVersionName
+      .removePrefix("v")
+      .removePrefix("V")
+      .split('.')
+      .map { it.takeWhile(Char::isDigit).toIntOrNull() ?: 0 }
+    val computedVersionCode =
+      versionParts.getOrElse(0) { 0 } * 1_000_000 +
+        versionParts.getOrElse(1) { 0 } * 1_000 +
+        versionParts.getOrElse(2) { 0 }
+    val resolvedVersionCode = System.getenv("VERSION_CODE")?.toIntOrNull() ?: computedVersionCode
+
     applicationId = "com.diz.raswave"
     minSdk = 24
     targetSdk = 37
-    versionCode = System.getenv("VERSION_CODE")?.toIntOrNull() ?: 1003002
-    versionName = System.getenv("VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.3.2"
+    versionCode = resolvedVersionCode
+    versionName = resolvedVersionName
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

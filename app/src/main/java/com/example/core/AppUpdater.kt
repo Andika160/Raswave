@@ -33,6 +33,7 @@ object AppUpdater {
     }
 
     fun parseTagToVersionCode(tagName: String): Int {
+        NativeBridge.parseTagToVersionCode(tagName)?.let { return it }
         val clean = tagName.trim().removePrefix("v").removePrefix("V")
         val parts = clean.split('.').map { it.takeWhile(Char::isDigit).toIntOrNull() ?: 0 }
         val major = parts.getOrElse(0) { 0 }
@@ -52,6 +53,7 @@ object AppUpdater {
     }
 
     fun compareSemver(a: String, b: String): Int {
+        NativeBridge.compareSemver(a, b)?.let { return it }
         val partsA = a.trim().removePrefix("v").removePrefix("V").split('.')
             .map { it.takeWhile(Char::isDigit).toIntOrNull() ?: 0 }
         val partsB = b.trim().removePrefix("v").removePrefix("V").split('.')
@@ -66,6 +68,7 @@ object AppUpdater {
     }
 
     fun parseGithubLatestRelease(jsonText: String): GithubReleaseInfo? {
+        NativeBridge.parseGithubLatestRelease(jsonText)?.let { return it }
         val trimmed = jsonText.trim()
         if (!trimmed.startsWith("{")) return null
 
