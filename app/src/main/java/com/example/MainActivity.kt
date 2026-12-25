@@ -15,6 +15,15 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -39,7 +48,6 @@ import com.example.core.BrowserViewModel
 import com.example.core.ScreenRoute
 import com.example.core.ThemeMode
 import com.example.ui.screens.AboutScreen
-import com.example.ui.screens.AppUpdateDialog
 import com.example.ui.screens.BookmarksScreen
 import com.example.ui.screens.BrowserMenuSheet
 import com.example.ui.screens.BrowserScreen
@@ -141,7 +149,37 @@ class MainActivity : ComponentActivity() {
                             }
                         )
                     } else {
-                        when (state.currentRoute) {
+                        AnimatedContent(
+                            targetState = state.currentRoute,
+                            transitionSpec = {
+                                if (state.settings.reduceMotion) {
+                                    fadeIn(tween(0)) togetherWith fadeOut(tween(0))
+                                } else {
+                                    val enteringBrowser = targetState == ScreenRoute.BROWSER
+                                    val leavingBrowser = initialState == ScreenRoute.BROWSER
+                                    when {
+                                        leavingBrowser -> {
+                                            (slideInHorizontally(tween(260, easing = FastOutSlowInEasing)) { it / 6 } +
+                                                fadeIn(tween(220))) togetherWith
+                                                (slideOutHorizontally(tween(220, easing = FastOutSlowInEasing)) { -it / 8 } +
+                                                    fadeOut(tween(160)))
+                                        }
+                                        enteringBrowser -> {
+                                            (slideInHorizontally(tween(240, easing = FastOutSlowInEasing)) { -it / 8 } +
+                                                scaleIn(initialScale = 0.985f, animationSpec = tween(240)) +
+                                                fadeIn(tween(200))) togetherWith
+                                                (slideOutHorizontally(tween(220, easing = FastOutSlowInEasing)) { it / 6 } +
+                                                    fadeOut(tween(150)))
+                                        }
+                                        else -> {
+                                            fadeIn(tween(200)) togetherWith fadeOut(tween(140))
+                                        }
+                                    }
+                                }
+                            },
+                            label = "screen_route_transition"
+                        ) { route ->
+                        when (route) {
                             ScreenRoute.BROWSER -> BrowserScreen(
                                 state = state,
                                 webViewPool = viewModel.webViewPool,
@@ -242,7 +280,8 @@ class MainActivity : ComponentActivity() {
                                 onCancel = viewModel.downloadManager::cancel,
                                 onDelete = viewModel.downloadManager::delete,
                                 onClearFinished = viewModel::clearFinishedDownloads,
-                                onInstallApk = viewModel::installDownloadedApk
+                                onInstallApk = viewModel::installDownloadedApk,
+                                onOpenFile = { dl -> viewModel.openDownloadedFile(dl) }
                             )
 
                             ScreenRoute.SETTINGS -> SettingsScreen(
@@ -253,7 +292,7 @@ class MainActivity : ComponentActivity() {
                                 onOpenExtensions = { viewModel.navigateTo(ScreenRoute.EXTENSIONS) },
                                 onOpenDownloads = { viewModel.navigateTo(ScreenRoute.DOWNLOADS) },
                                 onOpenPrivacyReport = { viewModel.navigateTo(ScreenRoute.PRIVACY) },
-                                onOpenUpdates = viewModel::openUpdateDialog,
+                                onOpenUpdates = viewModel::checkGithubUpdatesNow,
                                 onOpenAbout = { viewModel.navigateTo(ScreenRoute.ABOUT) },
                                 onClearAllData = viewModel::clearBrowsingData
                             )
@@ -270,8 +309,9 @@ class MainActivity : ComponentActivity() {
                             ScreenRoute.ABOUT -> AboutScreen(
                                 state = state,
                                 onBack = { viewModel.navigateTo(ScreenRoute.BROWSER) },
-                                onOpenUpdates = viewModel::openUpdateDialog
+                                onOpenUpdates = viewModel::checkGithubUpdatesNow
                             )
+                        }
                         }
                     }
 
@@ -351,21 +391,13 @@ class MainActivity : ComponentActivity() {
                 }
 
                 if (state.updateState.visible) {
-                    AppUpdateDialog(
-                        updateState = state.updateState,
-                        savedManifestUrl = state.settings.updateManifestUrl,
-                        onDismiss = viewModel::dismissUpdateDialog,
-                        onCheckManifest = viewModel::checkForUpdates,
-                        onDownloadAndInstall = viewModel::downloadAndInstallUpdate,
-                        onInstallReady = viewModel::installReadyUpdateApk
-                    )
-                }
-
-                state.githubReleasePrompt?.let { release ->
                     GithubReleaseUpdateDialog(
-                        release = release,
-                        onUpdate = viewModel::openGithubReleaseUpdate,
-                        onLater = viewModel::dismissGithubReleasePrompt
+                        updateState = state.updateState,
+                        onUpdate = viewModel::downloadAndInstallGithubUpdate,
+                        onInstallReady = viewModel::installReadyUpdateApk,
+                        onOpenInBrowser = viewModel::openGithubReleaseInBrowser,
+                        onRetryCheck = viewModel::checkGithubUpdatesNow,
+                        onLater = viewModel::dismissUpdateDialog
                     )
                 }
 

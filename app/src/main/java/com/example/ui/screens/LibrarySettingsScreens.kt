@@ -3,6 +3,17 @@ package com.example.ui.screens
 import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -324,9 +335,9 @@ fun DownloadsScreen(
     onCancel: (DownloadEntity) -> Unit,
     onDelete: (DownloadEntity) -> Unit,
     onClearFinished: () -> Unit,
-    onInstallApk: (DownloadEntity) -> Unit
+    onInstallApk: (DownloadEntity) -> Unit,
+    onOpenFile: (DownloadEntity) -> Unit
 ) {
-    val context = LocalContext.current
     val strings = LocalAppStrings.current
 
     Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
@@ -361,26 +372,9 @@ fun DownloadsScreen(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .animateContentSize(spring(stiffness = Spring.StiffnessMediumLow))
                                 .clickable(enabled = dl.status == "COMPLETED") {
-                                    if (isApk) {
-                                        onInstallApk(dl)
-                                    } else {
-                                        runCatching {
-                                            val uri = if (dl.localPath.startsWith("content://")) {
-                                                Uri.parse(dl.localPath)
-                                            } else {
-                                                val file = File(dl.localPath)
-                                                if (!file.exists()) return@runCatching
-                                                FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-                                            }
-                                            val resolvedMime = AppDownloadManager.resolveMimeForFileName(dl.fileName, dl.mimeType)
-                                            val intent = Intent(Intent.ACTION_VIEW).apply {
-                                                setDataAndType(uri, resolvedMime)
-                                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                            }
-                                            context.startActivity(Intent.createChooser(intent, "Open file"))
-                                        }
-                                    }
+                                    if (isApk) onInstallApk(dl) else onOpenFile(dl)
                                 }
                                 .padding(16.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -436,12 +430,21 @@ fun DownloadsScreen(
                                 } else if (dl.status == "PAUSED") {
                                     IconButton(onClick = { onResume(dl) }) { Icon(Icons.Default.PlayArrow, contentDescription = "Resume") }
                                     IconButton(onClick = { onCancel(dl) }) { Icon(Icons.Default.Close, contentDescription = "Cancel") }
-                                } else if (dl.status == "COMPLETED" && isApk) {
+                                } else if (dl.status == "COMPLETED") {
                                     FilledTonalButton(
-                                        onClick = { onInstallApk(dl) },
-                                        shape = RoundedCornerShape(999.dp)
+                                        onClick = { if (isApk) onInstallApk(dl) else onOpenFile(dl) },
+                                        shape = RoundedCornerShape(999.dp),
+                                        modifier = Modifier.testTag("download_open_button_${dl.id}")
                                     ) {
-                                        Text(strings.installApkLabel)
+                                        if (isApk) {
+                                            Icon(
+                                                imageVector = Icons.Default.SystemUpdate,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                            Spacer(Modifier.width(6.dp))
+                                        }
+                                        Text(if (isApk) strings.installApkLabel else strings.openFileLabel)
                                     }
                                 }
                                 Spacer(Modifier.weight(1f))
@@ -521,12 +524,31 @@ fun SettingsScreen(
                 }
             )
 
-            LazyColumn(
+            AnimatedContent(
+                targetState = category,
                 modifier = Modifier.weight(1f),
+                transitionSpec = {
+                    if (s.reduceMotion) {
+                        fadeIn(tween(0)) togetherWith fadeOut(tween(0))
+                    } else {
+                        val enteringSub = targetState != SettingsCategory.ROOT
+                        val slideIn = slideInHorizontally(
+                            animationSpec = tween(240, easing = FastOutSlowInEasing)
+                        ) { width -> if (enteringSub) width / 5 else -width / 5 }
+                        val slideOut = slideOutHorizontally(
+                            animationSpec = tween(200, easing = FastOutSlowInEasing)
+                        ) { width -> if (enteringSub) -width / 6 else width / 6 }
+                        (slideIn + fadeIn(tween(220))) togetherWith (slideOut + fadeOut(tween(150)))
+                    }
+                },
+                label = "settings_category_transition"
+            ) { currentCategory ->
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(horizontal = 18.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(22.dp)
             ) {
-                when (category) {
+                when (currentCategory) {
                     SettingsCategory.ROOT -> {
                         item {
                             InsetGroupedSection {
@@ -558,24 +580,12 @@ fun SettingsScreen(
                         item {
                             InsetGroupedSection(header = strings.settingsPerfSystemHeader) {
                                 GroupedNavRow(
-                                    title = strings.extensions,
-                                    icon = Icons.Default.Extension,
-                                    iconTint = MaterialTheme.colorScheme.primary,
-                                    valueText = "$activeExtensionCount ${strings.extensionsActiveCount}",
-                                    onClick = onOpenExtensions
-                                )
-                                GroupedSeparator(startPadding = 58.dp)
-                                GroupedNavRow(
                                     title = strings.dataSaver,
                                     icon = Icons.Default.DataSaverOn,
                                     iconTint = ShieldGreenDark,
                                     valueText = if (s.dataSaverEnabled) strings.onLabel else strings.offLabel,
                                     onClick = { category = SettingsCategory.DATA_SAVER }
                                 )
-                                GroupedSeparator(startPadding = 58.dp)
-                                GroupedNavRow(strings.memorySaver, icon = Icons.Default.Memory, iconTint = WarnAmberDark, valueText = s.memoryMode.label, onClick = onOpenMemory)
-                                GroupedSeparator(startPadding = 58.dp)
-                                GroupedNavRow(strings.downloads, icon = Icons.Default.Download, iconTint = MaterialTheme.colorScheme.onSurfaceVariant, onClick = onOpenDownloads)
                                 GroupedSeparator(startPadding = 58.dp)
                                 GroupedNavRow(strings.settingsAdvanced, icon = Icons.Default.Tune, iconTint = MaterialTheme.colorScheme.onSurfaceVariant, onClick = { category = SettingsCategory.ADVANCED })
                                 GroupedSeparator(startPadding = 58.dp)
@@ -837,6 +847,7 @@ fun SettingsScreen(
                         }
                     }
                 }
+            }
             }
         }
     }

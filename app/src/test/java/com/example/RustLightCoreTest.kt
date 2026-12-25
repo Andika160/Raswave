@@ -2,6 +2,7 @@ package com.example
 
 import com.example.core.AdBlockEngine
 import com.example.core.AppDownloadManager
+import com.example.core.AppFileOpener
 import com.example.core.AppLanguage
 import com.example.core.AppUpdater
 import com.example.core.BrowserSettings
@@ -400,45 +401,30 @@ class RustLightCoreTest {
     }
 
     @Test
-    fun `app updater resolves tmpfiles links, parses manifest, compares semver, and maps apk mime`() {
-        assertEquals(
-            "https://tmpfiles.org/dl/12345/raswave-1.2.0.apk",
-            AppUpdater.resolveDirectApkUrl("https://tmpfiles.org/12345/raswave-1.2.0.apk")
-        )
-        assertEquals(
-            "https://tmpfiles.org/dl/12345/raswave-1.2.0.apk",
-            AppUpdater.resolveDirectApkUrl("https://tmpfiles.org/dl/12345/raswave-1.2.0.apk")
-        )
-
-        assertTrue(AppUpdater.compareSemver("1.2.0", "1.1.27") > 0)
+    fun `app updater compares semver, checks newer version, and maps apk mime`() {
+        assertTrue(AppUpdater.compareSemver("1.3.0", "1.2.1") > 0)
         assertTrue(AppUpdater.compareSemver("2.0.0", "1.9.99") > 0)
-        assertEquals(0, AppUpdater.compareSemver("1.2.0", "v1.2.0"))
+        assertEquals(0, AppUpdater.compareSemver("1.3.0", "v1.3.0"))
         assertTrue(
             AppUpdater.isNewerVersion(
-                remoteCode = 10200,
-                remoteName = "1.2.0",
-                currentCode = 10127,
-                currentName = "1.1.27"
+                remoteCode = 1_003_000,
+                remoteTagOrName = "v1.3.0",
+                currentCode = 1_002_001,
+                currentName = "1.2.1"
+            )
+        )
+        assertFalse(
+            AppUpdater.isNewerVersion(
+                remoteCode = 1_002_001,
+                remoteTagOrName = "v1.2.1",
+                currentCode = 1_003_000,
+                currentName = "1.3.0"
             )
         )
 
-        val json = """
-            {
-              "versionName": "1.2.1",
-              "versionCode": 10201,
-              "apkUrl": "https://tmpfiles.org/999/raswave-1.2.1.apk",
-              "changelog": "Bug fixes\nFaster adblock"
-            }
-        """.trimIndent()
-        val info = AppUpdater.parseUpdateManifest(json)!!
-        assertEquals("1.2.1", info.versionName)
-        assertEquals(10201, info.versionCode)
-        assertEquals("https://tmpfiles.org/999/raswave-1.2.1.apk", info.apkUrl)
-        assertEquals("Bug fixes\nFaster adblock", info.changelog)
-
         assertEquals(
             "application/vnd.android.package-archive",
-            AppDownloadManager.resolveMimeForFileName("Raswave-1.2.0.apk", "application/octet-stream")
+            AppDownloadManager.resolveMimeForFileName("Raswave-1.3.0.apk", "application/octet-stream")
         )
     }
 
@@ -476,6 +462,26 @@ class RustLightCoreTest {
         assertEquals(
             "https://github.com/Andika160/Raswave/releases/download/v1.2.1/Raswave-1.2.1.apk",
             release.apkDownloadUrl
+        )
+    }
+
+    @Test
+    fun `file opener detects apk and builds smart mime fallback chains for xapk and general files`() {
+        assertTrue(AppFileOpener.isApkFile("Muse+from+Meta_21.0.0.28.138_APKPure.apk"))
+        assertTrue(AppFileOpener.isApkFile("app.APK"))
+        assertFalse(AppFileOpener.isApkFile("Grok_1.2.67-release.01_APKPure.xapk"))
+
+        assertEquals(
+            listOf("application/vnd.android.package-archive"),
+            AppFileOpener.buildMimeCandidates("app.apk", "application/octet-stream")
+        )
+        assertEquals(
+            listOf("application/vnd.apkpure.xapk", "application/zip", "application/octet-stream", "*/*"),
+            AppFileOpener.buildMimeCandidates("Grok_1.2.67-release.01_APKPure.xapk", "application/octet-stream")
+        )
+        assertEquals(
+            listOf("application/pdf", "*/*"),
+            AppFileOpener.buildMimeCandidates("dokumen.pdf", "application/octet-stream")
         )
     }
 }

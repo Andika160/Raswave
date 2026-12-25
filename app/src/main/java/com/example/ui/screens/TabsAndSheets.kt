@@ -3,6 +3,14 @@ package com.example.ui.screens
 import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -230,15 +238,6 @@ fun TabManagerScreen(
                 }
             }
 
-            if (state.closedTabStack.isNotEmpty() && !isPrivateView) {
-                IconButton(onClick = onRestoreClosed) {
-                    Icon(
-                        Icons.Default.Restore,
-                        contentDescription = "Restore recently closed tab",
-                        tint = MaterialTheme.colorScheme.primary
-                    )
-                }
-            }
             IconButton(onClick = { onCloseAll(isPrivateView) }) {
                 Icon(
                     Icons.Default.DeleteSweep,
@@ -755,17 +754,38 @@ fun BrowserMenuSheet(
                 QuickMenuPill(strings.history, Icons.Default.History, Modifier.weight(1f)) { onNavigate(ScreenRoute.HISTORY) }
             }
 
-            // Page-specific actions with smart ON/OFF toggle states
+            // Page-specific quick actions (4 clean pills + concise secondary rows)
             if (!tab.isHome) {
-                InsetGroupedSection {
-                    MenuToggleRow(
-                        title = if (isCurrentBookmarked) strings.removeBookmark else strings.addBookmark,
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    QuickMenuPill(
+                        label = strings.share,
+                        icon = Icons.Outlined.IosShare,
+                        modifier = Modifier.weight(1f).testTag("menu_share_button")
+                    ) { onSharePage(); onDismiss() }
+                    QuickMenuPill(
+                        label = if (isCurrentBookmarked) strings.selected else strings.save,
                         icon = if (isCurrentBookmarked) Icons.Default.BookmarkAdded else Icons.Default.BookmarkAdd,
-                        isActive = isCurrentBookmarked,
-                        activeBadge = strings.selected,
-                        testTag = "menu_bookmark_toggle"
+                        modifier = Modifier.weight(1f).testTag("menu_bookmark_toggle"),
+                        isActive = isCurrentBookmarked
                     ) { onBookmarkPage(); onDismiss() }
-                    GroupedSeparator(startPadding = 52.dp)
+                    QuickMenuPill(
+                        label = if (tab.desktopMode) "Mobile" else "Desktop",
+                        icon = if (tab.desktopMode) Icons.Default.PhoneAndroid else Icons.Default.DesktopWindows,
+                        modifier = Modifier.weight(1f).testTag("menu_desktop_toggle"),
+                        isActive = tab.desktopMode
+                    ) { onToggleDesktop(); onDismiss() }
+                    QuickMenuPill(
+                        label = if (tab.isReaderMode) strings.onLabel else "Reader",
+                        icon = Icons.Default.MenuBook,
+                        modifier = Modifier.weight(1f).testTag("menu_reader_toggle"),
+                        isActive = tab.isReaderMode
+                    ) { onReaderMode() }
+                }
+
+                InsetGroupedSection {
                     MenuToggleRow(
                         title = if (isCurrentInReadingList) strings.removeReadingList else strings.addReadingList,
                         icon = Icons.Default.MenuBook,
@@ -782,31 +802,13 @@ fun BrowserMenuSheet(
                         testTag = "menu_find_toggle"
                     ) { onFindInPage() }
                     GroupedSeparator(startPadding = 52.dp)
-                    MenuToggleRow(
-                        title = if (tab.desktopMode) strings.exitDesktopMode else strings.desktopMode,
-                        icon = if (tab.desktopMode) Icons.Default.PhoneAndroid else Icons.Default.DesktopWindows,
-                        isActive = tab.desktopMode,
-                        activeBadge = strings.onLabel,
-                        testTag = "menu_desktop_toggle"
-                    ) { onToggleDesktop(); onDismiss() }
-                    GroupedSeparator(startPadding = 52.dp)
-                    MenuToggleRow(
-                        title = if (tab.isReaderMode) strings.exitReaderMode else strings.readerMode,
-                        icon = Icons.Default.MenuBook,
-                        isActive = tab.isReaderMode,
-                        activeBadge = strings.onLabel,
-                        testTag = "menu_reader_toggle"
-                    ) { onReaderMode() }
-                    GroupedSeparator(startPadding = 52.dp)
-                    MenuListRow(strings.share, Icons.Outlined.IosShare) { onSharePage(); onDismiss() }
-                    GroupedSeparator(startPadding = 52.dp)
                     MenuListRow(strings.download, Icons.Default.Download) { onDownloadPage() }
                     GroupedSeparator(startPadding = 52.dp)
                     MenuListRow(strings.websiteSettings, Icons.Default.Tune) { onDismiss(); onOpenWebsiteSettings() }
                 }
             }
 
-            // Browser tools & RustLight core modules
+            // Browser tools (canonical home for quick access; no duplicates with Settings)
             InsetGroupedSection {
                 GroupedNavRow(
                     title = strings.extensions,
@@ -817,11 +819,26 @@ fun BrowserMenuSheet(
                 )
                 GroupedSeparator(startPadding = 58.dp)
                 GroupedNavRow(
+                    title = strings.downloads,
+                    icon = Icons.Default.Download,
+                    iconTint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    onClick = { onNavigate(ScreenRoute.DOWNLOADS) }
+                )
+                GroupedSeparator(startPadding = 58.dp)
+                GroupedNavRow(
                     title = strings.privacyReport,
                     icon = Icons.Default.Shield,
                     iconTint = MaterialTheme.colorScheme.primary,
                     valueText = "${state.stats.totalAdsBlocked + state.stats.totalTrackersBlocked}",
                     onClick = { onNavigate(ScreenRoute.PRIVACY) }
+                )
+                GroupedSeparator(startPadding = 58.dp)
+                GroupedNavRow(
+                    title = strings.memorySaver,
+                    icon = Icons.Default.Memory,
+                    iconTint = ShieldGreenDark,
+                    valueText = state.settings.memoryMode.label.split(' ').first(),
+                    onClick = { onNavigate(ScreenRoute.MEMORY) }
                 )
                 GroupedSeparator(startPadding = 58.dp)
                 Row(
@@ -848,7 +865,7 @@ fun BrowserMenuSheet(
                     Spacer(Modifier.width(12.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (state.settings.dataSaverEnabled) strings.dataSaverOn else strings.dataSaver,
+                            text = strings.dataSaver,
                             style = MaterialTheme.typography.bodyLarge.copy(
                                 fontWeight = if (state.settings.dataSaverEnabled) FontWeight.SemiBold else FontWeight.Normal
                             ),
@@ -873,34 +890,15 @@ fun BrowserMenuSheet(
                         modifier = Modifier.testTag("menu_data_saver_toggle")
                     )
                 }
-                GroupedSeparator(startPadding = 58.dp)
-                GroupedNavRow(
-                    title = strings.memorySaver,
-                    icon = Icons.Default.Memory,
-                    iconTint = ShieldGreenDark,
-                    valueText = state.settings.memoryMode.label.split(' ').first(),
-                    onClick = { onNavigate(ScreenRoute.MEMORY) }
-                )
-                GroupedSeparator(startPadding = 58.dp)
-                GroupedNavRow(
-                    title = strings.downloads,
-                    icon = Icons.Default.Download,
-                    iconTint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    onClick = { onNavigate(ScreenRoute.DOWNLOADS) }
-                )
-                GroupedSeparator(startPadding = 58.dp)
+            }
+
+            // Single canonical entry for Settings (contains Updates & About)
+            InsetGroupedSection {
                 GroupedNavRow(
                     title = strings.settings,
                     icon = Icons.Default.Settings,
                     iconTint = MaterialTheme.colorScheme.onSurfaceVariant,
                     onClick = { onNavigate(ScreenRoute.SETTINGS) }
-                )
-                GroupedSeparator(startPadding = 58.dp)
-                GroupedNavRow(
-                    title = strings.aboutRaswave,
-                    icon = Icons.Default.Info,
-                    iconTint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    onClick = { onNavigate(ScreenRoute.ABOUT) }
                 )
             }
         }
@@ -1328,216 +1326,24 @@ fun DownloadLocationDialog(
 }
 
 @Composable
-fun AppUpdateDialog(
-    updateState: AppUpdateUiState,
-    savedManifestUrl: String,
-    onDismiss: () -> Unit,
-    onCheckManifest: (String) -> Unit,
-    onDownloadAndInstall: (String) -> Unit,
-    onInstallReady: () -> Unit
-) {
-    val strings = LocalAppStrings.current
-    var apkUrlInput by remember(updateState.availableUpdate?.apkUrl) {
-        mutableStateOf(updateState.availableUpdate?.apkUrl.orEmpty())
-    }
-    var manifestUrlInput by remember(savedManifestUrl) {
-        mutableStateOf(savedManifestUrl)
-    }
-
-    Dialog(onDismissRequest = onDismiss) {
-        Surface(
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("app_update_dialog"),
-            shape = RoundedCornerShape(28.dp),
-            color = MaterialTheme.colorScheme.surface,
-            tonalElevation = 6.dp
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 22.dp, vertical = 20.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(40.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(MaterialTheme.colorScheme.primaryContainer),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.SystemUpdate,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onPrimaryContainer
-                        )
-                    }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = if (updateState.availableUpdate != null) {
-                                "${strings.updateAvailableTitle} · v${updateState.availableUpdate.versionName}"
-                            } else {
-                                strings.appUpdatesTitle
-                            },
-                            style = MaterialTheme.typography.titleLarge,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Text(
-                            text = "${strings.currentVersionLabel}: v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-
-                Text(
-                    text = strings.updatePopupSubtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-
-                updateState.availableUpdate?.let { info ->
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = ShieldGreenDark.copy(alpha = 0.12f),
-                        border = BorderStroke(0.5.dp, ShieldGreenDark.copy(alpha = 0.35f)),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Text(
-                                text = "Raswave v${info.versionName} (build ${info.versionCode})",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = ShieldGreenDark
-                            )
-                            if (info.changelog.isNotBlank()) {
-                                Text(
-                                    text = info.changelog,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                            }
-                        }
-                    }
-                }
-
-                if (updateState.downloading || updateState.checking) {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        if (updateState.downloading && updateState.downloadProgress > 0) {
-                            LinearProgressIndicator(
-                                progress = { updateState.downloadProgress / 100f },
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            Text(
-                                text = "${updateState.downloadProgress}%",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                        } else {
-                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                        }
-                    }
-                }
-
-                updateState.statusMessage?.let { msg ->
-                    Text(
-                        text = msg,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = ShieldGreenDark
-                    )
-                }
-                updateState.errorMessage?.let { err ->
-                    Text(
-                        text = err,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error
-                    )
-                }
-
-                if (!updateState.readyApkPath.isNullOrBlank()) {
-                    Button(
-                        onClick = onInstallReady,
-                        enabled = !updateState.downloading,
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("update_install_ready_button")
-                    ) {
-                        Text(strings.updateInstallReadyButton)
-                    }
-                }
-
-                OutlinedTextField(
-                    value = apkUrlInput,
-                    onValueChange = { apkUrlInput = it },
-                    label = { Text(strings.updateApkUrlHint) },
-                    placeholder = { Text("https://tmpfiles.org/.../raswave.apk") },
-                    singleLine = true,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("update_apk_url_input")
-                )
-
-                Button(
-                    onClick = { onDownloadAndInstall(apkUrlInput) },
-                    enabled = apkUrlInput.isNotBlank() && !updateState.downloading && !updateState.checking,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("update_download_install_button")
-                ) {
-                    Text(strings.updateDownloadInstallButton)
-                }
-
-                HorizontalDivider()
-
-                OutlinedTextField(
-                    value = manifestUrlInput,
-                    onValueChange = { manifestUrlInput = it },
-                    label = { Text(strings.updateManifestUrlHint) },
-                    placeholder = { Text("https://example.com/raswave-update.json") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    OutlinedButton(
-                        onClick = { onCheckManifest(manifestUrlInput) },
-                        enabled = !updateState.checking && !updateState.downloading,
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Text(strings.updateCheckManifestButton)
-                    }
-                    TextButton(onClick = onDismiss) {
-                        Text(strings.cancel)
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
 fun GithubReleaseUpdateDialog(
-    release: GithubReleaseInfo,
+    updateState: AppUpdateUiState,
     onUpdate: () -> Unit,
+    onInstallReady: () -> Unit,
+    onOpenInBrowser: () -> Unit,
+    onRetryCheck: () -> Unit,
     onLater: () -> Unit
 ) {
+    val strings = LocalAppStrings.current
+    val release = updateState.release
+    val hasReadyApk = !updateState.readyApkPath.isNullOrBlank()
+    val hasDownloadUrl = release?.apkDownloadUrl?.isNotBlank() == true
+
     Dialog(onDismissRequest = onLater) {
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
+                .animateContentSize(spring(stiffness = Spring.StiffnessMediumLow))
                 .testTag("github_release_update_dialog"),
             shape = RoundedCornerShape(28.dp),
             color = MaterialTheme.colorScheme.surface,
@@ -1555,8 +1361,8 @@ fun GithubReleaseUpdateDialog(
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(40.dp)
-                            .clip(RoundedCornerShape(12.dp))
+                            .size(42.dp)
+                            .clip(RoundedCornerShape(13.dp))
                             .background(MaterialTheme.colorScheme.primaryContainer),
                         contentAlignment = Alignment.Center
                     ) {
@@ -1568,35 +1374,136 @@ fun GithubReleaseUpdateDialog(
                     }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = release.name.ifBlank { release.tagName },
+                            text = when {
+                                release != null -> release.name.ifBlank { strings.updateAvailableTitle }
+                                else -> strings.appUpdatesTitle
+                            },
                             style = MaterialTheme.typography.titleLarge,
-                            color = MaterialTheme.colorScheme.onSurface
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = release.tagName,
+                            text = if (release != null) {
+                                "v${BuildConfig.VERSION_NAME} → ${release.tagName}"
+                            } else {
+                                "${strings.currentVersionLabel}: v${BuildConfig.VERSION_NAME}"
+                            },
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = if (release != null) ShieldGreenDark else MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
 
-                if (release.body.isNotBlank()) {
+                if (release != null) {
+                    Text(
+                        text = strings.updatePopupSubtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                AnimatedVisibility(
+                    visible = release != null && release.body.isNotBlank(),
+                    enter = fadeIn() + expandVertically(),
+                    exit = fadeOut() + shrinkVertically()
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = strings.changelogLabel,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                            border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = release?.body.orEmpty(),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(160.dp)
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(14.dp)
+                            )
+                        }
+                    }
+                }
+
+                AnimatedVisibility(
+                    visible = updateState.checking || updateState.downloading,
+                    enter = fadeIn() + expandVertically(),
+                    exit = fadeOut() + shrinkVertically()
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (updateState.downloading && updateState.downloadProgress > 0) {
+                            LinearProgressIndicator(
+                                progress = { updateState.downloadProgress / 100f },
+                                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(999.dp))
+                            )
+                            Text(
+                                text = "${updateState.downloadProgress}%",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        } else {
+                            LinearProgressIndicator(
+                                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(999.dp))
+                            )
+                            if (updateState.checking) {
+                                Text(
+                                    text = strings.checkingUpdatesLabel,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+
+                updateState.statusMessage?.let { msg ->
                     Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1f, fill = false)
+                        shape = RoundedCornerShape(12.dp),
+                        color = ShieldGreenDark.copy(alpha = 0.12f),
+                        modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            text = release.body,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .verticalScroll(rememberScrollState())
-                                .padding(14.dp)
+                            text = msg,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ShieldGreenDark,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
                         )
+                    }
+                }
+
+                updateState.errorMessage?.let { err ->
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = err,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                        )
+                    }
+                }
+
+                if (updateState.errorMessage != null && hasDownloadUrl && !updateState.downloading) {
+                    OutlinedButton(
+                        onClick = onOpenInBrowser,
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("github_update_browser_button")
+                    ) {
+                        Text(strings.openInBrowserLabel)
                     }
                 }
 
@@ -1609,19 +1516,37 @@ fun GithubReleaseUpdateDialog(
                         onClick = onLater,
                         modifier = Modifier.testTag("github_update_later_button")
                     ) {
-                        Text("Nanti")
+                        Text(strings.laterButton)
                     }
                     Spacer(Modifier.width(8.dp))
-                    Button(
-                        onClick = onUpdate,
-                        enabled = release.apkDownloadUrl.isNotBlank(),
-                        shape = RoundedCornerShape(999.dp),
-                        modifier = Modifier.testTag("github_update_now_button")
-                    ) {
-                        Text("Update")
+                    when {
+                        hasReadyApk -> Button(
+                            onClick = onInstallReady,
+                            enabled = !updateState.downloading,
+                            shape = RoundedCornerShape(999.dp),
+                            modifier = Modifier.testTag("update_install_ready_button")
+                        ) {
+                            Text(strings.updateInstallReadyButton)
+                        }
+                        release != null -> Button(
+                            onClick = onUpdate,
+                            enabled = hasDownloadUrl && !updateState.downloading && !updateState.checking,
+                            shape = RoundedCornerShape(999.dp),
+                            modifier = Modifier.testTag("github_update_now_button")
+                        ) {
+                            Text(strings.updateNowButton)
+                        }
+                        !updateState.checking -> Button(
+                            onClick = onRetryCheck,
+                            shape = RoundedCornerShape(999.dp),
+                            modifier = Modifier.testTag("github_update_retry_button")
+                        ) {
+                            Text(strings.retryLabel)
+                        }
                     }
                 }
             }
         }
     }
 }
+

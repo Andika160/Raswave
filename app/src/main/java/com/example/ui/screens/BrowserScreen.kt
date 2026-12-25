@@ -8,6 +8,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -94,15 +95,18 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.example.R
 import com.example.core.BookmarkEntity
 import com.example.core.BrowserSettings
 import com.example.core.BrowserUiState
@@ -661,26 +665,21 @@ fun BrowserScreen(
                                     }
                                 }
 
-                                IconButton(
-                                    onClick = {
-                                        if (activeTab.isHome) isEditing = true else onReloadOrStop()
-                                    },
-                                    modifier = Modifier.testTag("omnibox_reload_button")
-                                ) {
-                                    Icon(
-                                        imageVector = when {
-                                            activeTab.isHome -> Icons.Default.Search
-                                            activeTab.isLoading -> Icons.Default.Close
-                                            else -> Icons.Default.Refresh
-                                        },
-                                        contentDescription = when {
-                                            activeTab.isHome -> "Search"
-                                            activeTab.isLoading -> "Stop"
-                                            else -> "Reload"
-                                        },
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(19.dp)
-                                    )
+                                if (activeTab.isHome) {
+                                    // Keep balanced visual padding matching the left shield button
+                                    Spacer(Modifier.width(48.dp))
+                                } else {
+                                    IconButton(
+                                        onClick = onReloadOrStop,
+                                        modifier = Modifier.testTag("omnibox_reload_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = if (activeTab.isLoading) Icons.Default.Close else Icons.Default.Refresh,
+                                            contentDescription = if (activeTab.isLoading) "Stop" else "Reload",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(19.dp)
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -734,18 +733,6 @@ fun BrowserScreen(
                                 contentDescription = "Home",
                                 tint = if (!activeTab.isHome || state.settings.customHomepage.isNotBlank()) iconColor else disabledColor,
                                 modifier = Modifier.size(23.dp)
-                            )
-                        }
-                        IconButton(
-                            onClick = onSharePage,
-                            enabled = !activeTab.isHome,
-                            modifier = Modifier.testTag("bottom_share_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.IosShare,
-                                contentDescription = "Share",
-                                tint = if (!activeTab.isHome) iconColor else disabledColor,
-                                modifier = Modifier.size(21.dp)
                             )
                         }
                         IconButton(
@@ -919,21 +906,36 @@ private fun SafariStartPage(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(30.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(
-                                if (activeTab.isPrivate) PrivateAccentDark else MaterialTheme.colorScheme.primary
-                            ),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = if (activeTab.isPrivate) Icons.Default.VisibilityOff else Icons.Default.Shield,
-                            contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(18.dp)
-                        )
+                    if (activeTab.isPrivate) {
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(PrivateAccentDark),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.VisibilityOff,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(Color(0xFF0B2A6F)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Image(
+                                painter = painterResource(id = R.drawable.ic_raswave_logo),
+                                contentDescription = "Raswave logo",
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.size(26.dp)
+                            )
+                        }
                     }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
@@ -983,28 +985,11 @@ private fun SafariStartPage(
             if (s.showFavorites) {
                 item {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text(
-                                text = strings.favorites,
-                                style = MaterialTheme.typography.titleMedium,
-                                color = MaterialTheme.colorScheme.onBackground
-                            )
-                            IconButton(
-                                onClick = { showAddFavorite = true },
-                                modifier = Modifier.testTag("add_favorite_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Add,
-                                    contentDescription = "Add favorite",
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(22.dp)
-                                )
-                            }
-                        }
+                        Text(
+                            text = strings.favorites,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onBackground
+                        )
                         val favs = remember(favoriteBookmarks) {
                             val userFavs = favoriteBookmarks.map {
                                 FavoritePreset(it.title, it.url, bookmarkId = it.id)

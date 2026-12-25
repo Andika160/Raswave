@@ -169,7 +169,6 @@ data class BrowserSettings(
     val searchSuggestionsEnabled: Boolean = true,
     val openCrossSiteLinksInNewTab: Boolean = true,
     val language: AppLanguage = AppLanguage.ENGLISH,
-    val updateManifestUrl: String = "",
     val customDownloadTreeUri: String = "",
     val customDownloadFolderLabel: String = "",
     val preferredDownloadStoragePath: String = ""
@@ -248,13 +247,19 @@ data class SecurityWarningState(
     val isCertificateError: Boolean
 )
 
-data class AppUpdateInfo(
-    val versionName: String,
+data class GithubReleaseInfo(
+    val tagName: String,
+    val name: String,
+    val body: String,
     val versionCode: Int,
-    val apkUrl: String,
-    val changelog: String = "",
-    val localApkPath: String? = null
+    val apkDownloadUrl: String
 )
+
+sealed class GithubReleaseCheckResult {
+    data class UpdateAvailable(val release: GithubReleaseInfo) : GithubReleaseCheckResult()
+    data class UpToDate(val latestTag: String) : GithubReleaseCheckResult()
+    data class Error(val message: String) : GithubReleaseCheckResult()
+}
 
 data class AppUpdateUiState(
     val visible: Boolean = false,
@@ -263,14 +268,6 @@ data class AppUpdateUiState(
     val downloadProgress: Int = 0,
     val statusMessage: String? = null,
     val errorMessage: String? = null,
-    val availableUpdate: AppUpdateInfo? = null,
+    val release: GithubReleaseInfo? = null,
     val readyApkPath: String? = null
-)
-
-data class GithubReleaseInfo(
-    val tagName: String,
-    val name: String,
-    val body: String,
-    val versionCode: Int,
-    val apkDownloadUrl: String
 )

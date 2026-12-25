@@ -240,7 +240,6 @@ class BrowserRepository(
             searchSuggestionsEnabled = map["searchSuggestionsEnabled"]?.toBooleanStrictOrNull() ?: true,
             openCrossSiteLinksInNewTab = map["openCrossSiteLinksInNewTab"]?.toBooleanStrictOrNull() ?: true,
             language = runCatching { AppLanguage.valueOf(map["language"] ?: "ENGLISH") }.getOrDefault(AppLanguage.ENGLISH),
-            updateManifestUrl = map["updateManifestUrl"] ?: "",
             customDownloadTreeUri = map["customDownloadTreeUri"] ?: "",
             customDownloadFolderLabel = map["customDownloadFolderLabel"] ?: "",
             preferredDownloadStoragePath = map["preferredDownloadStoragePath"] ?: ""
@@ -288,7 +287,6 @@ class BrowserRepository(
             "searchSuggestionsEnabled" to s.searchSuggestionsEnabled.toString(),
             "openCrossSiteLinksInNewTab" to s.openCrossSiteLinksInNewTab.toString(),
             "language" to s.language.name,
-            "updateManifestUrl" to s.updateManifestUrl,
             "customDownloadTreeUri" to s.customDownloadTreeUri,
             "customDownloadFolderLabel" to s.customDownloadFolderLabel,
             "preferredDownloadStoragePath" to s.preferredDownloadStoragePath

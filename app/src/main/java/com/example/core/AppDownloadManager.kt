@@ -721,16 +721,19 @@ class AppDownloadManager(
             val uri = if (localPath.startsWith("content://")) {
                 Uri.parse(localPath)
             } else {
-                FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", File(localPath))
+                val f = File(localPath)
+                if (!f.exists()) return@runCatching null
+                FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", f)
             }
-            val resolvedMime = resolveMimeForFileName(fileName, mimeType)
+            val resolvedMime = AppDownloadManager.resolveMimeForFileName(fileName, mimeType)
             Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(uri, resolvedMime)
+                clipData = runCatching { android.content.ClipData.newRawUri(fileName, uri) }.getOrNull()
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
             }
         }.getOrNull()
 
-        return if (fileIntent != null && fileIntent.resolveActivity(context.packageManager) != null) {
+        return if (fileIntent != null && runCatching { fileIntent.resolveActivity(context.packageManager) != null }.getOrDefault(false)) {
             PendingIntent.getActivity(
                 context,
                 requestCode + 5000,

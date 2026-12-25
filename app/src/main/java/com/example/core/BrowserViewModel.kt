@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicLong
 
 data class BrowserUiState(
@@ -47,8 +48,7 @@ data class BrowserUiState(
     val extensions: List<BrowserExtension> = emptyList(),
     val isInstallingExtension: Boolean = false,
     val coldStartMs: Long = 0L,
-    val updateState: AppUpdateUiState = AppUpdateUiState(),
-    val githubReleasePrompt: GithubReleaseInfo? = null
+    val updateState: AppUpdateUiState = AppUpdateUiState()
 ) {
     val activeTab: TabItem
         get() = tabs.firstOrNull { it.id == activeTabId } ?: tabs.first()
@@ -69,15 +69,15 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         scope = viewModelScope,
         onDownloadCompleted = { localPath, fileName, _ ->
             if (fileName.endsWith(".apk", ignoreCase = true)) {
-                val detected = AppUpdater.inspectApk(app, localPath)
+                val detected = runCatching { AppUpdater.inspectApk(app, localPath) }.getOrNull()
                 if (detected != null) {
                     _uiState.update { st ->
                         st.copy(
                             updateState = AppUpdateUiState(
                                 visible = true,
-                                availableUpdate = detected,
+                                release = detected,
                                 readyApkPath = localPath,
-                                statusMessage = "Raswave v${detected.versionName} APK ready"
+                                statusMessage = "Raswave ${detected.tagName} APK ready"
                             )
                         )
                     }
@@ -143,25 +143,15 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
             // Always check GitHub latest release silently on startup; ignore errors without crashing
             launch {
-                val latest = AppUpdater.checkGithubLatestRelease(com.example.BuildConfig.VERSION_CODE)
-                if (latest != null) {
-                    _uiState.update { st -> st.copy(githubReleasePrompt = latest) }
-                }
-            }
-
-            if (settings.updateManifestUrl.isNotBlank()) {
-                launch {
-                    AppUpdater.checkUpdateFromManifest(settings.updateManifestUrl).onSuccess { info ->
-                        if (info != null) {
-                            _uiState.update { st ->
-                                st.copy(
-                                    updateState = AppUpdateUiState(
-                                        visible = true,
-                                        availableUpdate = info
-                                    )
-                                )
-                            }
-                        }
+                val check = AppUpdater.checkGithubLatestRelease(com.example.BuildConfig.VERSION_CODE)
+                if (check is GithubReleaseCheckResult.UpdateAvailable) {
+                    _uiState.update { st ->
+                        st.copy(
+                            updateState = AppUpdateUiState(
+                                visible = true,
+                                release = check.release
+                            )
+                        )
                     }
                 }
             }
@@ -770,82 +760,91 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(pendingDownload = null) }
     }
 
-    fun openUpdateDialog() {
-        _uiState.update {
-            it.copy(
-                menuSheetVisible = false,
-                updateState = it.updateState.copy(visible = true, errorMessage = null)
-            )
-        }
-    }
-
     fun dismissUpdateDialog() {
         _uiState.update {
             it.copy(updateState = it.updateState.copy(visible = false))
         }
     }
 
-    fun dismissGithubReleasePrompt() {
-        _uiState.update { it.copy(githubReleasePrompt = null) }
+    fun checkGithubUpdatesNow() {
+        val isIndo = _uiState.value.settings.language == AppLanguage.INDONESIAN
+        _uiState.update {
+            it.copy(
+                menuSheetVisible = false,
+                updateState = AppUpdateUiState(
+                    visible = true,
+                    checking = true,
+                    readyApkPath = it.updateState.readyApkPath
+                )
+            )
+        }
+        viewModelScope.launch {
+            when (val result = AppUpdater.checkGithubLatestRelease(com.example.BuildConfig.VERSION_CODE)) {
+                is GithubReleaseCheckResult.UpdateAvailable -> {
+                    _uiState.update { st ->
+                        st.copy(
+                            updateState = st.updateState.copy(
+                                checking = false,
+                                release = result.release,
+                                statusMessage = null,
+                                errorMessage = null
+                            )
+                        )
+                    }
+                }
+                is GithubReleaseCheckResult.UpToDate -> {
+                    _uiState.update { st ->
+                        st.copy(
+                            updateState = st.updateState.copy(
+                                checking = false,
+                                release = null,
+                                errorMessage = null,
+                                statusMessage = if (isIndo) {
+                                    "Sudah menggunakan versi terbaru (${result.latestTag})"
+                                } else {
+                                    "You are on the latest version (${result.latestTag})"
+                                }
+                            )
+                        )
+                    }
+                }
+                is GithubReleaseCheckResult.Error -> {
+                    _uiState.update { st ->
+                        st.copy(
+                            updateState = st.updateState.copy(
+                                checking = false,
+                                errorMessage = if (isIndo) {
+                                    "Gagal memeriksa GitHub Releases: ${result.message}"
+                                } else {
+                                    "Failed to check GitHub Releases: ${result.message}"
+                                }
+                            )
+                        )
+                    }
+                }
+            }
+        }
     }
 
-    fun openGithubReleaseUpdate() {
-        val release = _uiState.value.githubReleasePrompt ?: return
+    fun openGithubReleaseInBrowser() {
+        val release = _uiState.value.updateState.release ?: return
         val url = release.apkDownloadUrl.trim()
         if (url.isNotBlank()) {
             AppUpdater.openUrlInBrowser(app, url)
         }
-        _uiState.update { it.copy(githubReleasePrompt = null) }
     }
 
-    fun checkForUpdates(manifestUrl: String) {
-        val trimmed = manifestUrl.trim()
-        updateSettings { it.copy(updateManifestUrl = trimmed) }
-        if (trimmed.isBlank()) {
-            _uiState.update {
-                it.copy(updateState = it.updateState.copy(errorMessage = "Enter a manifest JSON URL"))
-            }
-            return
-        }
-        viewModelScope.launch {
+    fun downloadAndInstallGithubUpdate() {
+        val isIndo = _uiState.value.settings.language == AppLanguage.INDONESIAN
+        val release = _uiState.value.updateState.release ?: return
+        val target = release.apkDownloadUrl.trim()
+        if (target.isBlank()) {
             _uiState.update {
                 it.copy(
                     updateState = it.updateState.copy(
-                        checking = true,
-                        errorMessage = null,
-                        statusMessage = null
+                        errorMessage = if (isIndo) "Tautan APK tidak ditemukan pada rilis ini" else "No APK asset URL found in this release"
                     )
                 )
-            }
-            val result = AppUpdater.checkUpdateFromManifest(trimmed)
-            result.onSuccess { info ->
-                _uiState.update {
-                    it.copy(
-                        updateState = it.updateState.copy(
-                            checking = false,
-                            availableUpdate = info,
-                            statusMessage = if (info == null) "Up to date" else null
-                        )
-                    )
-                }
-            }.onFailure { err ->
-                _uiState.update {
-                    it.copy(
-                        updateState = it.updateState.copy(
-                            checking = false,
-                            errorMessage = err.message ?: "Failed to check updates"
-                        )
-                    )
-                }
-            }
-        }
-    }
-
-    fun downloadAndInstallUpdate(apkOrPageUrl: String) {
-        val target = apkOrPageUrl.trim()
-        if (target.isBlank()) {
-            _uiState.update {
-                it.copy(updateState = it.updateState.copy(errorMessage = "Enter an APK download URL"))
             }
             return
         }
@@ -865,36 +864,28 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     it.copy(updateState = it.updateState.copy(downloadProgress = pct))
                 }
             }
-            result.onSuccess { info ->
-                val path = info.localApkPath
+            result.onSuccess { path ->
                 _uiState.update {
                     it.copy(
                         updateState = it.updateState.copy(
                             downloading = false,
                             downloadProgress = 100,
-                            availableUpdate = info,
-                            readyApkPath = path
+                            readyApkPath = path,
+                            statusMessage = if (isIndo) {
+                                "APK terverifikasi & siap dipasang tanpa menghapus aplikasi"
+                            } else {
+                                "APK verified & ready to update without uninstalling"
+                            }
                         )
                     )
                 }
-                if (!path.isNullOrBlank()) {
-                    val started = AppUpdater.installApk(app, path)
-                    if (!started && !AppUpdater.canInstallPackages(app)) {
-                        _uiState.update {
-                            it.copy(
-                                updateState = it.updateState.copy(
-                                    statusMessage = "Allow \"Install unknown apps\" for Raswave, then tap Install"
-                                )
-                            )
-                        }
-                    }
-                }
+                installReadyUpdateApk()
             }.onFailure { err ->
                 _uiState.update {
                     it.copy(
                         updateState = it.updateState.copy(
                             downloading = false,
-                            errorMessage = err.message ?: "Download failed"
+                            errorMessage = err.message ?: if (isIndo) "Gagal mengunduh pembaruan" else "Update download failed"
                         )
                     )
                 }
@@ -904,21 +895,37 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun installReadyUpdateApk() {
         val path = _uiState.value.updateState.readyApkPath ?: return
-        val started = AppUpdater.installApk(app, path)
-        if (!started) {
-            if (!AppUpdater.canInstallPackages(app)) {
+        viewModelScope.launch {
+            val uri = withContext(Dispatchers.IO) {
+                AppFileOpener.prepareShareableUri(app, path, "raswave-update.apk", forApk = true)
+            }
+            if (uri == null) {
                 _uiState.update {
+                    it.copy(updateState = it.updateState.copy(errorMessage = "File APK tidak ditemukan"))
+                }
+                return@launch
+            }
+            when (
+                AppFileOpener.launchOpenIntent(
+                    context = app,
+                    uri = uri,
+                    fileName = "raswave-update.apk",
+                    storedMime = "application/vnd.android.package-archive",
+                    forceApkInstall = true
+                )
+            ) {
+                is FileOpenResult.Opened -> Unit
+                is FileOpenResult.PermissionRequired -> _uiState.update {
                     it.copy(
                         updateState = it.updateState.copy(
-                            statusMessage = "Enable \"Install unknown apps\" for Raswave in Android Settings, then tap Install"
+                            statusMessage = "Izinkan \"Instal aplikasi tidak dikenal\" untuk Raswave, lalu ketuk Pasang"
                         )
                     )
                 }
-            } else {
-                _uiState.update {
+                else -> _uiState.update {
                     it.copy(
                         updateState = it.updateState.copy(
-                            errorMessage = "Could not open package installer"
+                            errorMessage = "Tidak dapat membuka pemasang paket"
                         )
                     )
                 }
@@ -927,12 +934,51 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun installDownloadedApk(dl: DownloadEntity) {
-        val started = AppUpdater.installApk(app, dl.localPath)
-        if (!started) {
-            if (!AppUpdater.canInstallPackages(app)) {
-                showToast("Enable \"Install unknown apps\" for Raswave in Settings, then try again")
-            } else {
-                showToast("Cannot open ${dl.fileName}")
+        openDownloadedFile(dl, forceApkInstall = true)
+    }
+
+    fun openDownloadedFile(dl: DownloadEntity, forceApkInstall: Boolean = false) {
+        val isIndo = _uiState.value.settings.language == AppLanguage.INDONESIAN
+        val wantsApk = forceApkInstall || AppFileOpener.isApkFile(dl.fileName)
+        viewModelScope.launch {
+            val uri = withContext(Dispatchers.IO) {
+                AppFileOpener.prepareShareableUri(
+                    context = app,
+                    localPath = dl.localPath,
+                    fileName = dl.fileName,
+                    forApk = wantsApk
+                )
+            }
+            if (uri == null) {
+                showToast(
+                    if (isIndo) "File tidak ditemukan atau sudah dipindahkan: ${dl.fileName}"
+                    else "File not found or moved: ${dl.fileName}"
+                )
+                return@launch
+            }
+            when (
+                val res = AppFileOpener.launchOpenIntent(
+                    context = app,
+                    uri = uri,
+                    fileName = dl.fileName,
+                    storedMime = dl.mimeType,
+                    forceApkInstall = wantsApk
+                )
+            ) {
+                is FileOpenResult.Opened -> Unit
+                is FileOpenResult.PermissionRequired -> showToast(
+                    if (isIndo) "Izinkan \"Instal aplikasi tidak dikenal\" untuk Raswave, lalu ketuk lagi"
+                    else "Allow \"Install unknown apps\" for Raswave, then tap again"
+                )
+                is FileOpenResult.FileMissing -> showToast(
+                    if (isIndo) "File tidak ditemukan: ${dl.fileName}"
+                    else "File not found: ${dl.fileName}"
+                )
+                is FileOpenResult.NoAppFound -> showToast(
+                    if (isIndo) "Tidak ada aplikasi di perangkat untuk membuka ${dl.fileName}"
+                    else "No app installed to open ${dl.fileName}"
+                )
+                is FileOpenResult.Failed -> showToast(res.reason)
             }
         }
     }

@@ -19,3 +19,19 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# Keep Room entities & database classes
+-keep class com.example.core.*Entity { *; }
+-keep class * extends androidx.room.RoomDatabase { *; }
+
+# Keep JNI native bridge signatures for optional rust_core library
+-keepclasseswithmembernames class com.example.core.NativeBridge {
+    native <methods>;
+}
+
+# Silence optional OkHttp/Conscrypt platform warnings under R8
+-dontwarn okhttp3.**
+-dontwarn okio.**
+-dontwarn org.conscrypt.**
+-dontwarn org.openjsse.**
+-dontwarn org.bouncycastle.**
