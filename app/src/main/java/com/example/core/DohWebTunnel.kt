@@ -229,6 +229,15 @@ object DohWebTunnel {
     fun markForceTunnel(host: String) {
         val clean = UrlSanitizer.normalizeHost(host)
         if (clean.isNotBlank() && !isIpLiteral(clean)) {
+            if (forceTunnelHosts.size >= 256) {
+                val iter = forceTunnelHosts.iterator()
+                repeat(32) {
+                    if (iter.hasNext()) {
+                        iter.next()
+                        iter.remove()
+                    }
+                }
+            }
             forceTunnelHosts.add(clean)
         }
     }
@@ -236,6 +245,9 @@ object DohWebTunnel {
     fun markCooldown(host: String, durationMs: Long = 60_000L, nowMs: Long = System.currentTimeMillis()) {
         val clean = UrlSanitizer.normalizeHost(host)
         if (clean.isNotBlank()) {
+            if (cooldownHosts.size >= 64) {
+                cooldownHosts.entries.removeIf { it.value <= nowMs }
+            }
             cooldownHosts[clean] = nowMs + durationMs
         }
     }

@@ -3,9 +3,8 @@ use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct CachedDnsEntry {
-    pub host: String,
     pub blocked: bool,
-    pub ip: String,
+    pub ip: Box<str>,
     pub expires_at: Instant,
 }
 
@@ -19,7 +18,7 @@ pub struct DohAnswer {
 /// Bounded TTL cache for DoH resolutions (RAM-safe, zero unbounded growth).
 pub struct DnsCache {
     max_entries: usize,
-    entries: HashMap<String, CachedDnsEntry>,
+    entries: HashMap<Box<str>, CachedDnsEntry>,
     pub cache_hits: u64,
     pub cache_misses: u64,
 }
@@ -35,18 +34,30 @@ impl DnsCache {
     }
 
     pub fn get(&mut self, host: &str) -> Option<&CachedDnsEntry> {
-        let key = host.trim().to_ascii_lowercase();
+        let trimmed = host.trim();
+        let mut buf = [0u8; 256];
+        let owned: String;
+        let key: &str = if trimmed.is_ascii() && trimmed.len() <= buf.len() {
+            for (i, b) in trimmed.bytes().enumerate() {
+                buf[i] = b.to_ascii_lowercase();
+            }
+            std::str::from_utf8(&buf[..trimmed.len()]).unwrap_or(trimmed)
+        } else {
+            owned = trimmed.to_ascii_lowercase();
+            owned.as_str()
+        };
+
         let expired = self
             .entries
-            .get(&key)
+            .get(key)
             .map(|e| Instant::now() >= e.expires_at)
             .unwrap_or(false);
         if expired {
-            self.entries.remove(&key);
+            self.entries.remove(key);
         }
-        if self.entries.contains_key(&key) {
+        if self.entries.contains_key(key) {
             self.cache_hits += 1;
-            self.entries.get(&key)
+            self.entries.get(key)
         } else {
             self.cache_misses += 1;
             None
@@ -64,17 +75,16 @@ impl DnsCache {
                     .min_by_key(|(_, v)| v.expires_at)
                     .map(|(k, _)| k.clone())
                 {
-                    self.entries.remove(&first_key);
+                    self.entries.remove(first_key.as_ref());
                 }
             }
         }
-        let key = host.trim().to_ascii_lowercase();
+        let key = host.trim().to_ascii_lowercase().into_boxed_str();
         self.entries.insert(
-            key.clone(),
+            key,
             CachedDnsEntry {
-                host: key,
                 blocked,
-                ip,
+                ip: ip.into_boxed_str(),
                 expires_at: Instant::now() + Duration::from_secs(ttl_secs.clamp(30, 3600)),
             },
         );
@@ -84,11 +94,13 @@ impl DnsCache {
         let before = self.entries.len();
         let now = Instant::now();
         self.entries.retain(|_, v| v.expires_at > now);
+        self.entries.shrink_to_fit();
         before - self.entries.len()
     }
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.entries.shrink_to_fit();
         self.cache_hits = 0;
         self.cache_misses = 0;
     }

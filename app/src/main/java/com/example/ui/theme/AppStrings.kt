@@ -148,7 +148,31 @@ data class AppStrings(
     val retryLabel: String,
     val updateInstallReadyButton: String,
     val updateUpToDate: String,
-    val currentVersionLabel: String
+    val currentVersionLabel: String,
+
+    // In-Page Translation
+    val translatePage: String,
+    val translatingTo: String,
+    val pageTranslatedTo: String,
+    val undoLabel: String,
+    val translateLanguageTitle: String,
+    val sourceLanguageLabel: String,
+    val translateToConnector: String,
+
+    // About Licenses
+    val openSourceLicensesTitle: String,
+    val tapLicenseHint: String,
+
+    // App Cache & Custom Wallpaper
+    val clearAppCache: String,
+    val clearAppCacheSubtitle: String,
+    val appCacheClearedPrefix: String,
+    val customWallpaper: String,
+    val chooseWallpaper: String,
+    val removeWallpaper: String,
+    val wallpaperUpdated: String,
+    val wallpaperRemoved: String,
+    val wallpaperFailed: String
 )
 
 val EnglishStrings = AppStrings(
@@ -285,7 +309,25 @@ val EnglishStrings = AppStrings(
     retryLabel = "Retry",
     updateInstallReadyButton = "Install Update Now",
     updateUpToDate = "You are on the latest version",
-    currentVersionLabel = "Current Version"
+    currentVersionLabel = "Current Version",
+    translatePage = "Translate...",
+    translatingTo = "Translating to",
+    pageTranslatedTo = "Page translated to",
+    undoLabel = "Undo",
+    translateLanguageTitle = "Translate page to",
+    sourceLanguageLabel = "Source language",
+    translateToConnector = "to",
+    openSourceLicensesTitle = "Open-Source & Third-Party Licenses",
+    tapLicenseHint = "Tap any item to view full license & attribution",
+    clearAppCache = "Clear App Cache",
+    clearAppCacheSubtitle = "Frees WebView, favicon, and preview caches without deleting bookmarks, history, or logins",
+    appCacheClearedPrefix = "App cache cleared:",
+    customWallpaper = "Custom Wallpaper",
+    chooseWallpaper = "Choose from Gallery",
+    removeWallpaper = "Remove",
+    wallpaperUpdated = "Start page wallpaper updated",
+    wallpaperRemoved = "Custom wallpaper removed",
+    wallpaperFailed = "Couldn't load selected image"
 )
 
 val IndonesianStrings = AppStrings(
@@ -422,7 +464,25 @@ val IndonesianStrings = AppStrings(
     retryLabel = "Coba Lagi",
     updateInstallReadyButton = "Pasang Update Sekarang",
     updateUpToDate = "Sudah menggunakan versi terbaru",
-    currentVersionLabel = "Versi Saat Ini"
+    currentVersionLabel = "Versi Saat Ini",
+    translatePage = "Terjemahkan...",
+    translatingTo = "Menerjemahkan ke",
+    pageTranslatedTo = "Halaman diterjemahkan ke",
+    undoLabel = "Asli",
+    translateLanguageTitle = "Terjemahkan halaman ke",
+    sourceLanguageLabel = "Bahasa sumber",
+    translateToConnector = "ke",
+    openSourceLicensesTitle = "Lisensi Open-Source & Pihak Ketiga",
+    tapLicenseHint = "Ketuk item untuk melihat lisensi & atribusi lengkap",
+    clearAppCache = "Hapus Cache Aplikasi",
+    clearAppCacheSubtitle = "Membersihkan cache WebView, ikon situs, dan pratinjau tanpa menghapus markah, riwayat, atau login",
+    appCacheClearedPrefix = "Cache aplikasi dibersihkan:",
+    customWallpaper = "Wallpaper Kustom",
+    chooseWallpaper = "Pilih dari Galeri",
+    removeWallpaper = "Hapus",
+    wallpaperUpdated = "Wallpaper halaman awal diperbarui",
+    wallpaperRemoved = "Wallpaper kustom dihapus",
+    wallpaperFailed = "Gagal memuat gambar yang dipilih"
 )
 
 fun appStringsFor(language: AppLanguage): AppStrings = when (language) {

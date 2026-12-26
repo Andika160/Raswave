@@ -26,9 +26,20 @@ import java.util.concurrent.Executors
  * and low-res RGB_565 tab preview thumbnails.
  */
 object VisualCache {
-    private val faviconMem by lazy { LruCache<String, Bitmap>(48) }
-    // Max 10 thumbnails (~150 KB each in RGB_565 => ~1.5 MB ceiling for 2-3 GB RAM devices)
-    private val thumbMem by lazy { LruCache<Long, Bitmap>(10) }
+    // ~1 MB KB-bounded cache for 64x64 ARGB_8888 favicons (~16 KB each)
+    private val faviconMem by lazy {
+        object : LruCache<String, Bitmap>(1024) {
+            override fun sizeOf(key: String, value: Bitmap): Int =
+                (value.allocationByteCount / 1024).coerceAtLeast(1)
+        }
+    }
+    // ~1.6 MB KB-bounded cache for RGB_565 tab thumbnails (~150 KB each)
+    private val thumbMem by lazy {
+        object : LruCache<Long, Bitmap>(1600) {
+            override fun sizeOf(key: Long, value: Bitmap): Int =
+                (value.allocationByteCount / 1024).coerceAtLeast(1)
+        }
+    }
     private val diskExecutor by lazy {
         Executors.newSingleThreadExecutor { r ->
             Thread(r, "RustLight-VisualCache").apply { isDaemon = true }
@@ -139,10 +150,22 @@ object VisualCache {
                 if (found != null) {
                     failedFetchTimestamps.remove(cleanHost)
                     saveFavicon(appContext, cleanHost, found)
+                    val cached = getFavicon(appContext, cleanHost)
+                    if (cached != null && cached !== found && !found.isRecycled) {
+                        found.recycle()
+                    }
+                    cached ?: found
                 } else {
+                    if (failedFetchTimestamps.size >= 256) {
+                        val cutoff = System.currentTimeMillis() - FAILED_COOLDOWN_MS
+                        failedFetchTimestamps.entries.removeIf { it.value < cutoff }
+                        if (failedFetchTimestamps.size >= 256) {
+                            failedFetchTimestamps.clear()
+                        }
+                    }
                     failedFetchTimestamps[cleanHost] = System.currentTimeMillis()
+                    null
                 }
-                found
             }
         } finally {
             inFlightFavicons.remove(cleanHost)
@@ -184,7 +207,20 @@ object VisualCache {
             }
             val bytes = resp.body?.bytes() ?: return@use null
             if (bytes.isEmpty() || bytes.size > 256 * 1024) return@use null
-            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return@use null
+            val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, boundsOpts)
+            val rawW = boundsOpts.outWidth
+            val rawH = boundsOpts.outHeight
+            if (rawW < 8 || rawH < 8) return@use null
+            var sampleSize = 1
+            while ((rawW / sampleSize) > 128 && (rawH / sampleSize) > 128) {
+                sampleSize *= 2
+            }
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts) ?: return@use null
             if (bmp.width < 8 || bmp.height < 8) {
                 bmp.recycle()
                 return@use null
@@ -302,10 +338,18 @@ object VisualCache {
         _thumbnailVersion.value++
     }
 
+    fun clearMemoryCaches() {
+        thumbMem.evictAll()
+        faviconMem.evictAll()
+        failedFetchTimestamps.clear()
+        _thumbnailVersion.value++
+        _faviconVersion.value++
+    }
+
     fun trimMemoryCaches(maxThumbnails: Int, maxFavicons: Int) {
         runCatching {
-            thumbMem.trimToSize(maxThumbnails.coerceAtLeast(0))
-            faviconMem.trimToSize(maxFavicons.coerceAtLeast(0))
+            thumbMem.trimToSize((maxThumbnails * 160).coerceAtLeast(0))
+            faviconMem.trimToSize((maxFavicons * 20).coerceAtLeast(0))
             _thumbnailVersion.value++
         }
     }

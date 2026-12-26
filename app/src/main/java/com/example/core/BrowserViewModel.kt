@@ -2,12 +2,14 @@ package com.example.core
 
 import android.app.Application
 import android.content.Intent
+import android.net.Uri
 import android.view.View
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebStorage
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.ui.theme.appStringsFor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -20,8 +22,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.resume
 
 data class BrowserUiState(
     val tabs: List<TabItem> = listOf(TabItem(id = 1L, title = "New Tab")),
@@ -50,10 +54,16 @@ data class BrowserUiState(
     val coldStartMs: Long = 0L,
     val nativeHealthSummary: NativeBridge.NativeHealthSummary? = null,
     val securityAuditSummary: NativeBridge.NativeSecurityAuditSummary? = null,
-    val updateState: AppUpdateUiState = AppUpdateUiState()
+    val updateState: AppUpdateUiState = AppUpdateUiState(),
+    val tabTranslations: Map<Long, TabTranslationState> = emptyMap()
 ) {
     val activeTab: TabItem
         get() = tabs.firstOrNull { it.id == activeTabId } ?: tabs.first()
+
+    val activeTranslation: TabTranslationState
+        get() = tabTranslations[activeTabId] ?: TabTranslationState(
+            targetLangCode = PageTranslator.defaultTargetLang(settings.language)
+        )
 }
 
 class BrowserViewModel(application: Application) : AndroidViewModel(application), WebViewCallbacks {
@@ -103,10 +113,35 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
     private var statsPersistJob: Job? = null
     private var filteredFlushJob: Job? = null
+    private var blockedFlushJob: Job? = null
+    private var idleMonitorJob: Job? = null
     private var suggestJob: Job? = null
+    private val translateJobs = mutableMapOf<Long, Job>()
     private val sessionPersistScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var cachedCustomRules: List<String> = emptyList()
     private val pendingFilteredCount = AtomicLong(0L)
+    private val intentLock = Any()
+    private val pendingExternalUrls = mutableListOf<String>()
+
+    private data class BlockedTabDelta(
+        var ads: Int = 0,
+        var trackers: Int = 0,
+        var total: Int = 0,
+        var bytes: Long = 0L
+    )
+
+    private val blockedLock = Any()
+    private val pendingTabBlocked = mutableMapOf<Long, BlockedTabDelta>()
+    private val pendingSiteCounts = mutableMapOf<String, Int>()
+    private var pendingStatAds = 0L
+    private var pendingStatTrackers = 0L
+    private var pendingStatAnalytics = 0L
+    private var pendingStatSocial = 0L
+    private var pendingStatMiners = 0L
+    private var pendingStatFp = 0L
+    private var pendingStatMalv = 0L
+    private var pendingStatBytes = 0L
+
     @Volatile
     private var isAppForeground: Boolean = true
     @Volatile
@@ -129,24 +164,60 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             adBlockEngine.clearAllAndReload(baseRules, emptyList())
             val rulesLoadMs = (System.currentTimeMillis() - rulesStartMs).coerceAtLeast(0L)
 
-            var initialTabs = listOf(TabItem(id = tabIdSeq.incrementAndGet(), title = "New Tab"))
-            var initialActiveId = initialTabs.first().id
-
-            if (settings.restoreTabsOnStartup) {
-                val (restored, activeId) = repository.loadSavedTabs()
-                if (restored.isNotEmpty()) {
-                    initialTabs = restored
-                    initialActiveId = activeId ?: restored.first().id
-                    val maxId = restored.maxOf { it.id }
-                    if (maxId >= tabIdSeq.get()) tabIdSeq.set(maxId + 1L)
-                }
+            val savedPair = if (settings.restoreTabsOnStartup) {
+                repository.loadSavedTabs()
+            } else {
+                emptyList<TabItem>() to null
             }
-            TabStateStore.pruneExcept(app, initialTabs.map { it.id }.toSet())
+            val restoredTabs = savedPair.first
+            val restoredActiveId = savedPair.second
+            if (restoredTabs.isNotEmpty()) {
+                val maxId = restoredTabs.maxOf { it.id }
+                if (maxId >= tabIdSeq.get()) tabIdSeq.set(maxId + 1L)
+            }
 
             val loadedExtensions = ExtensionEngine.loadAll(app)
             DohWebTunnel.configure(settings)
+
+            val (initialTabs, initialActiveId, hadPendingExternal) = synchronized(intentLock) {
+                coldStartCompleted = true
+                val queuedUrls = if (pendingExternalUrls.isNotEmpty()) {
+                    pendingExternalUrls.toList().also { pendingExternalUrls.clear() }
+                } else {
+                    emptyList()
+                }
+                val externalTabs = queuedUrls.map { extUrl ->
+                    val newId = tabIdSeq.incrementAndGet()
+                    webViewPool.setPendingRestoreMode(newId, useSavedState = false)
+                    TabStateStore.delete(app, newId)
+                    TabItem(
+                        id = newId,
+                        url = extUrl,
+                        title = UrlSanitizer.extractHost(extUrl).ifBlank { extUrl },
+                        isPrivate = false,
+                        groupName = "General",
+                        isSuspended = false,
+                        isLoading = true,
+                        loadProgress = 10,
+                        lastActiveAt = System.currentTimeMillis(),
+                        isHttps = extUrl.startsWith("https://", true)
+                    )
+                }
+                val baseTabs = when {
+                    restoredTabs.isNotEmpty() -> restoredTabs + externalTabs
+                    externalTabs.isNotEmpty() -> externalTabs
+                    else -> listOf(TabItem(id = tabIdSeq.incrementAndGet(), title = "New Tab"))
+                }
+                val activeId = when {
+                    externalTabs.isNotEmpty() -> externalTabs.last().id
+                    restoredTabs.isNotEmpty() -> restoredActiveId ?: restoredTabs.first().id
+                    else -> baseTabs.first().id
+                }
+                Triple(baseTabs, activeId, externalTabs.isNotEmpty())
+            }
+            TabStateStore.pruneExcept(app, initialTabs.map { it.id }.toSet())
+
             val elapsed = (System.currentTimeMillis() - coldStartTimestamp).coerceAtLeast(1L)
-            coldStartCompleted = true
             NativeBridge.recordStartupMetric(elapsedMs = elapsed, rulesLoadMs = rulesLoadMs, isCold = true)
 
             val initialMemory = MemorySaverManager.snapshot(app, initialTabs)
@@ -160,6 +231,20 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     extensions = loadedExtensions,
                     coldStartMs = elapsed
                 )
+            }
+            if (hadPendingExternal) {
+                persistNormalTabs()
+            }
+
+            // Periodic foreground idle check: probes live background forms/media before safe auto-suspension.
+            idleMonitorJob?.cancel()
+            idleMonitorJob = launch {
+                while (true) {
+                    delay(30_000L)
+                    if (isAppForeground) {
+                        enforceMemoryPolicyWithProbe()
+                    }
+                }
             }
 
             // Defer background GitHub update check when active tab is loading, during cold paint, or on critical battery/thermal
@@ -234,13 +319,20 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
+        if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return
         val openRoute = intent.getStringExtra("open_route")
         if (openRoute == ScreenRoute.DOWNLOADS.name) {
             navigateTo(ScreenRoute.DOWNLOADS)
             return
         }
-        val data = intent.dataString ?: return
+        val data = intent.dataString?.trim() ?: return
         if (intent.action == Intent.ACTION_VIEW && (data.startsWith("http://", true) || data.startsWith("https://", true))) {
+            synchronized(intentLock) {
+                if (!coldStartCompleted) {
+                    pendingExternalUrls.add(data)
+                    return
+                }
+            }
             createNewTab(url = data, isPrivate = false)
         }
     }
@@ -260,7 +352,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 shieldSheetVisible = false
             )
         }
-        if (route == ScreenRoute.MEMORY || route == ScreenRoute.PRIVACY || route == ScreenRoute.ABOUT) {
+        if (route == ScreenRoute.MEMORY || route == ScreenRoute.PRIVACY || route == ScreenRoute.ABOUT || route == ScreenRoute.SETTINGS) {
             refreshMemorySnapshot()
         }
     }
@@ -362,12 +454,16 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             lastActiveAt = System.currentTimeMillis(),
             isHttps = url.startsWith("https://", true),
             hasTlsError = false,
+            hasUnsavedForm = false,
             blockedAds = 0,
             blockedTrackers = 0,
             blockedRequests = 0,
             estimatedBytesSaved = 0L,
             isReaderMode = false
         )
+        webViewPool.setPendingRestoreMode(updated.id, useSavedState = false)
+        TabStateStore.delete(app, updated.id)
+        clearTranslationForTab(updated.id)
         replaceTab(updated)
         _uiState.update { it.copy(currentRoute = ScreenRoute.BROWSER) }
         if (webViewPool.getExisting(updated.id) != null) {
@@ -411,6 +507,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         groupName: String = "General",
         parentTabId: Long? = null
     ) {
+        val prevActive = _uiState.value.activeTab
+        if (!prevActive.isHome && !prevActive.isSuspended) {
+            webViewPool.probeTabUnsavedOrPlayingState(prevActive.id) { busy ->
+                setTabUnsavedForm(prevActive.id, busy)
+            }
+        }
         val newTab = TabItem(
             id = tabIdSeq.incrementAndGet(),
             url = url,
@@ -419,8 +521,14 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             groupName = if (isPrivate) "Private" else groupName,
             lastActiveAt = System.currentTimeMillis(),
             isHttps = url.startsWith("https://", true),
+            isLoading = url.isNotBlank(),
+            loadProgress = if (url.isNotBlank()) 10 else 0,
             parentTabId = parentTabId
         )
+        if (url.isNotBlank()) {
+            webViewPool.setPendingRestoreMode(newTab.id, useSavedState = false)
+            TabStateStore.delete(app, newTab.id)
+        }
         _uiState.update {
             it.copy(
                 tabs = it.tabs + newTab,
@@ -437,6 +545,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val prevId = _uiState.value.activeTabId
         if (prevId != tabId) {
             webViewPool.saveLiveTabState(prevId)
+            webViewPool.probeTabUnsavedOrPlayingState(prevId) { busy ->
+                setTabUnsavedForm(prevId, busy)
+            }
         }
         val target = _uiState.value.tabs.firstOrNull { it.id == tabId } ?: return
         if (target.isSuspended) {
@@ -479,6 +590,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun suspendTab(tabId: Long) {
         val tab = _uiState.value.tabs.firstOrNull { it.id == tabId } ?: return
         if (tab.isHome || tab.isPinned) return
+        clearTranslationForTab(tabId)
         webViewPool.saveLiveTabState(tabId)
         webViewPool.captureThumbnail(tabId)
         webViewPool.suspendTab(tabId)
@@ -489,7 +601,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun closeTab(tabId: Long) {
         val state = _uiState.value
         val target = state.tabs.firstOrNull { it.id == tabId } ?: return
+        clearTranslationForTab(tabId)
+        synchronized(blockedLock) { pendingTabBlocked.remove(tabId) }
         VisualCache.removeThumbnail(tabId)
+        TabStateStore.delete(app, tabId)
         webViewPool.suspendTab(tabId)
 
         val remaining = state.tabs.filterNot { it.id == tabId }
@@ -500,7 +615,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
 
         if (target.isPrivate && remaining.none { it.isPrivate }) {
-            webViewPool.destroyAllPrivate(setOf(tabId))
+            webViewPool.destroyAllPrivate(
+                privateTabIds = setOf(tabId),
+                hasRemainingNormalTabs = remaining.any { !it.isPrivate }
+            )
         }
 
         if (remaining.isEmpty()) {
@@ -530,16 +648,23 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val state = _uiState.value
         val toClose = if (privateOnly) state.tabs.filter { it.isPrivate } else state.tabs
         val privateIds = toClose.filter { it.isPrivate }.map { it.id }.toSet()
+        synchronized(blockedLock) {
+            toClose.forEach { pendingTabBlocked.remove(it.id) }
+        }
         toClose.forEach {
+            clearTranslationForTab(it.id)
             VisualCache.removeThumbnail(it.id)
+            if (privateOnly) TabStateStore.delete(app, it.id)
             webViewPool.suspendTab(it.id)
         }
         if (!privateOnly) {
             TabStateStore.clearAll(app)
         }
-        if (privateIds.isNotEmpty()) webViewPool.destroyAllPrivate(privateIds)
-
         val kept = if (privateOnly) state.tabs.filterNot { it.isPrivate } else emptyList()
+        if (privateIds.isNotEmpty()) {
+            webViewPool.destroyAllPrivate(privateIds, hasRemainingNormalTabs = kept.isNotEmpty())
+        }
+
         val finalTabs = kept.ifEmpty { listOf(TabItem(id = tabIdSeq.incrementAndGet(), title = "New Tab")) }
         _uiState.update {
             it.copy(
@@ -556,15 +681,20 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val state = _uiState.value
         val privateTabs = state.tabs.filter { it.isPrivate }
         val privateIds = privateTabs.map { it.id }.toSet()
+        synchronized(blockedLock) {
+            privateIds.forEach { pendingTabBlocked.remove(it) }
+        }
         privateTabs.forEach {
+            clearTranslationForTab(it.id)
             VisualCache.removeThumbnail(it.id)
+            TabStateStore.delete(app, it.id)
             webViewPool.suspendTab(it.id)
         }
+        val kept = state.tabs.filterNot { it.isPrivate }
         if (privateIds.isNotEmpty()) {
-            webViewPool.destroyAllPrivate(privateIds)
+            webViewPool.destroyAllPrivate(privateIds, hasRemainingNormalTabs = kept.isNotEmpty())
         }
 
-        val kept = state.tabs.filterNot { it.isPrivate }
         val finalTabs = kept.ifEmpty { listOf(TabItem(id = tabIdSeq.incrementAndGet(), title = "New Tab")) }
         val nextActive = finalTabs.maxByOrNull { it.lastActiveAt }?.id ?: finalTabs.last().id
         _uiState.update {
@@ -603,6 +733,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             return
         }
         if (!tab.isHome) {
+            clearTranslationForTab(tab.id)
             VisualCache.removeThumbnail(tab.id)
             TabStateStore.delete(app, tab.id)
             webViewPool.suspendTab(tab.id)
@@ -633,6 +764,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun goHome() {
         val tab = _uiState.value.activeTab
+        clearTranslationForTab(tab.id)
         if (_uiState.value.findInPageVisible) {
             webViewPool.getExisting(tab.id)?.clearMatches()
         }
@@ -678,7 +810,137 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             wv?.stopLoading()
             replaceTab(tab.copy(isLoading = false, loadProgress = 0))
         } else if (!tab.isHome) {
+            clearTranslationForTab(tab.id)
             if (wv != null) wv.reload() else resumeActiveTab()
+        }
+    }
+
+    private fun clearTranslationForTab(tabId: Long) {
+        translateJobs.remove(tabId)?.cancel()
+        _uiState.update { st ->
+            if (st.tabTranslations.containsKey(tabId)) {
+                st.copy(tabTranslations = st.tabTranslations - tabId)
+            } else st
+        }
+    }
+
+    fun translateActiveTab(targetLangCode: String? = null, sourceLangCode: String = "auto") {
+        val st = _uiState.value
+        val tab = st.activeTab
+        if (tab.isHome || tab.isSuspended) {
+            setMenuSheetVisible(false)
+            return
+        }
+        val prev = st.tabTranslations[tab.id]
+        val resolvedTarget = PageTranslator.normalizeLangCode(
+            targetLangCode ?: prev?.targetLangCode ?: PageTranslator.defaultTargetLang(st.settings.language)
+        ).let { if (it == "auto") PageTranslator.defaultTargetLang(st.settings.language) else it }
+        val resolvedSource = PageTranslator.normalizeLangCode(sourceLangCode)
+        val tabUrlSnapshot = tab.url
+
+        translateJobs.remove(tab.id)?.cancel()
+        _uiState.update { cur ->
+            cur.copy(
+                menuSheetVisible = false,
+                tabTranslations = cur.tabTranslations + (tab.id to TabTranslationState(
+                    barVisible = true,
+                    status = TranslateStatus.TRANSLATING,
+                    sourceLangCode = resolvedSource,
+                    targetLangCode = resolvedTarget,
+                    detectedSourceCode = prev?.detectedSourceCode,
+                    errorMessage = null
+                ))
+            )
+        }
+
+        val job = viewModelScope.launch {
+            val extracted = suspendCancellableCoroutine<List<String>> { cont ->
+                webViewPool.extractTranslatableTextNodes(tab.id) { items ->
+                    if (cont.isActive) cont.resume(items)
+                }
+            }
+            if (extracted.isEmpty()) {
+                val noTextMsg = if (_uiState.value.settings.language == AppLanguage.INDONESIAN) {
+                    "Tidak ada teks yang dapat diterjemahkan di halaman ini"
+                } else {
+                    "No translatable text found on this page"
+                }
+                _uiState.update { cur ->
+                    val existing = cur.tabTranslations[tab.id] ?: return@update cur
+                    cur.copy(
+                        tabTranslations = cur.tabTranslations + (tab.id to existing.copy(
+                            barVisible = true,
+                            status = TranslateStatus.ERROR,
+                            errorMessage = noTextMsg
+                        ))
+                    )
+                }
+                return@launch
+            }
+
+            val result = PageTranslator.translateStrings(
+                texts = extracted,
+                sourceLang = resolvedSource,
+                targetLang = resolvedTarget
+            )
+
+            val latestTab = _uiState.value.tabs.firstOrNull { it.id == tab.id }
+            if (latestTab == null || latestTab.url != tabUrlSnapshot || latestTab.isSuspended) {
+                return@launch
+            }
+
+            result.onSuccess { translated ->
+                val appliedCount = suspendCancellableCoroutine<Int> { cont ->
+                    webViewPool.applyTranslatedTextNodes(tab.id, translated.translatedItems) { count ->
+                        if (cont.isActive) cont.resume(count)
+                    }
+                }
+                _uiState.update { cur ->
+                    cur.copy(
+                        tabTranslations = cur.tabTranslations + (tab.id to TabTranslationState(
+                            barVisible = true,
+                            status = TranslateStatus.TRANSLATED,
+                            sourceLangCode = resolvedSource,
+                            targetLangCode = resolvedTarget,
+                            detectedSourceCode = translated.detectedSourceLang,
+                            errorMessage = null,
+                            translatedNodeCount = appliedCount
+                        ))
+                    )
+                }
+            }.onFailure { err ->
+                val errMsg = if (_uiState.value.settings.language == AppLanguage.INDONESIAN) {
+                    "Gagal menerjemahkan halaman"
+                } else {
+                    "Could not translate this page"
+                }
+                _uiState.update { cur ->
+                    val existing = cur.tabTranslations[tab.id] ?: return@update cur
+                    cur.copy(
+                        tabTranslations = cur.tabTranslations + (tab.id to existing.copy(
+                            barVisible = true,
+                            status = TranslateStatus.ERROR,
+                            errorMessage = err.message?.takeIf { it.isNotBlank() }?.let { "$errMsg ($it)" } ?: errMsg
+                        ))
+                    )
+                }
+            }
+        }
+        translateJobs[tab.id] = job
+    }
+
+    fun undoTabTranslation(tabId: Long = _uiState.value.activeTabId) {
+        translateJobs.remove(tabId)?.cancel()
+        webViewPool.restoreOriginalPageTranslation(tabId)
+        _uiState.update { st ->
+            st.copy(tabTranslations = st.tabTranslations - tabId)
+        }
+    }
+
+    fun dismissTranslateBar(tabId: Long = _uiState.value.activeTabId) {
+        _uiState.update { st ->
+            val current = st.tabTranslations[tabId] ?: return@update st
+            st.copy(tabTranslations = st.tabTranslations + (tabId to current.copy(barVisible = false)))
         }
     }
 
@@ -1296,11 +1558,67 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             forceLowRam = true
         )
         toSuspend.forEach { suspendTab(it) }
-        webViewPool.clearWebViewCaches()
-        val freed = MemorySaverManager.clearAppCache(app)
+        VisualCache.trimMemoryCaches(maxThumbnails = 2, maxFavicons = 16)
         dohResolver.clearCache()
+        NativeBridge.trimMemory(15)
         refreshMemorySnapshot()
-        showToast("Suspended ${toSuspend.size} tab(s), cleared ${freed / 1024} KB cache")
+        showToast("Suspended ${toSuspend.size} tab(s), trimmed RAM")
+    }
+
+    fun clearAppCacheOnly() {
+        viewModelScope.launch {
+            val beforeBytes = withContext(Dispatchers.IO) {
+                MemorySaverManager.cacheDirBytes(app)
+            }
+            webViewPool.clearWebViewCaches()
+            val freedDiskBytes = withContext(Dispatchers.IO) {
+                MemorySaverManager.clearAppCache(app)
+            }
+            VisualCache.clearMemoryCaches()
+            dohResolver.clearCache()
+            NativeBridge.trimMemory(5)
+            // Allow Chromium's async clearCache(true) IO thread to flush deleted HTTP cache files
+            delay(120L)
+            val afterBytes = withContext(Dispatchers.IO) {
+                MemorySaverManager.cacheDirBytes(app)
+            }
+            refreshMemorySnapshot()
+            val totalFreedKb = (maxOf(freedDiskBytes, (beforeBytes - afterBytes).coerceAtLeast(0L)) / 1024L).coerceAtLeast(0L)
+            val strings = appStringsFor(_uiState.value.settings.language)
+            val formatted = if (totalFreedKb >= 1024L) {
+                String.format(java.util.Locale.US, "%.1f MB", totalFreedKb / 1024.0)
+            } else {
+                "$totalFreedKb KB"
+            }
+            showToast("${strings.appCacheClearedPrefix} $formatted")
+        }
+    }
+
+    fun setCustomWallpaperFromUri(uri: Uri) {
+        viewModelScope.launch {
+            val savedPath = withContext(Dispatchers.IO) {
+                WallpaperStore.saveCustomWallpaper(app, uri)
+            }
+            val strings = appStringsFor(_uiState.value.settings.language)
+            if (savedPath.isNullOrBlank()) {
+                showToast(strings.wallpaperFailed)
+            } else {
+                updateSettings { it.copy(customWallpaperPath = savedPath) }
+                showToast(strings.wallpaperUpdated)
+            }
+        }
+    }
+
+    fun removeCustomWallpaper() {
+        viewModelScope.launch {
+            val currentPath = _uiState.value.settings.customWallpaperPath
+            withContext(Dispatchers.IO) {
+                WallpaperStore.clearCustomWallpaper(app, currentPath)
+            }
+            val strings = appStringsFor(_uiState.value.settings.language)
+            updateSettings { it.copy(customWallpaperPath = "") }
+            showToast(strings.wallpaperRemoved)
+        }
     }
 
     fun clearBrowsingData() {
@@ -1309,6 +1627,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             TabStateStore.clearAll(app)
             webViewPool.clearWebViewCaches()
             MemorySaverManager.clearAppCache(app)
+            VisualCache.clearMemoryCaches()
             dohResolver.clearCache()
             runCatching {
                 WebStorage.getInstance().deleteAllData()
@@ -1357,6 +1676,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun clearFinishedDownloads() = viewModelScope.launch { repository.clearFinishedDownloads() }
 
     fun onTrimMemory(level: Int) {
+        NativeBridge.trimMemory(level)
         enforceMemoryPolicy(trimLevel = level)
     }
 
@@ -1364,6 +1684,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         isAppForeground = false
         lastPausedAtMs = System.currentTimeMillis()
         flushPendingFilteredCount()
+        flushPendingBlockedUpdates()
         webViewPool.setAppForeground(isForeground = false, activeTabId = _uiState.value.activeTabId)
         runIdleStorageAndBatteryMaintenance(isForeground = false)
     }
@@ -1433,6 +1754,36 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private fun setTabUnsavedForm(tabId: Long, hasUnsaved: Boolean) {
+        _uiState.update { st ->
+            val target = st.tabs.firstOrNull { it.id == tabId } ?: return@update st
+            if (target.hasUnsavedForm == hasUnsaved) return@update st
+            st.copy(tabs = st.tabs.map { if (it.id == tabId) it.copy(hasUnsavedForm = hasUnsaved) else it })
+        }
+    }
+
+    private suspend fun enforceMemoryPolicyWithProbe() {
+        val st = _uiState.value
+        val bgCandidates = st.tabs.filter {
+            it.id != st.activeTabId && !it.isHome && !it.isSuspended && !it.isPinned && webViewPool.getExisting(it.id) != null
+        }
+        if (bgCandidates.isNotEmpty()) {
+            bgCandidates.forEach { tab ->
+                val busy = kotlinx.coroutines.withTimeoutOrNull(450L) {
+                    kotlinx.coroutines.suspendCancellableCoroutine<Boolean> { cont ->
+                        webViewPool.probeTabUnsavedOrPlayingState(tab.id) { result ->
+                            if (cont.isActive) cont.resumeWith(Result.success(result))
+                        }
+                    }
+                } ?: tab.hasUnsavedForm
+                if (busy != tab.hasUnsavedForm) {
+                    setTabUnsavedForm(tab.id, busy)
+                }
+            }
+        }
+        enforceMemoryPolicy()
+    }
+
     fun enforceMemoryPolicy(trimLevel: Int = 0) {
         val state = _uiState.value
         val forceLow = state.settings.lowRamMode
@@ -1475,6 +1826,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun saveSessionOnBackground() {
         flushPendingFilteredCount()
+        flushPendingBlockedUpdates()
         val st = _uiState.value
         val liveSnapshots = webViewPool.saveAllLiveStates(st.tabs)
         val mergedTabs = if (liveSnapshots.isEmpty()) st.tabs else {
@@ -1539,6 +1891,89 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private fun flushPendingBlockedUpdates() {
+        val tabDeltas: Map<Long, BlockedTabDelta>
+        val siteDeltas: Map<String, Int>
+        val dAds: Long
+        val dTrackers: Long
+        val dAnalytics: Long
+        val dSocial: Long
+        val dMiners: Long
+        val dFp: Long
+        val dMalv: Long
+        val dBytes: Long
+        synchronized(blockedLock) {
+            if (pendingTabBlocked.isEmpty() && pendingStatBytes == 0L && pendingSiteCounts.isEmpty()) {
+                return
+            }
+            tabDeltas = pendingTabBlocked.toMap()
+            pendingTabBlocked.clear()
+            siteDeltas = pendingSiteCounts.toMap()
+            pendingSiteCounts.clear()
+            dAds = pendingStatAds; pendingStatAds = 0L
+            dTrackers = pendingStatTrackers; pendingStatTrackers = 0L
+            dAnalytics = pendingStatAnalytics; pendingStatAnalytics = 0L
+            dSocial = pendingStatSocial; pendingStatSocial = 0L
+            dMiners = pendingStatMiners; pendingStatMiners = 0L
+            dFp = pendingStatFp; pendingStatFp = 0L
+            dMalv = pendingStatMalv; pendingStatMalv = 0L
+            dBytes = pendingStatBytes; pendingStatBytes = 0L
+        }
+        val filteredDelta = pendingFilteredCount.getAndSet(0L)
+        _uiState.update { st ->
+            val updatedTabs = if (tabDeltas.isEmpty()) st.tabs else {
+                st.tabs.map { tab ->
+                    val d = tabDeltas[tab.id]
+                    if (d != null) {
+                        tab.copy(
+                            blockedAds = tab.blockedAds + d.ads,
+                            blockedTrackers = tab.blockedTrackers + d.trackers,
+                            blockedRequests = tab.blockedRequests + d.total,
+                            estimatedBytesSaved = tab.estimatedBytesSaved + d.bytes
+                        )
+                    } else tab
+                }
+            }
+            val s = st.stats
+            val nextStats = s.copy(
+                totalRequestsFiltered = s.totalRequestsFiltered + filteredDelta,
+                totalAdsBlocked = s.totalAdsBlocked + dAds,
+                totalTrackersBlocked = s.totalTrackersBlocked + dTrackers,
+                totalAnalyticsBlocked = s.totalAnalyticsBlocked + dAnalytics,
+                totalSocialBlocked = s.totalSocialBlocked + dSocial,
+                totalMinersBlocked = s.totalMinersBlocked + dMiners,
+                totalFingerprintBlocked = s.totalFingerprintBlocked + dFp,
+                totalMalvertisingBlocked = s.totalMalvertisingBlocked + dMalv,
+                totalEstimatedBytesSaved = s.totalEstimatedBytesSaved + dBytes
+            )
+            val nextSiteCounts = if (siteDeltas.isEmpty()) st.protectedSiteCounts else {
+                val merged = st.protectedSiteCounts.toMutableMap()
+                siteDeltas.forEach { (host, count) ->
+                    merged[host] = (merged[host] ?: 0) + count
+                }
+                if (merged.size > 64) {
+                    merged.entries
+                        .sortedByDescending { it.value }
+                        .take(64)
+                        .associate { it.key to it.value }
+                } else {
+                    merged
+                }
+            }
+            st.copy(tabs = updatedTabs, stats = nextStats, protectedSiteCounts = nextSiteCounts)
+        }
+        scheduleStatsPersist()
+    }
+
+    @Synchronized
+    private fun scheduleBlockedFlush() {
+        if (blockedFlushJob?.isActive == true) return
+        blockedFlushJob = viewModelScope.launch {
+            delay(350L)
+            flushPendingBlockedUpdates()
+        }
+    }
+
     private fun showToast(msg: String) {
         _uiState.update { it.copy(statusMessage = msg) }
     }
@@ -1546,6 +1981,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     // === WebViewCallbacks ===
 
     override fun onPageStarted(tabId: Long, url: String) {
+        val prevUrl = _uiState.value.tabs.firstOrNull { it.id == tabId }?.url
+        if (prevUrl != url || _uiState.value.tabTranslations.containsKey(tabId)) {
+            clearTranslationForTab(tabId)
+        }
         _uiState.update { st ->
             st.copy(
                 tabs = st.tabs.map {
@@ -1555,6 +1994,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                         loadProgress = 12,
                         isHttps = url.startsWith("https://", true),
                         isReaderMode = false,
+                        hasUnsavedForm = false,
                         lastActiveAt = System.currentTimeMillis()
                     ) else it
                 }
@@ -1563,6 +2003,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     override fun onPageFinished(tabId: Long, url: String, title: String, canBack: Boolean, canForward: Boolean) {
+        flushPendingBlockedUpdates()
         val filteredDelta = pendingFilteredCount.getAndSet(0L)
         _uiState.update { st ->
             st.copy(
@@ -1612,13 +2053,20 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     override fun onTitleChanged(tabId: Long, title: String) {
         _uiState.update { st ->
+            val existing = st.tabs.firstOrNull { it.id == tabId }
+            if (existing != null && existing.title == title) return@update st
             st.copy(tabs = st.tabs.map { if (it.id == tabId) it.copy(title = title) else it })
         }
     }
 
     override fun onProgressChanged(tabId: Long, progress: Int) {
+        val current = _uiState.value.tabs.firstOrNull { it.id == tabId } ?: return
+        val nextLoading = progress < 100
+        if (progress in 16..99 && current.isLoading == nextLoading && kotlin.math.abs(progress - current.loadProgress) < 5) {
+            return
+        }
         _uiState.update { st ->
-            st.copy(tabs = st.tabs.map { if (it.id == tabId) it.copy(loadProgress = progress, isLoading = progress < 100) else it })
+            st.copy(tabs = st.tabs.map { if (it.id == tabId) it.copy(loadProgress = progress, isLoading = nextLoading) else it })
         }
     }
 
@@ -1654,40 +2102,28 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             decision.category == FilterCategory.MALVERTISING ||
             decision.category == FilterCategory.MINER ||
             decision.category == FilterCategory.CUSTOM
-        val filteredDelta = pendingFilteredCount.getAndSet(0L)
-
-        _uiState.update { st ->
-            val updatedTabs = st.tabs.map {
-                if (it.id == tabId) {
-                    it.copy(
-                        blockedAds = it.blockedAds + if (isAdLike) 1 else 0,
-                        blockedTrackers = it.blockedTrackers + if (!isAdLike) 1 else 0,
-                        blockedRequests = it.blockedRequests + 1,
-                        estimatedBytesSaved = it.estimatedBytesSaved + decision.estimatedBytesSaved
-                    )
-                } else it
+        val blockedHost = webViewPool.getCurrentHost(tabId)
+        synchronized(blockedLock) {
+            val delta = pendingTabBlocked.getOrPut(tabId) { BlockedTabDelta() }
+            if (isAdLike) delta.ads += 1 else delta.trackers += 1
+            delta.total += 1
+            delta.bytes += decision.estimatedBytesSaved
+            when (decision.category) {
+                FilterCategory.AD, FilterCategory.CUSTOM -> pendingStatAds++
+                FilterCategory.TRACKER, FilterCategory.THIRD_PARTY -> pendingStatTrackers++
+                FilterCategory.ANALYTICS -> pendingStatAnalytics++
+                FilterCategory.SOCIAL -> pendingStatSocial++
+                FilterCategory.MINER -> pendingStatMiners++
+                FilterCategory.FINGERPRINT -> pendingStatFp++
+                FilterCategory.MALVERTISING -> pendingStatMalv++
+                FilterCategory.ALLOWED -> Unit
             }
-            val s = st.stats
-            val nextStats = s.copy(
-                totalRequestsFiltered = s.totalRequestsFiltered + filteredDelta,
-                totalAdsBlocked = s.totalAdsBlocked + if (decision.category == FilterCategory.AD || decision.category == FilterCategory.CUSTOM) 1 else 0,
-                totalTrackersBlocked = s.totalTrackersBlocked + if (decision.category == FilterCategory.TRACKER || decision.category == FilterCategory.THIRD_PARTY) 1 else 0,
-                totalAnalyticsBlocked = s.totalAnalyticsBlocked + if (decision.category == FilterCategory.ANALYTICS) 1 else 0,
-                totalSocialBlocked = s.totalSocialBlocked + if (decision.category == FilterCategory.SOCIAL) 1 else 0,
-                totalMinersBlocked = s.totalMinersBlocked + if (decision.category == FilterCategory.MINER) 1 else 0,
-                totalFingerprintBlocked = s.totalFingerprintBlocked + if (decision.category == FilterCategory.FINGERPRINT) 1 else 0,
-                totalMalvertisingBlocked = s.totalMalvertisingBlocked + if (decision.category == FilterCategory.MALVERTISING) 1 else 0,
-                totalEstimatedBytesSaved = s.totalEstimatedBytesSaved + decision.estimatedBytesSaved
-            )
-            val blockedHost = webViewPool.getCurrentHost(tabId)
-            val nextSiteCounts = if (blockedHost.isNotBlank()) {
-                val updated = st.protectedSiteCounts.toMutableMap()
-                updated[blockedHost] = (updated[blockedHost] ?: 0) + 1
-                updated
-            } else st.protectedSiteCounts
-            st.copy(tabs = updatedTabs, stats = nextStats, protectedSiteCounts = nextSiteCounts)
+            pendingStatBytes += decision.estimatedBytesSaved
+            if (blockedHost.isNotBlank()) {
+                pendingSiteCounts[blockedHost] = (pendingSiteCounts[blockedHost] ?: 0) + 1
+            }
         }
-        scheduleStatsPersist()
+        scheduleBlockedFlush()
     }
 
     override fun onParamsStripped(count: Int) {
@@ -1863,8 +2299,11 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 lastActiveAt = System.currentTimeMillis(),
                 isHttps = searchUrl.startsWith("https://", true),
                 hasTlsError = false,
+                hasUnsavedForm = false,
                 isReaderMode = false
             )
+            webViewPool.setPendingRestoreMode(updated.id, useSavedState = false)
+            TabStateStore.delete(app, updated.id)
             replaceTab(updated)
             webViewPool.loadUrl(updated, searchUrl)
             persistNormalTabs()
@@ -1872,7 +2311,14 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     override fun onCleared() {
-        super.onCleared()
+        idleMonitorJob?.cancel()
+        statsPersistJob?.cancel()
+        filteredFlushJob?.cancel()
+        blockedFlushJob?.cancel()
+        suggestJob?.cancel()
+        fullscreenCallback = null
+        _fullscreenView.value = null
         webViewPool.destroyAll()
+        super.onCleared()
     }
 }

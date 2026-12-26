@@ -769,6 +769,30 @@ object NativeBridge {
         return raw.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
     }
 
+    fun trimMemory(level: Int) {
+        if (isRustNativeLoaded) {
+            runCatching { nativeTrimMemory(level) }
+        }
+    }
+
+    // ---------- In-Page Translation Parser ----------
+
+    fun parseTranslateResponse(json: String): Pair<String, String>? {
+        if (!isRustNativeLoaded) return null
+        val raw = runCatching { nativeParseTranslateResponse(json) }.getOrNull()
+            ?.takeIf { it.isNotEmpty() } ?: return null
+        val sep = raw.indexOf('\u001f')
+        if (sep <= 0) return null
+        val detected = raw.substring(0, sep)
+        val translated = raw.substring(sep + 1)
+        return detected to translated
+    }
+
+    fun normalizeTranslateLang(langCode: String): String? =
+        if (isRustNativeLoaded) {
+            runCatching { nativeNormalizeTranslateLang(langCode) }.getOrNull()?.takeIf { it.isNotBlank() }
+        } else null
+
     // ---------- External JNI Declarations ----------
 
     private external fun nativeEngineVersion(): String
@@ -812,7 +836,7 @@ object NativeBridge {
         flagsMask: Int,
         dataSaverEnabled: Boolean,
         blockImages: Boolean
-    ): String
+    ): String?
     private external fun nativeComputeMemoryPlan(
         tabsTsv: String,
         modeCode: String,
@@ -890,4 +914,7 @@ object NativeBridge {
         maxAgeSecs: Long,
         nowEpochSecs: Long
     ): String
+    private external fun nativeTrimMemory(level: Int)
+    private external fun nativeParseTranslateResponse(json: String): String
+    private external fun nativeNormalizeTranslateLang(langCode: String): String
 }

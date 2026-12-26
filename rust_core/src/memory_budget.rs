@@ -58,7 +58,7 @@ pub fn compute_memory_budget(
     let (tier_max_tabs, tier_thumbs, tier_favicons, tier_cache_mb, tier_dns) = match tier {
         DeviceRamTier::UltraLow2Gb => (1usize, 4usize, 24usize, 32u64, 128usize),
         DeviceRamTier::Low3Gb => (2usize, 6usize, 36usize, 64u64, 256usize),
-        DeviceRamTier::Mid4Gb => (4usize, 10usize, 48usize, 96u64, 384usize),
+        DeviceRamTier::Mid4Gb => (3usize, 10usize, 48usize, 96u64, 384usize),
         DeviceRamTier::High8GbPlus => (6usize, 14usize, 64usize, 160u64, 512usize),
     };
 

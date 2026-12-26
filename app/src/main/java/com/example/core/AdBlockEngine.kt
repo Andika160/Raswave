@@ -33,12 +33,16 @@ class AdBlockEngine {
         hasCustomRules = customRules.any { it.isNotBlank() }
 
         if (NativeBridge.isRustNativeLoaded) {
-            val combined = buildString(baseRules.length + 256) {
-                append(baseRules)
-                append('\n')
-                customRules.forEach { append(it).append('\n') }
+            val rulesPayload = if (!hasCustomRules) {
+                baseRules
+            } else {
+                buildString(baseRules.length + 256) {
+                    append(baseRules)
+                    append('\n')
+                    customRules.forEach { if (it.isNotBlank()) append(it).append('\n') }
+                }
             }
-            val nativeCount = NativeBridge.loadRules(combined)
+            val nativeCount = NativeBridge.loadRules(rulesPayload)
             if (nativeCount > 0) {
                 loadedRuleCount = nativeCount
                 return

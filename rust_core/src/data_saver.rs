@@ -52,8 +52,12 @@ pub fn should_open_cross_site_in_new_tab(
     }
 
     // Never disrupt OAuth / SSO sign-in redirects by isolating them in a new tab.
-    if OAUTH_HOST_HINTS.iter().any(|h| target_host == *h || target_host.ends_with(&format!(".{h}")))
-        && OAUTH_PATH_HINTS.iter().any(|p| target_lower.contains(p))
+    if OAUTH_HOST_HINTS.iter().any(|h| {
+        target_host == *h
+            || (target_host.len() > h.len()
+                && target_host.ends_with(h)
+                && target_host.as_bytes()[target_host.len() - h.len() - 1] == b'.')
+    }) && OAUTH_PATH_HINTS.iter().any(|p| target_lower.contains(p))
     {
         return false;
     }
@@ -62,6 +66,19 @@ pub fn should_open_cross_site_in_new_tab(
     }
 
     true
+}
+
+#[inline]
+fn ends_with_ascii_ignore_case(haystack: &str, lower_suffix: &str) -> bool {
+    let h = haystack.as_bytes();
+    let s = lower_suffix.as_bytes();
+    if h.len() < s.len() {
+        return false;
+    }
+    h[h.len() - s.len()..]
+        .iter()
+        .zip(s.iter())
+        .all(|(a, b)| a.to_ascii_lowercase() == *b)
 }
 
 /// Estimates bytes saved when Data Saver blocks heavy non-essential subresources.
@@ -76,42 +93,41 @@ pub fn estimate_data_saver_blocked_bytes(
         return 0;
     }
 
-    let lower = request_url
+    let clean = request_url
         .split('#')
         .next()
         .unwrap_or(request_url)
         .split('?')
         .next()
         .unwrap_or(request_url)
-        .trim()
-        .to_ascii_lowercase();
+        .trim();
 
-    if lower.ends_with(".woff2")
-        || lower.ends_with(".woff")
-        || lower.ends_with(".ttf")
-        || lower.ends_with(".otf")
+    if ends_with_ascii_ignore_case(clean, ".woff2")
+        || ends_with_ascii_ignore_case(clean, ".woff")
+        || ends_with_ascii_ignore_case(clean, ".ttf")
+        || ends_with_ascii_ignore_case(clean, ".otf")
     {
         return 64 * 1024;
     }
 
-    if lower.ends_with(".mp4")
-        || lower.ends_with(".webm")
-        || lower.ends_with(".m3u8")
-        || lower.ends_with(".mpd")
-        || lower.ends_with(".m4s")
-        || lower.ends_with(".ts")
+    if ends_with_ascii_ignore_case(clean, ".mp4")
+        || ends_with_ascii_ignore_case(clean, ".webm")
+        || ends_with_ascii_ignore_case(clean, ".m3u8")
+        || ends_with_ascii_ignore_case(clean, ".mpd")
+        || ends_with_ascii_ignore_case(clean, ".m4s")
+        || ends_with_ascii_ignore_case(clean, ".ts")
     {
         return 256 * 1024;
     }
 
     if block_images
-        && (lower.ends_with(".jpg")
-            || lower.ends_with(".jpeg")
-            || lower.ends_with(".png")
-            || lower.ends_with(".webp")
-            || lower.ends_with(".gif")
-            || lower.ends_with(".avif")
-            || lower.ends_with(".bmp"))
+        && (ends_with_ascii_ignore_case(clean, ".jpg")
+            || ends_with_ascii_ignore_case(clean, ".jpeg")
+            || ends_with_ascii_ignore_case(clean, ".png")
+            || ends_with_ascii_ignore_case(clean, ".webp")
+            || ends_with_ascii_ignore_case(clean, ".gif")
+            || ends_with_ascii_ignore_case(clean, ".avif")
+            || ends_with_ascii_ignore_case(clean, ".bmp"))
     {
         return 96 * 1024;
     }

@@ -72,15 +72,12 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        viewModel.handleIncomingIntent(intent)
+        if (savedInstanceState == null) {
+            viewModel.handleIncomingIntent(intent)
+        }
 
         setContent {
             val state by viewModel.uiState.collectAsStateWithLifecycle()
-            val bookmarks by viewModel.bookmarks.collectAsStateWithLifecycle()
-            val history by viewModel.history.collectAsStateWithLifecycle()
-            val downloads by viewModel.downloads.collectAsStateWithLifecycle()
-            val customRules by viewModel.customRules.collectAsStateWithLifecycle()
-            val subscriptions by viewModel.subscriptions.collectAsStateWithLifecycle()
             val fullscreenView by viewModel.fullscreenView.collectAsStateWithLifecycle()
 
             val darkTheme = when (state.settings.themeMode) {
@@ -104,8 +101,8 @@ class MainActivity : ComponentActivity() {
                     contract = ActivityResultContracts.RequestPermission(),
                     onResult = {}
                 )
-                LaunchedEffect(downloads.size, state.pendingDownload != null) {
-                    if ((downloads.isNotEmpty() || state.pendingDownload != null) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                LaunchedEffect(state.pendingDownload != null, state.currentRoute == ScreenRoute.DOWNLOADS) {
+                    if ((state.pendingDownload != null || state.currentRoute == ScreenRoute.DOWNLOADS) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         val granted = ContextCompat.checkSelfPermission(
                             context,
                             Manifest.permission.POST_NOTIFICATIONS
@@ -180,43 +177,52 @@ class MainActivity : ComponentActivity() {
                             label = "screen_route_transition"
                         ) { route ->
                         when (route) {
-                            ScreenRoute.BROWSER -> BrowserScreen(
-                                state = state,
-                                webViewPool = viewModel.webViewPool,
-                                bookmarks = bookmarks,
-                                history = history,
-                                onSubmitUrl = viewModel::submitOmnibox,
-                                onOmniboxQueryChange = viewModel::updateOmniboxQuery,
-                                onClearSuggestions = viewModel::clearSuggestions,
-                                onBack = viewModel::goBack,
-                                onForward = viewModel::goForward,
-                                onHome = viewModel::goHome,
-                                onReloadOrStop = viewModel::reloadOrStop,
-                                onSharePage = {
-                                    val shareUrl = state.activeTab.url
-                                    if (shareUrl.isNotBlank()) {
-                                        val send = Intent(Intent.ACTION_SEND).apply {
-                                            type = "text/plain"
-                                            putExtra(Intent.EXTRA_TEXT, shareUrl)
-                                            putExtra(Intent.EXTRA_SUBJECT, state.activeTab.title)
+                            ScreenRoute.BROWSER -> {
+                                val bookmarks by viewModel.bookmarks.collectAsStateWithLifecycle()
+                                val history by viewModel.history.collectAsStateWithLifecycle()
+                                BrowserScreen(
+                                    state = state,
+                                    webViewPool = viewModel.webViewPool,
+                                    bookmarks = bookmarks,
+                                    history = history,
+                                    onSubmitUrl = viewModel::submitOmnibox,
+                                    onOmniboxQueryChange = viewModel::updateOmniboxQuery,
+                                    onClearSuggestions = viewModel::clearSuggestions,
+                                    onBack = viewModel::goBack,
+                                    onForward = viewModel::goForward,
+                                    onHome = viewModel::goHome,
+                                    onReloadOrStop = viewModel::reloadOrStop,
+                                    onSharePage = {
+                                        val shareUrl = state.activeTab.url
+                                        if (shareUrl.isNotBlank()) {
+                                            val send = Intent(Intent.ACTION_SEND).apply {
+                                                type = "text/plain"
+                                                putExtra(Intent.EXTRA_TEXT, shareUrl)
+                                                putExtra(Intent.EXTRA_SUBJECT, state.activeTab.title)
+                                            }
+                                            context.startActivity(Intent.createChooser(send, "Share link"))
                                         }
-                                        context.startActivity(Intent.createChooser(send, "Share link"))
-                                    }
-                                },
-                                onOpenTabs = { viewModel.navigateTo(ScreenRoute.TABS) },
-                                onOpenMenu = { viewModel.setMenuSheetVisible(true) },
-                                onOpenShields = { viewModel.setShieldSheetVisible(true) },
-                                onOpenPrivacy = { viewModel.navigateTo(ScreenRoute.PRIVACY) },
-                                onFindQueryChange = viewModel::updateFindInPage,
-                                onFindNext = viewModel::findNext,
-                                onCloseFind = { viewModel.setFindInPageVisible(false) },
-                                onContinueSuspendedTab = viewModel::continueActiveTab,
-                                onReloadSuspendedTab = viewModel::reloadSuspendedTab,
-                                onExitPrivate = viewModel::exitPrivateMode,
-                                onAddFavorite = viewModel::addFavorite,
-                                onDeleteFavorite = viewModel::deleteBookmark,
-                                onUpdateSettings = viewModel::updateSettings
-                            )
+                                    },
+                                    onOpenTabs = { viewModel.navigateTo(ScreenRoute.TABS) },
+                                    onOpenMenu = { viewModel.setMenuSheetVisible(true) },
+                                    onOpenShields = { viewModel.setShieldSheetVisible(true) },
+                                    onOpenPrivacy = { viewModel.navigateTo(ScreenRoute.PRIVACY) },
+                                    onFindQueryChange = viewModel::updateFindInPage,
+                                    onFindNext = viewModel::findNext,
+                                    onCloseFind = { viewModel.setFindInPageVisible(false) },
+                                    onContinueSuspendedTab = viewModel::continueActiveTab,
+                                    onReloadSuspendedTab = viewModel::reloadSuspendedTab,
+                                    onExitPrivate = viewModel::exitPrivateMode,
+                                    onAddFavorite = viewModel::addFavorite,
+                                    onDeleteFavorite = viewModel::deleteBookmark,
+                                    onUpdateSettings = viewModel::updateSettings,
+                                    onPickCustomWallpaper = viewModel::setCustomWallpaperFromUri,
+                                    onRemoveCustomWallpaper = viewModel::removeCustomWallpaper,
+                                    onTranslatePage = { targetLang -> viewModel.translateActiveTab(targetLangCode = targetLang) },
+                                    onUndoTranslation = { viewModel.undoTabTranslation() },
+                                    onDismissTranslateBar = { viewModel.dismissTranslateBar() }
+                                )
+                            }
 
                             ScreenRoute.TABS -> TabManagerScreen(
                                 state = state,
@@ -231,21 +237,25 @@ class MainActivity : ComponentActivity() {
                                 onCloseAll = viewModel::closeAllTabs
                             )
 
-                            ScreenRoute.PRIVACY -> PrivacyDashboardScreen(
-                                state = state,
-                                customRules = customRules,
-                                subscriptions = subscriptions,
-                                onBack = { viewModel.navigateTo(ScreenRoute.BROWSER) },
-                                onSelectProtectionLevel = viewModel::applyProtectionLevel,
-                                onAddCustomRule = viewModel::addCustomRule,
-                                onToggleCustomRule = viewModel::toggleCustomRule,
-                                onDeleteCustomRule = viewModel::deleteCustomRule,
-                                onToggleSubscription = viewModel::toggleSubscription,
-                                onUpdateFilters = viewModel::updateFilterLists,
-                                onTestDoh = viewModel::testDohEndpoint,
-                                onClearDnsCache = viewModel::clearDnsCache,
-                                dnsCacheCount = viewModel.dohResolver.cacheSize()
-                            )
+                            ScreenRoute.PRIVACY -> {
+                                val customRules by viewModel.customRules.collectAsStateWithLifecycle()
+                                val subscriptions by viewModel.subscriptions.collectAsStateWithLifecycle()
+                                PrivacyDashboardScreen(
+                                    state = state,
+                                    customRules = customRules,
+                                    subscriptions = subscriptions,
+                                    onBack = { viewModel.navigateTo(ScreenRoute.BROWSER) },
+                                    onSelectProtectionLevel = viewModel::applyProtectionLevel,
+                                    onAddCustomRule = viewModel::addCustomRule,
+                                    onToggleCustomRule = viewModel::toggleCustomRule,
+                                    onDeleteCustomRule = viewModel::deleteCustomRule,
+                                    onToggleSubscription = viewModel::toggleSubscription,
+                                    onUpdateFilters = viewModel::updateFilterLists,
+                                    onTestDoh = viewModel::testDohEndpoint,
+                                    onClearDnsCache = viewModel::clearDnsCache,
+                                    dnsCacheCount = viewModel.dohResolver.cacheSize()
+                                )
+                            }
 
                             ScreenRoute.MEMORY -> MemorySaverScreen(
                                 state = state,
@@ -256,33 +266,42 @@ class MainActivity : ComponentActivity() {
                                 onRefresh = viewModel::refreshMemorySnapshot
                             )
 
-                            ScreenRoute.BOOKMARKS -> BookmarksScreen(
-                                bookmarks = bookmarks,
-                                onBack = { viewModel.navigateTo(ScreenRoute.BROWSER) },
-                                onOpenUrl = { viewModel.loadUrlInActiveTab(it) },
-                                onAddBookmark = viewModel::addBookmark,
-                                onDeleteBookmark = viewModel::deleteBookmark
-                            )
+                            ScreenRoute.BOOKMARKS -> {
+                                val bookmarks by viewModel.bookmarks.collectAsStateWithLifecycle()
+                                BookmarksScreen(
+                                    bookmarks = bookmarks,
+                                    onBack = { viewModel.navigateTo(ScreenRoute.BROWSER) },
+                                    onOpenUrl = { viewModel.loadUrlInActiveTab(it) },
+                                    onAddBookmark = viewModel::addBookmark,
+                                    onDeleteBookmark = viewModel::deleteBookmark
+                                )
+                            }
 
-                            ScreenRoute.HISTORY -> HistoryScreen(
-                                history = history,
-                                onBack = { viewModel.navigateTo(ScreenRoute.BROWSER) },
-                                onOpenUrl = { viewModel.loadUrlInActiveTab(it) },
-                                onDeleteItem = viewModel::deleteHistoryItem,
-                                onClearAll = viewModel::clearHistory
-                            )
+                            ScreenRoute.HISTORY -> {
+                                val history by viewModel.history.collectAsStateWithLifecycle()
+                                HistoryScreen(
+                                    history = history,
+                                    onBack = { viewModel.navigateTo(ScreenRoute.BROWSER) },
+                                    onOpenUrl = { viewModel.loadUrlInActiveTab(it) },
+                                    onDeleteItem = viewModel::deleteHistoryItem,
+                                    onClearAll = viewModel::clearHistory
+                                )
+                            }
 
-                            ScreenRoute.DOWNLOADS -> DownloadsScreen(
-                                downloads = downloads,
-                                onBack = { viewModel.navigateTo(ScreenRoute.BROWSER) },
-                                onPause = viewModel.downloadManager::pause,
-                                onResume = viewModel.downloadManager::resume,
-                                onCancel = viewModel.downloadManager::cancel,
-                                onDelete = viewModel.downloadManager::delete,
-                                onClearFinished = viewModel::clearFinishedDownloads,
-                                onInstallApk = viewModel::installDownloadedApk,
-                                onOpenFile = { dl -> viewModel.openDownloadedFile(dl) }
-                            )
+                            ScreenRoute.DOWNLOADS -> {
+                                val downloads by viewModel.downloads.collectAsStateWithLifecycle()
+                                DownloadsScreen(
+                                    downloads = downloads,
+                                    onBack = { viewModel.navigateTo(ScreenRoute.BROWSER) },
+                                    onPause = viewModel.downloadManager::pause,
+                                    onResume = viewModel.downloadManager::resume,
+                                    onCancel = viewModel.downloadManager::cancel,
+                                    onDelete = viewModel.downloadManager::delete,
+                                    onClearFinished = viewModel::clearFinishedDownloads,
+                                    onInstallApk = viewModel::installDownloadedApk,
+                                    onOpenFile = { dl -> viewModel.openDownloadedFile(dl) }
+                                )
+                            }
 
                             ScreenRoute.SETTINGS -> SettingsScreen(
                                 state = state,
@@ -293,6 +312,7 @@ class MainActivity : ComponentActivity() {
                                 onOpenDownloads = { viewModel.navigateTo(ScreenRoute.DOWNLOADS) },
                                 onOpenPrivacyReport = { viewModel.navigateTo(ScreenRoute.PRIVACY) },
                                 onOpenAbout = { viewModel.navigateTo(ScreenRoute.ABOUT) },
+                                onClearAppCache = viewModel::clearAppCacheOnly,
                                 onClearAllData = viewModel::clearBrowsingData
                             )
 
@@ -334,6 +354,7 @@ class MainActivity : ComponentActivity() {
                 }
 
                 if (state.menuSheetVisible) {
+                    val bookmarks by viewModel.bookmarks.collectAsStateWithLifecycle()
                     val activeUrl = state.activeTab.url
                     val isCurrentBookmarked = bookmarks.any {
                         it.url == activeUrl && !it.folder.equals("Reading List", ignoreCase = true)
@@ -355,6 +376,7 @@ class MainActivity : ComponentActivity() {
                         onReaderMode = viewModel::activateReaderMode,
                         onToggleDesktop = viewModel::toggleDesktopMode,
                         onFindInPage = viewModel::toggleFindInPage,
+                        onTranslatePage = { viewModel.translateActiveTab() },
                         onDownloadPage = viewModel::downloadCurrentPage,
                         onOpenWebsiteSettings = { viewModel.setShieldSheetVisible(true) },
                         onSharePage = {
@@ -441,6 +463,14 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         viewModel.handleIncomingIntent(intent)
+    }
+
+    override fun onDestroy() {
+        if (!isChangingConfigurations) {
+            viewModel.onHideFullscreen()
+        }
+        super.onDestroy()
     }
 }

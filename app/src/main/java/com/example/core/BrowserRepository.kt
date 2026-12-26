@@ -27,55 +27,80 @@ class BrowserRepository(
     val downloadDao: DownloadDao get() = db.downloadDao()
 
     suspend fun loadBundledFilterRules(enabledSubIds: Set<Long>? = null): String = withContext(Dispatchers.IO) {
-        val base = runCatching {
-            context.assets.open("filters/core_filters.txt").bufferedReader().use { it.readText() }
-        }.getOrDefault("")
-
-        val subDir = File(context.filesDir, "filter_lists")
-        if (!subDir.exists()) return@withContext base
-
-        val allowedIds = enabledSubIds ?: db.filterDao().getSubscriptionsOnce().filter { it.enabled }.map { it.id }.toSet()
-        val extra = buildString {
-            subDir.listFiles()?.filter { it.extension == "txt" }?.forEach { f ->
-                val id = f.nameWithoutExtension.removePrefix("sub_").toLongOrNull()
-                if (id != null && id in allowedIds) {
-                    runCatching { append('\n').append(f.readText()) }
+        val sb = StringBuilder(64 * 1024)
+        runCatching {
+            context.assets.open("filters/core_filters.txt").bufferedReader().use { reader ->
+                val buf = CharArray(8192)
+                while (true) {
+                    val read = reader.read(buf)
+                    if (read == -1) break
+                    sb.append(buf, 0, read)
                 }
             }
         }
-        base + extra
+
+        val subDir = File(context.filesDir, "filter_lists")
+        if (!subDir.exists()) return@withContext sb.toString()
+
+        val allowedIds = enabledSubIds ?: db.filterDao().getSubscriptionsOnce().filter { it.enabled }.map { it.id }.toSet()
+        subDir.listFiles()?.filter { it.extension == "txt" }?.forEach { f ->
+            val id = f.nameWithoutExtension.removePrefix("sub_").toLongOrNull()
+            if (id != null && id in allowedIds) {
+                runCatching {
+                    sb.append('\n')
+                    f.bufferedReader().use { reader ->
+                        val buf = CharArray(8192)
+                        while (true) {
+                            val read = reader.read(buf)
+                            if (read == -1) break
+                            sb.append(buf, 0, read)
+                        }
+                    }
+                }
+            }
+        }
+        sb.toString()
     }
 
     suspend fun refreshSubscription(sub: FilterSubscriptionEntity): Int = withContext(Dispatchers.IO) {
         if (!sub.url.startsWith("https://")) return@withContext 0
         val req = Request.Builder().url(sub.url).build()
-        val bodyText = httpClient.newCall(req).execute().use { res ->
-            if (!res.isSuccessful) return@withContext 0
-            // Safety cap at 2 MB to protect low-RAM Android devices
-            res.body?.byteStream()?.bufferedReader()?.use { reader ->
-                val sb = StringBuilder()
-                val buf = CharArray(8192)
-                var total = 0
-                while (total < 2_000_000) {
-                    val r = reader.read(buf)
-                    if (r == -1) break
-                    sb.append(buf, 0, r)
-                    total += r
-                }
-                sb.toString()
-            }.orEmpty()
-        }
-
-        val lines = bodyText.lineSequence()
-            .map { it.trim() }
-            .filter { it.isNotEmpty() && !it.startsWith('!') && (it.startsWith("||") || it.startsWith('/')) }
-            .take(15_000)
-            .toList()
-
         val dir = File(context.filesDir, "filter_lists").apply { mkdirs() }
-        File(dir, "sub_${sub.id}.txt").writeText(lines.joinToString("\n"))
-        db.filterDao().updateSubscriptionMeta(sub.id, System.currentTimeMillis(), lines.size)
-        lines.size
+        val tmpFile = File(dir, "sub_${sub.id}.txt.tmp")
+        val finalFile = File(dir, "sub_${sub.id}.txt")
+
+        var count = 0
+        val ok = httpClient.newCall(req).execute().use { res ->
+            if (!res.isSuccessful) return@withContext 0
+            val stream = res.body?.byteStream() ?: return@withContext 0
+            stream.bufferedReader().use { reader ->
+                tmpFile.bufferedWriter().use { writer ->
+                    var bytesRead = 0
+                    while (bytesRead < 2_000_000 && count < 15_000) {
+                        val rawLine = reader.readLine() ?: break
+                        bytesRead += rawLine.length + 1
+                        val line = rawLine.trim()
+                        if (line.isNotEmpty() && !line.startsWith('!') && (line.startsWith("||") || line.startsWith('/'))) {
+                            if (count > 0) writer.newLine()
+                            writer.write(line)
+                            count++
+                        }
+                    }
+                }
+            }
+            true
+        }
+        if (!ok) {
+            tmpFile.delete()
+            return@withContext 0
+        }
+        if (finalFile.exists()) finalFile.delete()
+        if (!tmpFile.renameTo(finalFile)) {
+            tmpFile.copyTo(finalFile, overwrite = true)
+            tmpFile.delete()
+        }
+        db.filterDao().updateSubscriptionMeta(sub.id, System.currentTimeMillis(), count)
+        count
     }
 
     suspend fun ensureDefaultSubscriptions() = withContext(Dispatchers.IO) {
@@ -234,6 +259,7 @@ class BrowserRepository(
             showReadingList = map["showReadingList"]?.toBooleanStrictOrNull() ?: true,
             showPrivacyReport = map["showPrivacyReport"]?.toBooleanStrictOrNull() ?: true,
             startPageBackground = runCatching { StartPageBackground.valueOf(map["startPageBackground"] ?: "CLEAN") }.getOrDefault(StartPageBackground.CLEAN),
+            customWallpaperPath = map["customWallpaperPath"] ?: "",
             reduceMotion = map["reduceMotion"]?.toBooleanStrictOrNull() ?: false,
             dataSaverEnabled = map["dataSaverEnabled"]?.toBooleanStrictOrNull() ?: false,
             dataSaverBlockImages = map["dataSaverBlockImages"]?.toBooleanStrictOrNull() ?: false,
@@ -281,6 +307,7 @@ class BrowserRepository(
             "showReadingList" to s.showReadingList.toString(),
             "showPrivacyReport" to s.showPrivacyReport.toString(),
             "startPageBackground" to s.startPageBackground.name,
+            "customWallpaperPath" to s.customWallpaperPath,
             "reduceMotion" to s.reduceMotion.toString(),
             "dataSaverEnabled" to s.dataSaverEnabled.toString(),
             "dataSaverBlockImages" to s.dataSaverBlockImages.toString(),

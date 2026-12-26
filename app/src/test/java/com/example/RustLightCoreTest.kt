@@ -878,4 +878,86 @@ class RustLightCoreTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `4gb tier caps live tabs at 3 and shared dns cache evicts selectively without full wipe`() {
+        val midPlan = MemorySaverManager.computeMemoryPlan(
+            tabs = listOf(TabItem(id = 1L, url = "https://a.test")),
+            activeTabId = 1L,
+            mode = MemoryMode.PERFORMANCE,
+            totalRamMb = 4096L,
+            availableRamMb = 1800L,
+            isLowMemory = false,
+            heapUsedMb = 64L,
+            heapMaxMb = 256L,
+            trimLevel = 0,
+            forceLowRam = false,
+            nowMs = 1_000_000L
+        )
+        assertEquals("4GB_TIER", midPlan.deviceTier)
+        assertEquals(3, midPlan.maxLiveTabs)
+
+        com.example.core.SharedHttpPool.clearDnsCache()
+        val now = System.currentTimeMillis()
+        for (i in 0 until 260) {
+            val key = com.example.core.SharedHttpPool.dnsCacheKey("https://dns.google/resolve", "host$i.example")
+            com.example.core.SharedHttpPool.putCachedDns(
+                cacheKey = key,
+                entry = com.example.core.SharedHttpPool.SharedDnsEntry(
+                    addresses = emptyList(),
+                    ipString = "1.1.1.1",
+                    blocked = false,
+                    expiresAtMs = now + 10_000L + i * 100L,
+                    note = "OK"
+                ),
+                persistNative = false,
+                ttlSecs = 60L
+            )
+        }
+        assertTrue(com.example.core.SharedHttpPool.dnsCacheSize() in 200..256)
+        val newestKey = com.example.core.SharedHttpPool.dnsCacheKey("https://dns.google/resolve", "host259.example")
+        assertEquals("1.1.1.1", com.example.core.SharedHttpPool.getCachedDns(newestKey, now)?.ipString)
+        com.example.core.SharedHttpPool.clearDnsCache()
+    }
+
+    @Test
+    fun `page translator parses gtx json, normalizes language codes, and builds safe js`() {
+        val gtx = """[[["Halo \"dunia\"!\n","Hello \"world\"!\n",null,null,10],["Apa kabar \ud83d\ude00?","How are you \ud83d\ude00?",null,null,10]],null,"en",null,null,null,1.0]"""
+        val parsed = com.example.core.PageTranslator.parseGtxJsonResponse(gtx)
+        assertTrue(parsed != null)
+        assertEquals("en", parsed?.first)
+        assertEquals("Halo \"dunia\"!\nApa kabar 😀?", parsed?.second)
+
+        assertEquals("id", com.example.core.PageTranslator.normalizeLangCode("in_ID"))
+        assertEquals("en", com.example.core.PageTranslator.normalizeLangCode("en-US"))
+        assertEquals("zh-TW", com.example.core.PageTranslator.normalizeLangCode("zh-Hant-TW"))
+        assertEquals("id", com.example.core.PageTranslator.defaultTargetLang(AppLanguage.INDONESIAN))
+        assertEquals("en", com.example.core.PageTranslator.defaultTargetLang(AppLanguage.ENGLISH))
+        assertEquals("Indonesia", com.example.core.PageTranslator.languageDisplayName("id", AppLanguage.INDONESIAN))
+        assertEquals("Indonesian", com.example.core.PageTranslator.languageDisplayName("id", AppLanguage.ENGLISH))
+
+        val decoded = com.example.core.PageTranslator.decodeExtractedJsonStrings(""""[\"Hello\",\"World\"]"""")
+        assertEquals(listOf("Hello", "World"), decoded)
+
+        val applyJs = com.example.core.PageTranslator.buildApplyTranslationsJs(listOf("Halo 'Raswave'", " Baris\n2 "))
+        assertTrue(applyJs.contains("window.__rwTrStore"))
+        assertTrue(applyJs.contains("Halo 'Raswave'"))
+    }
+
+    @Test
+    fun `wallpaper store downsampling caps huge photos to memory-safe dimensions`() {
+        assertEquals(1, com.example.core.WallpaperStore.calculateInSampleSize(1080, 1920, 1920))
+        assertEquals(4, com.example.core.WallpaperStore.calculateInSampleSize(4000, 3000, 1280))
+        assertEquals(8, com.example.core.WallpaperStore.calculateInSampleSize(8000, 6000, 1280))
+        assertEquals(1, com.example.core.WallpaperStore.calculateInSampleSize(0, 0, 1280))
+
+        assertEquals(800 to 600, com.example.core.WallpaperStore.calculateTargetDimensions(800, 600, 1280))
+        val (scaledW, scaledH) = com.example.core.WallpaperStore.calculateTargetDimensions(4000, 2000, 1280)
+        assertEquals(1280, scaledW)
+        assertEquals(640, scaledH)
+
+        assertEquals(6, com.example.core.StartPageBackground.entries.size)
+        assertTrue(com.example.core.StartPageBackground.entries.contains(com.example.core.StartPageBackground.OCEAN))
+        assertEquals("", BrowserSettings().customWallpaperPath)
+    }
 }

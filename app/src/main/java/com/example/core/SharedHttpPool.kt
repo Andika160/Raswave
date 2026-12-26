@@ -103,7 +103,10 @@ object SharedHttpPool {
             val now = System.currentTimeMillis()
             unifiedDnsCache.entries.removeIf { it.value.expiresAtMs <= now }
             if (unifiedDnsCache.size >= MAX_DNS_ENTRIES) {
-                unifiedDnsCache.clear()
+                unifiedDnsCache.entries
+                    .sortedBy { it.value.expiresAtMs }
+                    .take(32)
+                    .forEach { unifiedDnsCache.remove(it.key, it.value) }
             }
         }
         unifiedDnsCache[cacheKey] = entry

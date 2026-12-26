@@ -114,13 +114,27 @@ class WebViewPool(
         }
     }
 
+    private fun applyRendererPriority(wv: WebView, isActive: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching {
+                if (isActive) {
+                    wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                } else {
+                    wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_WAIVED, true)
+                }
+            }
+        }
+    }
+
     fun syncActiveWebView(activeTabId: Long) {
         pool.forEach { (id, wv) ->
             runCatching {
                 if (id == activeTabId) {
                     wv.onResume()
+                    applyRendererPriority(wv, isActive = true)
                 } else {
                     wv.onPause()
+                    applyRendererPriority(wv, isActive = false)
                 }
             }
         }
@@ -129,7 +143,10 @@ class WebViewPool(
     fun pauseInactiveWebViews(activeTabId: Long) {
         pool.forEach { (id, wv) ->
             if (id != activeTabId) {
-                runCatching { wv.onPause() }
+                runCatching {
+                    wv.onPause()
+                    applyRendererPriority(wv, isActive = false)
+                }
             }
         }
     }
@@ -140,8 +157,10 @@ class WebViewPool(
                 if (isForeground && id == activeTabId) {
                     wv.onResume()
                     wv.resumeTimers()
+                    applyRendererPriority(wv, isActive = true)
                 } else {
                     wv.onPause()
+                    applyRendererPriority(wv, isActive = false)
                 }
             }
         }
@@ -154,6 +173,7 @@ class WebViewPool(
         pool[tab.id]?.let { existing ->
             attachHostContext(tab.id, hostContext)
             applySettings(existing, tab, callbacks.getCurrentSettings())
+            applyRendererPriority(existing, isActive = true)
             return existing
         }
 
@@ -169,9 +189,7 @@ class WebViewPool(
                 android.view.ViewGroup.LayoutParams.MATCH_PARENT,
                 android.view.ViewGroup.LayoutParams.MATCH_PARENT
             )
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
-            }
+            applyRendererPriority(this, isActive = true)
         }
         configureWebView(wv, tab)
         pool[tab.id] = wv
@@ -300,7 +318,7 @@ class WebViewPool(
                         pageHost = pageHost,
                         shieldsEnabled = shieldsActive,
                         flagsMask = flagsMask,
-                        dataSaverEnabled = settings.dataSaverEnabled,
+                        dataSaverEnabled = settings.dataSaverEnabled && settings.dataSaverBlockFontsAndMedia,
                         blockImages = settings.dataSaverEnabled && settings.dataSaverBlockImages
                     )
                     when (batch) {
@@ -1116,6 +1134,69 @@ class WebViewPool(
         }
     }
 
+    fun probeTabUnsavedOrPlayingState(tabId: Long, onResult: (Boolean) -> Unit) {
+        val wv = pool[tabId]
+        if (wv == null || !callbacks.getCurrentSettings().javascriptEnabled) {
+            onResult(false)
+            return
+        }
+        runCatching {
+            wv.evaluateJavascript(
+                "(function(){try{var fs=document.querySelectorAll('input,textarea,select');for(var i=0;i<fs.length;i++){var el=fs[i];var t=(el.type||'').toLowerCase();if(t==='hidden'||t==='submit'||t==='button'||t==='reset')continue;if(el.tagName==='TEXTAREA'&&el.value&&el.value!==el.defaultValue)return 1;if(el.tagName==='INPUT'&&(t==='checkbox'||t==='radio')){if(el.checked!==el.defaultChecked)return 1;}else if(el.value&&el.value!==el.defaultValue&&t!=='search'){return 1;}}var ed=document.querySelector('[contenteditable=\"true\"]');if(ed&&ed.innerText&&ed.innerText.trim().length>0)return 1;var m=document.querySelectorAll('video,audio');for(var j=0;j<m.length;j++){if(!m[j].paused&&!m[j].ended)return 1;}return 0;}catch(e){return 0;}})()"
+            ) { raw ->
+                val busy = raw?.trim() == "1"
+                onResult(busy)
+            }
+        }.onFailure {
+            onResult(false)
+        }
+    }
+
+    fun extractTranslatableTextNodes(tabId: Long, onResult: (List<String>) -> Unit) {
+        val wv = pool[tabId]
+        if (wv == null) {
+            onResult(emptyList())
+            return
+        }
+        runCatching {
+            wv.evaluateJavascript(PageTranslator.EXTRACT_TEXT_NODES_JS) { raw ->
+                onResult(PageTranslator.decodeExtractedJsonStrings(raw))
+            }
+        }.onFailure {
+            onResult(emptyList())
+        }
+    }
+
+    fun applyTranslatedTextNodes(tabId: Long, translatedTexts: List<String>, onResult: (Int) -> Unit = {}) {
+        val wv = pool[tabId]
+        if (wv == null || translatedTexts.isEmpty()) {
+            onResult(0)
+            return
+        }
+        runCatching {
+            wv.evaluateJavascript(PageTranslator.buildApplyTranslationsJs(translatedTexts)) { raw ->
+                onResult(raw?.trim()?.toIntOrNull() ?: translatedTexts.size)
+            }
+        }.onFailure {
+            onResult(0)
+        }
+    }
+
+    fun restoreOriginalPageTranslation(tabId: Long, onResult: () -> Unit = {}) {
+        val wv = pool[tabId]
+        if (wv == null) {
+            onResult()
+            return
+        }
+        runCatching {
+            wv.evaluateJavascript(PageTranslator.RESTORE_ORIGINALS_JS) {
+                onResult()
+            }
+        }.onFailure {
+            onResult()
+        }
+    }
+
     fun suspendTab(tabId: Long) {
         currentPageHosts.remove(tabId)
         tabPageReady.remove(tabId)
@@ -1127,23 +1208,44 @@ class WebViewPool(
         runCatching {
             wv.stopLoading()
             wv.onPause()
+            applyRendererPriority(wv, isActive = false)
             (wv.parent as? android.view.ViewGroup)?.removeView(wv)
             wv.destroy()
         }
     }
 
-    fun destroyAllPrivate(privateTabIds: Set<Long>) {
-        privateTabIds.forEach { suspendTab(it) }
-        runCatching {
-            WebStorage.getInstance().deleteAllData()
-            CookieManager.getInstance().removeSessionCookies(null)
-            CookieManager.getInstance().flush()
+    fun destroyAllPrivate(privateTabIds: Set<Long>, hasRemainingNormalTabs: Boolean = true) {
+        privateTabIds.forEach { id ->
+            pool[id]?.let { wv ->
+                runCatching {
+                    wv.clearHistory()
+                    wv.clearFormData()
+                    wv.clearCache(!hasRemainingNormalTabs)
+                }
+            }
+            suspendTab(id)
+        }
+        if (!hasRemainingNormalTabs) {
+            runCatching {
+                WebStorage.getInstance().deleteAllData()
+                CookieManager.getInstance().removeSessionCookies(null)
+                CookieManager.getInstance().flush()
+            }
         }
     }
 
     fun clearWebViewCaches() {
-        pool.values.forEach { wv ->
-            runCatching { wv.clearCache(true) }
+        if (pool.isNotEmpty()) {
+            pool.values.forEach { wv ->
+                runCatching { wv.clearCache(true) }
+            }
+        } else {
+            runCatching {
+                WebView(context.applicationContext).apply {
+                    clearCache(true)
+                    destroy()
+                }
+            }
         }
     }
 

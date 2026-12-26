@@ -32,12 +32,14 @@ class RustLightApp : Application() {
         super.onTrimMemory(level)
         if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN || level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
             VisualCache.clearThumbnails()
+            com.example.core.NativeBridge.trimMemory(level)
         }
     }
 
     override fun onLowMemory() {
         super.onLowMemory()
         VisualCache.clearThumbnails()
+        com.example.core.NativeBridge.trimMemory(ComponentCallbacks2.TRIM_MEMORY_COMPLETE)
     }
 
     private fun cleanupIncompleteWebViewCodeCache() {

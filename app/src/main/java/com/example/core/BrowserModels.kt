@@ -126,7 +126,8 @@ enum class StartPageBackground(val label: String) {
     MIST("Mist"),
     SAND("Sand"),
     SLATE("Slate"),
-    DUSK("Dusk")
+    DUSK("Dusk"),
+    OCEAN("Ocean")
 }
 
 data class BrowserSettings(
@@ -160,6 +161,7 @@ data class BrowserSettings(
     val showReadingList: Boolean = true,
     val showPrivacyReport: Boolean = true,
     val startPageBackground: StartPageBackground = StartPageBackground.CLEAN,
+    val customWallpaperPath: String = "",
     val reduceMotion: Boolean = false,
     val dataSaverEnabled: Boolean = false,
     val dataSaverBlockImages: Boolean = false,

@@ -34,6 +34,7 @@ object TabStateStore {
     private const val KEY_URL = "url"
 
     private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val deletedTabIds = java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
 
     private fun stateDir(context: Context): File = File(context.filesDir, DIR_NAME)
 
@@ -63,6 +64,7 @@ object TabStateStore {
 
         val bytes = marshalBundle(wrapper)
         if (bytes != null) {
+            deletedTabIds.remove(tabId)
             val appCtx = context.applicationContext
             ioExecutor.execute {
                 writeBytesAtomic(stateDir(appCtx), stateFile(appCtx, tabId), bytes)
@@ -78,6 +80,7 @@ object TabStateStore {
     }
 
     fun load(context: Context, tabId: Long): SavedTabWebState? {
+        if (deletedTabIds.contains(tabId)) return null
         val file = stateFile(context, tabId)
         if (!file.exists()) return null
         return runCatching {
@@ -96,6 +99,7 @@ object TabStateStore {
     }
 
     fun delete(context: Context, tabId: Long) {
+        deletedTabIds.add(tabId)
         val appCtx = context.applicationContext
         ioExecutor.execute {
             runCatching { stateFile(appCtx, tabId).delete() }
@@ -104,6 +108,7 @@ object TabStateStore {
 
     fun clearAll(context: Context) {
         val appCtx = context.applicationContext
+        deletedTabIds.clear()
         ioExecutor.execute {
             runCatching {
                 stateDir(appCtx).listFiles()?.forEach { it.delete() }

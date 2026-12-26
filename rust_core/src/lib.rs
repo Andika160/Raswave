@@ -24,6 +24,7 @@ pub mod startup_metrics;
 pub mod storage_policy;
 pub mod task_scheduler;
 pub mod tracker;
+pub mod translator;
 pub mod updater;
 
 pub use adblock::{FilterCategory, FilterDecision, FilterEngine, FilterFlags};

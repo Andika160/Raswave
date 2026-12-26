@@ -154,7 +154,7 @@ object MemorySaverManager {
         val (tierTabs, tierThumbs, tierFavicons, tierCacheMb) = when (tier) {
             "2GB_TIER" -> listOf(1, 4, 24, 32)
             "3GB_TIER" -> listOf(2, 6, 36, 64)
-            "4GB_TIER" -> listOf(4, 10, 48, 96)
+            "4GB_TIER" -> listOf(3, 10, 48, 96)
             else -> listOf(6, 14, 64, 160)
         }
 
@@ -257,6 +257,8 @@ object MemorySaverManager {
         }
         return toSuspend
     }
+
+    fun cacheDirBytes(context: Context): Long = dirSizeBytes(context.cacheDir)
 
     fun clearAppCache(context: Context): Long {
         val before = dirSizeBytes(context.cacheDir)

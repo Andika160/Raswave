@@ -1,12 +1,18 @@
 package com.example.ui.screens
 
+import android.graphics.Bitmap
+import android.net.Uri
 import android.view.ViewGroup
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -35,7 +41,9 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -46,6 +54,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Lock
@@ -53,11 +62,15 @@ import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.NorthWest
+import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.outlined.History
@@ -85,6 +98,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -93,8 +107,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
@@ -111,11 +129,15 @@ import com.example.core.BookmarkEntity
 import com.example.core.BrowserSettings
 import com.example.core.BrowserUiState
 import com.example.core.HistoryEntity
+import com.example.core.PageTranslator
 import com.example.core.StartPageBackground
 import com.example.core.TabItem
+import com.example.core.TabTranslationState
 import com.example.core.ThemeMode
+import com.example.core.TranslateStatus
 import com.example.core.UrlSanitizer
 import com.example.core.VisualCache
+import com.example.core.WallpaperStore
 import com.example.core.WebViewPool
 import com.example.ui.components.FaviconBadge
 import com.example.ui.components.GroupedSeparator
@@ -124,19 +146,51 @@ import com.example.ui.components.SettingToggleRow
 import com.example.ui.components.formatBytes
 import com.example.ui.components.formatTimeShort
 import com.example.ui.components.hasBundledSiteLogo
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import com.example.ui.theme.LocalAppStrings
 import com.example.ui.theme.PrivateAccentDark
 import com.example.ui.theme.PrivatePillDark
 import com.example.ui.theme.ShieldGreenDark
 import com.example.ui.theme.ShieldGreenLight
+import com.example.ui.theme.StartBgCleanBottomDark
+import com.example.ui.theme.StartBgCleanBottomLight
+import com.example.ui.theme.StartBgCleanGlowDark
+import com.example.ui.theme.StartBgCleanGlowLight
+import com.example.ui.theme.StartBgCleanMidDark
+import com.example.ui.theme.StartBgCleanMidLight
+import com.example.ui.theme.StartBgCleanTopDark
+import com.example.ui.theme.StartBgCleanTopLight
+import com.example.ui.theme.StartBgDuskBottomDark
+import com.example.ui.theme.StartBgDuskBottomLight
 import com.example.ui.theme.StartBgDuskDark
+import com.example.ui.theme.StartBgDuskGlowDark
+import com.example.ui.theme.StartBgDuskGlowLight
 import com.example.ui.theme.StartBgDuskLight
+import com.example.ui.theme.StartBgMistBottomDark
+import com.example.ui.theme.StartBgMistBottomLight
 import com.example.ui.theme.StartBgMistDark
+import com.example.ui.theme.StartBgMistGlowDark
+import com.example.ui.theme.StartBgMistGlowLight
 import com.example.ui.theme.StartBgMistLight
+import com.example.ui.theme.StartBgOceanBottomDark
+import com.example.ui.theme.StartBgOceanBottomLight
+import com.example.ui.theme.StartBgOceanDark
+import com.example.ui.theme.StartBgOceanGlowDark
+import com.example.ui.theme.StartBgOceanGlowLight
+import com.example.ui.theme.StartBgOceanLight
+import com.example.ui.theme.StartBgSandBottomDark
+import com.example.ui.theme.StartBgSandBottomLight
 import com.example.ui.theme.StartBgSandDark
+import com.example.ui.theme.StartBgSandGlowDark
+import com.example.ui.theme.StartBgSandGlowLight
 import com.example.ui.theme.StartBgSandLight
+import com.example.ui.theme.StartBgSlateBottomDark
+import com.example.ui.theme.StartBgSlateBottomLight
 import com.example.ui.theme.StartBgSlateDark
+import com.example.ui.theme.StartBgSlateGlowDark
+import com.example.ui.theme.StartBgSlateGlowLight
 import com.example.ui.theme.StartBgSlateLight
 import com.example.ui.theme.WarnAmberDark
 
@@ -182,7 +236,12 @@ fun BrowserScreen(
     onExitPrivate: () -> Unit,
     onAddFavorite: (String, String) -> Unit,
     onDeleteFavorite: (Long) -> Unit,
-    onUpdateSettings: ((BrowserSettings) -> BrowserSettings) -> Unit
+    onUpdateSettings: ((BrowserSettings) -> BrowserSettings) -> Unit,
+    onPickCustomWallpaper: (Uri) -> Unit,
+    onRemoveCustomWallpaper: () -> Unit,
+    onTranslatePage: (targetLangCode: String?) -> Unit,
+    onUndoTranslation: () -> Unit,
+    onDismissTranslateBar: () -> Unit
 ) {
     val strings = LocalAppStrings.current
     val activeTab = state.activeTab
@@ -190,6 +249,7 @@ fun BrowserScreen(
     var isEditing by remember { mutableStateOf(false) }
     var searchInput by remember { mutableStateOf("") }
     var showEditStartPage by remember { mutableStateOf(false) }
+    var showTranslateLanguageSheet by remember { mutableStateOf(false) }
     val searchFocusRequester = remember { FocusRequester() }
 
     val animDuration = if (state.settings.reduceMotion) 0 else 180
@@ -199,13 +259,20 @@ fun BrowserScreen(
         ThemeMode.LIGHT -> false
     }
 
-    val startPageBgColor = when (state.settings.startPageBackground) {
-        StartPageBackground.CLEAN -> MaterialTheme.colorScheme.background
-        StartPageBackground.MIST -> if (isDark) StartBgMistDark else StartBgMistLight
-        StartPageBackground.SAND -> if (isDark) StartBgSandDark else StartBgSandLight
-        StartPageBackground.SLATE -> if (isDark) StartBgSlateDark else StartBgSlateLight
-        StartPageBackground.DUSK -> if (isDark) StartBgDuskDark else StartBgDuskLight
+    val wallpaperBitmap by produceState<Bitmap?>(
+        initialValue = null,
+        key1 = state.settings.customWallpaperPath,
+        key2 = activeTab.isHome
+    ) {
+        value = if (activeTab.isHome && state.settings.customWallpaperPath.isNotBlank()) {
+            withContext(Dispatchers.IO) {
+                WallpaperStore.loadWallpaperBitmap(state.settings.customWallpaperPath)
+            }
+        } else {
+            null
+        }
     }
+    val hasCustomWallpaper = activeTab.isHome && wallpaperBitmap != null && !wallpaperBitmap!!.isRecycled
 
     LaunchedEffect(isEditing) {
         if (isEditing) {
@@ -223,16 +290,25 @@ fun BrowserScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(if (activeTab.isHome) startPageBgColor else MaterialTheme.colorScheme.background)
+            .background(MaterialTheme.colorScheme.background)
             .imePadding()
     ) {
+        if (activeTab.isHome) {
+            StartPageBackdrop(
+                preset = state.settings.startPageBackground,
+                isDark = isDark,
+                wallpaperBitmap = wallpaperBitmap,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+
         Column(modifier = Modifier.fillMaxSize()) {
             // Subtle top status safe area
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(
-                        if (activeTab.isHome) startPageBgColor else MaterialTheme.colorScheme.surface
+                        if (activeTab.isHome) Color.Transparent else MaterialTheme.colorScheme.surface
                     )
                     .statusBarsPadding()
             )
@@ -288,6 +364,7 @@ fun BrowserScreen(
                         bookmarks = bookmarks,
                         history = history,
                         isDark = isDark,
+                        hasCustomWallpaper = hasCustomWallpaper,
                         onOpenUrl = { onSubmitUrl(it) },
                         onOpenPrivacy = onOpenPrivacy,
                         onEditStartPage = { showEditStartPage = true },
@@ -456,6 +533,26 @@ fun BrowserScreen(
                         }
                     }
                 }
+
+                // Chrome-style floating Translate pill docked cleanly above the bottom address bar
+                val translationState = state.activeTranslation
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = !isEditing && !activeTab.isHome && !activeTab.isSuspended && translationState.barVisible,
+                    enter = fadeIn(tween(animDuration)),
+                    exit = fadeOut(tween(animDuration)),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(horizontal = 14.dp, vertical = 8.dp)
+                ) {
+                    ChromeTranslateBar(
+                        translation = translationState,
+                        appLanguage = state.settings.language,
+                        onOpenLanguagePicker = { showTranslateLanguageSheet = true },
+                        onUndo = onUndoTranslation,
+                        onRetry = { onTranslatePage(translationState.targetLangCode) },
+                        onDismiss = onDismissTranslateBar
+                    )
+                }
             }
 
             // === Floating Bottom Address Bar + Compact Safari Toolbar ===
@@ -464,7 +561,7 @@ fun BrowserScreen(
                     .fillMaxWidth()
                     .background(
                         if (isEditing) MaterialTheme.colorScheme.background
-                        else if (activeTab.isHome) startPageBgColor
+                        else if (activeTab.isHome) Color.Transparent
                         else MaterialTheme.colorScheme.surface.copy(alpha = 0.98f)
                     )
                     .windowInsetsPadding(WindowInsets.navigationBars)
@@ -498,6 +595,7 @@ fun BrowserScreen(
                     val pillBg = when {
                         activeTab.isPrivate && isDark -> PrivatePillDark
                         activeTab.isPrivate -> Color(0xFFECEBF8)
+                        hasCustomWallpaper -> MaterialTheme.colorScheme.surface.copy(alpha = 0.92f)
                         else -> MaterialTheme.colorScheme.surface
                     }
                     Surface(
@@ -701,8 +799,16 @@ fun BrowserScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceEvenly
                     ) {
-                        val iconColor = if (activeTab.isPrivate) PrivateAccentDark else MaterialTheme.colorScheme.primary
-                        val disabledColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
+                        val iconColor = when {
+                            activeTab.isPrivate -> PrivateAccentDark
+                            hasCustomWallpaper -> Color.White
+                            else -> MaterialTheme.colorScheme.primary
+                        }
+                        val disabledColor = if (hasCustomWallpaper) {
+                            Color.White.copy(alpha = 0.42f)
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
+                        }
 
                         IconButton(
                             onClick = onBack,
@@ -780,7 +886,19 @@ fun BrowserScreen(
             settings = state.settings,
             isDark = isDark,
             onDismiss = { showEditStartPage = false },
-            onUpdateSettings = onUpdateSettings
+            onUpdateSettings = onUpdateSettings,
+            onPickCustomWallpaper = onPickCustomWallpaper,
+            onRemoveCustomWallpaper = onRemoveCustomWallpaper
+        )
+    }
+
+    if (showTranslateLanguageSheet) {
+        TranslateLanguageSheet(
+            translation = state.activeTranslation,
+            appLanguage = state.settings.language,
+            onSelectTargetLanguage = { langCode -> onTranslatePage(langCode) },
+            onUndo = onUndoTranslation,
+            onDismiss = { showTranslateLanguageSheet = false }
         )
     }
 }
@@ -858,6 +976,7 @@ private fun SafariStartPage(
     bookmarks: List<BookmarkEntity>,
     history: List<HistoryEntity>,
     isDark: Boolean,
+    hasCustomWallpaper: Boolean,
     onOpenUrl: (String) -> Unit,
     onOpenPrivacy: () -> Unit,
     onEditStartPage: () -> Unit,
@@ -870,6 +989,12 @@ private fun SafariStartPage(
     var pendingDeleteFav by remember { mutableStateOf<FavoritePreset?>(null) }
     val s = state.settings
     val stats = state.stats
+    val backdropTextShadow = if (hasCustomWallpaper) {
+        Shadow(color = Color.Black.copy(alpha = 0.48f), offset = Offset(0f, 1.5f), blurRadius = 5f)
+    } else null
+    val backdropPrimaryColor = if (hasCustomWallpaper) Color.White else MaterialTheme.colorScheme.onBackground
+    val backdropSecondaryColor = if (hasCustomWallpaper) Color.White.copy(alpha = 0.82f) else MaterialTheme.colorScheme.onSurfaceVariant
+    val cardBgColor = if (hasCustomWallpaper) MaterialTheme.colorScheme.surface.copy(alpha = 0.90f) else MaterialTheme.colorScheme.surface
     val totalBlocked = stats.totalAdsBlocked +
         stats.totalTrackersBlocked +
         stats.totalAnalyticsBlocked +
@@ -945,14 +1070,14 @@ private fun SafariStartPage(
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = if (activeTab.isPrivate) strings.privateBrowsingTitle else "Raswave",
-                            style = MaterialTheme.typography.headlineMedium,
-                            color = MaterialTheme.colorScheme.onBackground
+                            style = MaterialTheme.typography.headlineMedium.copy(shadow = backdropTextShadow),
+                            color = backdropPrimaryColor
                         )
                         if (activeTab.isPrivate) {
                             Text(
                                 text = strings.privateBrowsingSubtitle,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                style = MaterialTheme.typography.bodySmall.copy(shadow = backdropTextShadow),
+                                color = backdropSecondaryColor
                             )
                         }
                     }
@@ -992,8 +1117,8 @@ private fun SafariStartPage(
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Text(
                             text = strings.favorites,
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onBackground
+                            style = MaterialTheme.typography.titleMedium.copy(shadow = backdropTextShadow),
+                            color = backdropPrimaryColor
                         )
                         val favs = remember(favoriteBookmarks) {
                             val userFavs = favoriteBookmarks.map {
@@ -1038,8 +1163,8 @@ private fun SafariStartPage(
                                                 Spacer(Modifier.height(6.dp))
                                                 Text(
                                                     text = fav.label,
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    color = MaterialTheme.colorScheme.onBackground,
+                                                    style = MaterialTheme.typography.bodySmall.copy(shadow = backdropTextShadow),
+                                                    color = backdropPrimaryColor,
                                                     maxLines = 1,
                                                     overflow = TextOverflow.Ellipsis,
                                                     textAlign = TextAlign.Center
@@ -1059,10 +1184,20 @@ private fun SafariStartPage(
                                                     modifier = Modifier
                                                         .size(56.dp)
                                                         .clip(RoundedCornerShape(15.dp))
-                                                        .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f))
+                                                        .background(
+                                                            if (hasCustomWallpaper) {
+                                                                Color.White.copy(alpha = 0.20f)
+                                                            } else {
+                                                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
+                                                            }
+                                                        )
                                                         .border(
                                                             width = 1.dp,
-                                                            color = MaterialTheme.colorScheme.outlineVariant,
+                                                            color = if (hasCustomWallpaper) {
+                                                                Color.White.copy(alpha = 0.35f)
+                                                            } else {
+                                                                MaterialTheme.colorScheme.outlineVariant
+                                                            },
                                                             shape = RoundedCornerShape(15.dp)
                                                         ),
                                                     contentAlignment = Alignment.Center
@@ -1070,15 +1205,15 @@ private fun SafariStartPage(
                                                     Icon(
                                                         imageVector = Icons.Default.Add,
                                                         contentDescription = "Add custom favorite",
-                                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        tint = if (hasCustomWallpaper) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
                                                         modifier = Modifier.size(24.dp)
                                                     )
                                                 }
                                                 Spacer(Modifier.height(6.dp))
                                                 Text(
                                                     text = strings.add,
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    style = MaterialTheme.typography.bodySmall.copy(shadow = backdropTextShadow),
+                                                    color = backdropSecondaryColor,
                                                     maxLines = 1,
                                                     textAlign = TextAlign.Center
                                                 )
@@ -1101,15 +1236,15 @@ private fun SafariStartPage(
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text(
                             text = strings.privacyReport,
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onBackground
+                            style = MaterialTheme.typography.titleMedium.copy(shadow = backdropTextShadow),
+                            color = backdropPrimaryColor
                         )
                         Surface(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clickable { onOpenPrivacy() },
                             shape = RoundedCornerShape(18.dp),
-                            color = MaterialTheme.colorScheme.surface,
+                            color = cardBgColor,
                             border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant)
                         ) {
                             Row(
@@ -1166,8 +1301,8 @@ private fun SafariStartPage(
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text(
                             text = strings.frequentlyVisited,
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onBackground
+                            style = MaterialTheme.typography.titleMedium.copy(shadow = backdropTextShadow),
+                            color = backdropPrimaryColor
                         )
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             items(frequentlyVisited, key = { "freq_${it.id}" }) { item ->
@@ -1177,7 +1312,7 @@ private fun SafariStartPage(
                                         .width(120.dp)
                                         .clickable { onOpenUrl(item.url) },
                                     shape = RoundedCornerShape(16.dp),
-                                    color = MaterialTheme.colorScheme.surface,
+                                    color = cardBgColor,
                                     border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant)
                                 ) {
                                     Column(
@@ -1213,8 +1348,8 @@ private fun SafariStartPage(
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text(
                             text = strings.readingList,
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onBackground
+                            style = MaterialTheme.typography.titleMedium.copy(shadow = backdropTextShadow),
+                            color = backdropPrimaryColor
                         )
                         InsetGroupedSection {
                             readingList.take(4).forEachIndexed { idx, item ->
@@ -1250,8 +1385,8 @@ private fun SafariStartPage(
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text(
                             text = strings.recentlyVisited,
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onBackground
+                            style = MaterialTheme.typography.titleMedium.copy(shadow = backdropTextShadow),
+                            color = backdropPrimaryColor
                         )
                         InsetGroupedSection {
                             history.take(4).forEachIndexed { idx, item ->
@@ -1287,7 +1422,7 @@ private fun SafariStartPage(
                     Surface(
                         onClick = onEditStartPage,
                         shape = RoundedCornerShape(999.dp),
-                        color = MaterialTheme.colorScheme.surface,
+                        color = cardBgColor,
                         border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
                         modifier = Modifier.testTag("edit_start_page_button")
                     ) {
@@ -1491,15 +1626,219 @@ private fun SafariStartPage(
     }
 }
 
+private data class StartGradientPalette(
+    val top: Color,
+    val mid: Color,
+    val bottom: Color,
+    val glowPrimary: Color,
+    val glowSecondary: Color
+)
+
+private fun startGradientPalette(
+    preset: StartPageBackground,
+    isDark: Boolean
+): StartGradientPalette = when (preset) {
+    StartPageBackground.CLEAN -> if (isDark) {
+        StartGradientPalette(
+            top = StartBgCleanTopDark,
+            mid = StartBgCleanMidDark,
+            bottom = StartBgCleanBottomDark,
+            glowPrimary = StartBgCleanGlowDark,
+            glowSecondary = StartBgDuskGlowDark
+        )
+    } else {
+        StartGradientPalette(
+            top = StartBgCleanTopLight,
+            mid = StartBgCleanMidLight,
+            bottom = StartBgCleanBottomLight,
+            glowPrimary = StartBgCleanGlowLight,
+            glowSecondary = StartBgMistGlowLight
+        )
+    }
+    StartPageBackground.MIST -> if (isDark) {
+        StartGradientPalette(
+            top = StartBgMistDark,
+            mid = StartBgMistDark.copy(alpha = 0.92f),
+            bottom = StartBgMistBottomDark,
+            glowPrimary = StartBgMistGlowDark,
+            glowSecondary = StartBgOceanGlowDark
+        )
+    } else {
+        StartGradientPalette(
+            top = StartBgMistLight,
+            mid = StartBgMistLight.copy(alpha = 0.95f),
+            bottom = StartBgMistBottomLight,
+            glowPrimary = StartBgMistGlowLight,
+            glowSecondary = StartBgOceanGlowLight
+        )
+    }
+    StartPageBackground.SAND -> if (isDark) {
+        StartGradientPalette(
+            top = StartBgSandDark,
+            mid = StartBgSandDark.copy(alpha = 0.92f),
+            bottom = StartBgSandBottomDark,
+            glowPrimary = StartBgSandGlowDark,
+            glowSecondary = StartBgCleanGlowDark
+        )
+    } else {
+        StartGradientPalette(
+            top = StartBgSandLight,
+            mid = StartBgSandLight.copy(alpha = 0.95f),
+            bottom = StartBgSandBottomLight,
+            glowPrimary = StartBgSandGlowLight,
+            glowSecondary = StartBgMistGlowLight
+        )
+    }
+    StartPageBackground.SLATE -> if (isDark) {
+        StartGradientPalette(
+            top = StartBgSlateDark,
+            mid = StartBgSlateDark.copy(alpha = 0.94f),
+            bottom = StartBgSlateBottomDark,
+            glowPrimary = StartBgSlateGlowDark,
+            glowSecondary = StartBgMistGlowDark
+        )
+    } else {
+        StartGradientPalette(
+            top = StartBgSlateLight,
+            mid = StartBgSlateLight.copy(alpha = 0.96f),
+            bottom = StartBgSlateBottomLight,
+            glowPrimary = StartBgSlateGlowLight,
+            glowSecondary = StartBgMistGlowLight
+        )
+    }
+    StartPageBackground.DUSK -> if (isDark) {
+        StartGradientPalette(
+            top = StartBgDuskDark,
+            mid = StartBgDuskDark.copy(alpha = 0.92f),
+            bottom = StartBgDuskBottomDark,
+            glowPrimary = StartBgDuskGlowDark,
+            glowSecondary = StartBgMistGlowDark
+        )
+    } else {
+        StartGradientPalette(
+            top = StartBgDuskLight,
+            mid = StartBgDuskLight.copy(alpha = 0.95f),
+            bottom = StartBgDuskBottomLight,
+            glowPrimary = StartBgDuskGlowLight,
+            glowSecondary = StartBgMistGlowLight
+        )
+    }
+    StartPageBackground.OCEAN -> if (isDark) {
+        StartGradientPalette(
+            top = StartBgOceanDark,
+            mid = StartBgOceanDark.copy(alpha = 0.92f),
+            bottom = StartBgOceanBottomDark,
+            glowPrimary = StartBgOceanGlowDark,
+            glowSecondary = StartBgMistGlowDark
+        )
+    } else {
+        StartGradientPalette(
+            top = StartBgOceanLight,
+            mid = StartBgOceanLight.copy(alpha = 0.95f),
+            bottom = StartBgOceanBottomLight,
+            glowPrimary = StartBgOceanGlowLight,
+            glowSecondary = StartBgMistGlowLight
+        )
+    }
+}
+
+@Composable
+private fun StartPageBackdrop(
+    preset: StartPageBackground,
+    isDark: Boolean,
+    wallpaperBitmap: Bitmap?,
+    modifier: Modifier = Modifier
+) {
+    if (wallpaperBitmap != null && !wallpaperBitmap.isRecycled) {
+        Box(modifier = modifier) {
+            Image(
+                bitmap = wallpaperBitmap.asImageBitmap(),
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(
+                                Color(0xFF0A0E16).copy(alpha = 0.44f),
+                                Color(0xFF0A0E16).copy(alpha = 0.28f),
+                                Color(0xFF070A10).copy(alpha = 0.62f)
+                            )
+                        )
+                    )
+            )
+        }
+        return
+    }
+
+    val palette = remember(preset, isDark) { startGradientPalette(preset, isDark) }
+    val primaryGlowAlpha = if (isDark) 0.20f else 0.14f
+    val secondaryGlowAlpha = if (isDark) 0.12f else 0.09f
+
+    Box(
+        modifier = modifier.background(
+            Brush.verticalGradient(
+                colors = listOf(palette.top, palette.mid, palette.bottom)
+            )
+        )
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val topCenter = Offset(size.width * 0.85f, size.height * 0.10f)
+            val topRadius = size.maxDimension * 0.56f
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(
+                        palette.glowPrimary.copy(alpha = primaryGlowAlpha),
+                        Color.Transparent
+                    ),
+                    center = topCenter,
+                    radius = topRadius
+                ),
+                radius = topRadius,
+                center = topCenter
+            )
+
+            val bottomCenter = Offset(size.width * 0.12f, size.height * 0.78f)
+            val bottomRadius = size.maxDimension * 0.48f
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(
+                        palette.glowSecondary.copy(alpha = secondaryGlowAlpha),
+                        Color.Transparent
+                    ),
+                    center = bottomCenter,
+                    radius = bottomRadius
+                ),
+                radius = bottomRadius,
+                center = bottomCenter
+            )
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun EditStartPageSheet(
     settings: BrowserSettings,
     isDark: Boolean,
     onDismiss: () -> Unit,
-    onUpdateSettings: ((BrowserSettings) -> BrowserSettings) -> Unit
+    onUpdateSettings: ((BrowserSettings) -> BrowserSettings) -> Unit,
+    onPickCustomWallpaper: (Uri) -> Unit,
+    onRemoveCustomWallpaper: () -> Unit
 ) {
     val strings = LocalAppStrings.current
+    val hasCustomWallpaper = settings.customWallpaperPath.isNotBlank()
+    val photoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            onPickCustomWallpaper(uri)
+        }
+    }
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         containerColor = MaterialTheme.colorScheme.background
@@ -1507,6 +1846,7 @@ private fun EditStartPageSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp)
@@ -1532,36 +1872,114 @@ private fun EditStartPageSheet(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(start = 6.dp)
                 )
-                Row(
+                LazyRow(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    StartPageBackground.entries.forEach { preset ->
-                        val swatch = when (preset) {
-                            StartPageBackground.CLEAN -> MaterialTheme.colorScheme.surface
-                            StartPageBackground.MIST -> if (isDark) StartBgMistDark else StartBgMistLight
-                            StartPageBackground.SAND -> if (isDark) StartBgSandDark else StartBgSandLight
-                            StartPageBackground.SLATE -> if (isDark) StartBgSlateDark else StartBgSlateLight
-                            StartPageBackground.DUSK -> if (isDark) StartBgDuskDark else StartBgDuskLight
-                        }
-                        val selected = settings.startPageBackground == preset
+                    items(StartPageBackground.entries, key = { it.name }) { preset ->
+                        val palette = startGradientPalette(preset, isDark)
+                        val selected = !hasCustomWallpaper && settings.startPageBackground == preset
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(6.dp),
-                            modifier = Modifier.clickable { onUpdateSettings { it.copy(startPageBackground = preset) } }
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable {
+                                    onUpdateSettings {
+                                        it.copy(
+                                            startPageBackground = preset,
+                                            customWallpaperPath = ""
+                                        )
+                                    }
+                                }
+                                .padding(4.dp)
+                                .testTag("start_bg_preset_${preset.name.lowercase()}")
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(48.dp)
+                                    .size(50.dp)
                                     .clip(RoundedCornerShape(14.dp))
-                                    .background(swatch)
+                                    .background(
+                                        Brush.linearGradient(
+                                            colors = listOf(
+                                                palette.top,
+                                                palette.glowPrimary.copy(alpha = if (isDark) 0.42f else 0.28f),
+                                                palette.bottom
+                                            )
+                                        )
+                                    )
                                     .border(
                                         width = if (selected) 2.5.dp else 1.dp,
                                         color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
                                         shape = RoundedCornerShape(14.dp)
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (selected) {
+                                    Icon(
+                                        imageVector = Icons.Default.Check,
+                                        contentDescription = strings.selected,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp)
                                     )
-                            )
+                                }
+                            }
                             Text(preset.label, style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.PhotoLibrary,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(strings.customWallpaper, style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                text = if (hasCustomWallpaper) strings.selected else strings.chooseWallpaper,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (hasCustomWallpaper) {
+                            IconButton(
+                                onClick = onRemoveCustomWallpaper,
+                                modifier = Modifier.testTag("remove_custom_wallpaper_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.DeleteOutline,
+                                    contentDescription = strings.removeWallpaper,
+                                    tint = MaterialTheme.colorScheme.error
+                                )
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                photoPickerLauncher.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                )
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.testTag("choose_custom_wallpaper_button")
+                        ) {
+                            Text(strings.chooseWallpaper, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }
@@ -1633,3 +2051,265 @@ private fun SuspendedTabRecoveryPanel(
         }
     }
 }
+
+@Composable
+private fun ChromeTranslateBar(
+    translation: TabTranslationState,
+    appLanguage: com.example.core.AppLanguage,
+    onOpenLanguagePicker: () -> Unit,
+    onUndo: () -> Unit,
+    onRetry: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val strings = LocalAppStrings.current
+    val targetLabel = PageTranslator.languageDisplayName(translation.targetLangCode, appLanguage)
+    val detectedLabel = translation.detectedSourceCode
+        ?.takeIf { it.isNotBlank() && it != "auto" }
+        ?.let { PageTranslator.languageDisplayName(it, appLanguage) }
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .widthIn(max = 620.dp)
+            .shadow(
+                elevation = 8.dp,
+                shape = RoundedCornerShape(24.dp),
+                ambientColor = Color.Black.copy(alpha = 0.14f),
+                spotColor = Color.Black.copy(alpha = 0.16f)
+            )
+            .testTag("chrome_translate_bar"),
+        shape = RoundedCornerShape(24.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)),
+                contentAlignment = Alignment.Center
+            ) {
+                if (translation.status == TranslateStatus.TRANSLATING) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Default.Translate,
+                        contentDescription = null,
+                        tint = if (translation.status == TranslateStatus.ERROR) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.primary
+                        },
+                        modifier = Modifier.size(19.dp)
+                    )
+                }
+            }
+
+            Spacer(Modifier.width(10.dp))
+
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .clickable(onClick = onOpenLanguagePicker)
+                    .padding(vertical = 4.dp)
+            ) {
+                val primaryText = when (translation.status) {
+                    TranslateStatus.TRANSLATING -> "${strings.translatingTo} $targetLabel..."
+                    TranslateStatus.TRANSLATED -> "${strings.pageTranslatedTo} $targetLabel"
+                    TranslateStatus.ERROR -> translation.errorMessage ?: "Translation unavailable"
+                    TranslateStatus.IDLE -> "${strings.pageTranslatedTo} $targetLabel"
+                }
+                Text(
+                    text = primaryText,
+                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                    color = if (translation.status == TranslateStatus.ERROR) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.onSurface
+                    },
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (translation.status == TranslateStatus.TRANSLATED && detectedLabel != null) {
+                    Text(
+                        text = "$detectedLabel ${strings.translateToConnector} $targetLabel",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            IconButton(
+                onClick = onOpenLanguagePicker,
+                modifier = Modifier.testTag("translate_language_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Settings,
+                    contentDescription = strings.translateLanguageTitle,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+
+            when (translation.status) {
+                TranslateStatus.TRANSLATED -> {
+                    TextButton(
+                        onClick = onUndo,
+                        modifier = Modifier.testTag("translate_undo_button")
+                    ) {
+                        Text(
+                            text = strings.undoLabel,
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+                TranslateStatus.ERROR -> {
+                    TextButton(
+                        onClick = onRetry,
+                        modifier = Modifier.testTag("translate_retry_button")
+                    ) {
+                        Text(
+                            text = strings.retryLabel,
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+                else -> Unit
+            }
+
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier.testTag("translate_close_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = "Close translation bar",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun TranslateLanguageSheet(
+    translation: TabTranslationState,
+    appLanguage: com.example.core.AppLanguage,
+    onSelectTargetLanguage: (String) -> Unit,
+    onUndo: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val strings = LocalAppStrings.current
+    val detectedLabel = translation.detectedSourceCode
+        ?.takeIf { it.isNotBlank() }
+        ?.let { PageTranslator.languageDisplayName(it, appLanguage) }
+        ?: PageTranslator.languageDisplayName(translation.sourceLangCode, appLanguage)
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.background
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = strings.translateLanguageTitle,
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+                    )
+                    Text(
+                        text = "${strings.sourceLanguageLabel}: $detectedLabel",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                if (translation.status == TranslateStatus.TRANSLATED) {
+                    TextButton(
+                        onClick = {
+                            onUndo()
+                            onDismiss()
+                        }
+                    ) {
+                        Text(strings.undoLabel)
+                    }
+                }
+            }
+
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(340.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(MaterialTheme.colorScheme.surface)
+                    .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(16.dp))
+            ) {
+                items(PageTranslator.supportedTargetLanguages, key = { it.code }) { option ->
+                    val isSelected = option.code.equals(translation.targetLangCode, ignoreCase = true)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                onSelectTargetLanguage(option.code)
+                                onDismiss()
+                            }
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = option.displayName(appLanguage),
+                                style = MaterialTheme.typography.bodyLarge.copy(
+                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal
+                                ),
+                                color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = option.nativeName,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (isSelected) {
+                            Icon(
+                                imageVector = Icons.Default.Check,
+                                contentDescription = strings.selected,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                    HorizontalDivider(
+                        thickness = 0.5.dp,
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+                    )
+                }
+            }
+        }
+    }
+}
+

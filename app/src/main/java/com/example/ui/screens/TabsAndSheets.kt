@@ -67,6 +67,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.SystemUpdate
+import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -117,6 +118,7 @@ import androidx.compose.ui.window.Dialog
 import com.example.BuildConfig
 import com.example.core.AppDownloadManager
 import com.example.core.AppUpdateUiState
+import com.example.core.TranslateStatus
 import com.example.core.BrowserUiState
 import com.example.core.DownloadStorageOption
 import com.example.core.GithubReleaseInfo
@@ -717,6 +719,7 @@ fun BrowserMenuSheet(
     onReaderMode: () -> Unit,
     onToggleDesktop: () -> Unit,
     onFindInPage: () -> Unit,
+    onTranslatePage: () -> Unit,
     onDownloadPage: () -> Unit,
     onOpenWebsiteSettings: () -> Unit,
     onSharePage: () -> Unit
@@ -801,6 +804,15 @@ fun BrowserMenuSheet(
                         activeBadge = strings.onLabel,
                         testTag = "menu_find_toggle"
                     ) { onFindInPage() }
+                    GroupedSeparator(startPadding = 52.dp)
+                    MenuToggleRow(
+                        title = strings.translatePage,
+                        icon = Icons.Default.Translate,
+                        isActive = state.activeTranslation.status == TranslateStatus.TRANSLATED ||
+                            state.activeTranslation.status == TranslateStatus.TRANSLATING,
+                        activeBadge = if (state.activeTranslation.status == TranslateStatus.TRANSLATING) "..." else strings.selected,
+                        testTag = "menu_translate_page"
+                    ) { onTranslatePage() }
                     GroupedSeparator(startPadding = 52.dp)
                     MenuListRow(strings.download, Icons.Default.Download) { onDownloadPage() }
                     GroupedSeparator(startPadding = 52.dp)

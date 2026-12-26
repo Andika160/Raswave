@@ -33,8 +33,11 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.Close
@@ -482,6 +485,7 @@ fun SettingsScreen(
     onOpenDownloads: () -> Unit,
     onOpenPrivacyReport: () -> Unit,
     onOpenAbout: () -> Unit,
+    onClearAppCache: () -> Unit,
     onClearAllData: () -> Unit
 ) {
     val strings = LocalAppStrings.current
@@ -592,12 +596,37 @@ fun SettingsScreen(
                             }
                         }
                         item {
-                            OutlinedButton(
-                                onClick = onClearAllData,
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier.fillMaxWidth().testTag("clear_all_data_button")
-                            ) {
-                                Text(strings.clearHistoryData, color = ThreatRedDark)
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                OutlinedButton(
+                                    onClick = onClearAppCache,
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.fillMaxWidth().testTag("settings_clear_cache_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.DeleteSweep,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        text = "${strings.clearAppCache} (${String.format(java.util.Locale.US, "%.1f MB", state.deviceMemory.webViewCacheMb)})",
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                                Text(
+                                    text = strings.clearAppCacheSubtitle,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 6.dp)
+                                )
+                                OutlinedButton(
+                                    onClick = onClearAllData,
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.fillMaxWidth().testTag("clear_all_data_button")
+                                ) {
+                                    Text(strings.clearHistoryData, color = ThreatRedDark)
+                                }
                             }
                         }
                     }
@@ -844,6 +873,73 @@ fun SettingsScreen(
     }
 }
 
+private data class ThirdPartyLicenseItem(
+    val id: String,
+    val name: String,
+    val license: String,
+    val author: String,
+    val details: String
+)
+
+private val RaswaveThirdPartyLicenses = listOf(
+    ThirdPartyLicenseItem(
+        id = "compose_m3",
+        name = "Jetpack Compose, Material 3 & Icons",
+        license = "Apache-2.0",
+        author = "Google LLC / The Android Open Source Project",
+        details = "Used for UI rendering, Material Design 3 theming, animation, and Material Symbols vector icons (androidx.compose.*).\n\nLicensed under the Apache License, Version 2.0."
+    ),
+    ThirdPartyLicenseItem(
+        id = "androidx_room",
+        name = "AndroidX Core, Activity, Lifecycle & Room",
+        license = "Apache-2.0",
+        author = "The Android Open Source Project",
+        details = "Used for edge-to-edge WindowInsets, ViewModel lifecycle state, and local SQLite persistence via Room (androidx.core, activity-compose, lifecycle, room-runtime, room-ktx).\n\nLicensed under the Apache License, Version 2.0."
+    ),
+    ThirdPartyLicenseItem(
+        id = "kotlin_coroutines",
+        name = "Kotlin Stdlib & Kotlinx Coroutines",
+        license = "Apache-2.0",
+        author = "JetBrains s.r.o. and Kotlin contributors",
+        details = "Used for structured concurrency, StateFlow reactivity, and background I/O (org.jetbrains.kotlinx:kotlinx-coroutines-android).\n\nLicensed under the Apache License, Version 2.0."
+    ),
+    ThirdPartyLicenseItem(
+        id = "okhttp",
+        name = "OkHttp",
+        license = "Apache-2.0",
+        author = "Square, Inc.",
+        details = "Used via SharedHttpPool for DNS-over-HTTPS resolution, encrypted web tunneling, downloads, GitHub release checks, search hints, and webpage translation requests.\n\nCopyright Square, Inc. Licensed under the Apache License, Version 2.0."
+    ),
+    ThirdPartyLicenseItem(
+        id = "rust_crates",
+        name = "Rust Core Crates (jni, url, idna, once_cell)",
+        license = "MIT OR Apache-2.0",
+        author = "Rust Ecosystem Contributors",
+        details = "Compiled inside rust_core/ (rustlight_core):\n• jni (v0.21) — Rust/JNI bindings\n• url (v2.5) & idna — WHATWG URL & Punycode parsing\n• once_cell (v1.19) — Thread-safe lazy singletons\n\nDual-licensed under MIT OR Apache-2.0."
+    ),
+    ThirdPartyLicenseItem(
+        id = "easylist",
+        name = "EasyList & EasyPrivacy Filter Format",
+        license = "GPLv3 / CC BY-SA 3.0",
+        author = "The EasyList Authors",
+        details = "AdBlock & anti-tracker filter syntax compatibility and optional filter subscriptions.\n\nEasyList/EasyPrivacy lists are dual-licensed under GNU GPLv3 and Creative Commons Attribution-ShareAlike 3.0 Unported."
+    ),
+    ThirdPartyLicenseItem(
+        id = "external_endpoints",
+        name = "External DNS & Translation Endpoints",
+        license = "Service Terms",
+        author = "Cloudflare, Quad9, AdGuard, Google",
+        details = "Network services contacted only when enabled or triggered by the user:\n• DoH Providers: Cloudflare, Quad9, AdGuard DNS, Google Public DNS\n• Webpage Translation: Google Translate web API (translate.googleapis.com) when user taps Translate"
+    ),
+    ThirdPartyLicenseItem(
+        id = "test_libs",
+        name = "Dev/Test Tools (JUnit 4 & Robolectric)",
+        license = "EPL-1.0 / MIT",
+        author = "JUnit Team & Robolectric Contributors",
+        details = "Used exclusively in local JVM unit tests (not packaged into release APKs):\n• JUnit 4 (Eclipse Public License 1.0)\n• Robolectric (MIT License)"
+    )
+)
+
 @Composable
 fun AboutScreen(
     state: BrowserUiState,
@@ -851,6 +947,8 @@ fun AboutScreen(
     onOpenUpdates: () -> Unit
 ) {
     val strings = LocalAppStrings.current
+    var selectedLicense by remember { mutableStateOf<ThirdPartyLicenseItem?>(null) }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -911,7 +1009,7 @@ fun AboutScreen(
                 item {
                     InsetGroupedSection(header = "Rust Core Crate") {
                         Text(
-                            text = "Includes the size-optimized rust_core/ crate (adblock, tracker, dns, memory, jni_bridge) configured with opt-level=\"z\", LTO, and panic=\"abort\". Compile locally with cargo-ndk per RUST_BUILD.md.",
+                            text = "Includes the size-optimized rust_core/ crate (adblock, tracker, dns, translator, memory, jni_bridge) configured with opt-level=\"z\", LTO, and panic=\"abort\". Compile locally with cargo-ndk per RUST_BUILD.md.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(16.dp)
@@ -920,18 +1018,90 @@ fun AboutScreen(
                 }
 
                 item {
-                    InsetGroupedSection(header = "Open-Source Licenses") {
+                    InsetGroupedSection(
+                        header = strings.openSourceLicensesTitle,
+                        footer = strings.tapLicenseHint
+                    ) {
                         AboutRow("Raswave Core", "MIT OR Apache-2.0")
-                        GroupedSeparator()
-                        AboutRow("Jetpack Compose & Room", "Apache-2.0")
-                        GroupedSeparator()
-                        AboutRow("OkHttp", "Apache-2.0")
-                        GroupedSeparator()
-                        AboutRow("EasyList / EasyPrivacy Syntax", "GPLv3 / CC BY-SA 3.0")
+                        RaswaveThirdPartyLicenses.forEach { item ->
+                            GroupedSeparator()
+                            AboutLicenseRow(
+                                name = item.name,
+                                license = item.license,
+                                testTag = "license_row_${item.id}",
+                                onClick = { selectedLicense = item }
+                            )
+                        }
                     }
                 }
             }
         }
+    }
+
+    selectedLicense?.let { lic ->
+        AlertDialog(
+            onDismissRequest = { selectedLicense = null },
+            title = { Text(lic.name) },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "${lic.license} · ${lic.author}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        text = lic.details,
+                        style = MaterialTheme.typography.bodySmall.copy(lineHeight = 19.sp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { selectedLicense = null }) {
+                    Text("OK")
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun AboutLicenseRow(
+    name: String,
+    license: String,
+    testTag: String,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 12.dp)
+            .testTag(testTag),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = name,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.weight(1f)
+        )
+        Text(
+            text = license,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.End
+        )
+        Icon(
+            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(18.dp)
+        )
     }
 }
 

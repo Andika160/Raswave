@@ -2,7 +2,7 @@ use jni::objects::{JClass, JString};
 use jni::sys::{jboolean, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 use once_cell::sync::Lazy;
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 
 use crate::adblock::{FilterEngine, FilterFlags};
 use crate::battery::BatteryTelemetry;
@@ -29,9 +29,10 @@ use crate::security::{build_privacy_headers, classify_url_risk};
 use crate::security_audit::SecurityAuditLog;
 use crate::task_scheduler::{evaluate_task_schedule, TaskPriority, TaskScheduleInput};
 use crate::tracker::{extract_host, is_same_site, UrlSanitizer};
+use crate::translator::{normalize_lang_code, parse_google_translate_gtx_json};
 use crate::updater::{compare_semver, parse_github_latest_release, parse_tag_to_version_code};
 
-static ENGINE: Lazy<Mutex<FilterEngine>> = Lazy::new(|| Mutex::new(FilterEngine::new()));
+static ENGINE: Lazy<RwLock<FilterEngine>> = Lazy::new(|| RwLock::new(FilterEngine::new()));
 static DNS_CACHE: Lazy<Mutex<DnsCache>> = Lazy::new(|| Mutex::new(DnsCache::new(512)));
 static MEMORY_ENGINE: Lazy<Mutex<MemoryPressureEngine>> =
     Lazy::new(|| Mutex::new(MemoryPressureEngine::new(24)));
@@ -80,7 +81,7 @@ pub extern "system" fn Java_com_example_core_NativeBridge_nativeEngineVersion(
     env: JNIEnv,
     _class: JClass,
 ) -> jstring {
-    string_to_jstring(&env, "rustlight_core 1.5.0-core (Rust JNI)")
+    string_to_jstring(&env, "rustlight_core 1.7.1-core (Rust JNI)")
 }
 
 #[no_mangle]
@@ -90,7 +91,7 @@ pub extern "system" fn Java_com_example_core_NativeBridge_nativeLoadRules(
     rules: JString,
 ) -> jint {
     let rules_str = jstring_to_string(&mut env, &rules);
-    let mut guard = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = ENGINE.write().unwrap_or_else(|e| e.into_inner());
     guard.load_rules(&rules_str) as jint
 }
 
@@ -101,7 +102,7 @@ pub extern "system" fn Java_com_example_core_NativeBridge_nativeReplaceCustomRul
     custom_rules: JString,
 ) -> jint {
     let rules_str = jstring_to_string(&mut env, &custom_rules);
-    let mut guard = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = ENGINE.write().unwrap_or_else(|e| e.into_inner());
     guard.replace_custom_rules(&rules_str) as jint
 }
 
@@ -113,7 +114,7 @@ pub extern "system" fn Java_com_example_core_NativeBridge_nativeSetSiteWhitelist
     whitelisted: jboolean,
 ) {
     let host_str = jstring_to_string(&mut env, &host);
-    let mut guard = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = ENGINE.write().unwrap_or_else(|e| e.into_inner());
     guard.set_site_whitelisted(&host_str, whitelisted != JNI_FALSE);
 }
 
@@ -124,7 +125,7 @@ pub extern "system" fn Java_com_example_core_NativeBridge_nativeIsKnownThreatDom
     host: JString,
 ) -> jboolean {
     let host_str = jstring_to_string(&mut env, &host);
-    let guard = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+    let guard = ENGINE.read().unwrap_or_else(|e| e.into_inner());
     to_jbool(guard.is_known_threat_domain(&host_str))
 }
 
@@ -140,7 +141,7 @@ pub extern "system" fn Java_com_example_core_NativeBridge_nativeEvaluateRequest(
     let host = jstring_to_string(&mut env, &page_host);
 
     let decision = {
-        let guard = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = ENGINE.read().unwrap_or_else(|e| e.into_inner());
         guard.evaluate(&req_url, &host, strict_third_party != JNI_FALSE)
     };
 
@@ -167,7 +168,7 @@ pub extern "system" fn Java_com_example_core_NativeBridge_nativeEvaluateRequestW
     let flags = FilterFlags::from_mask(flags_mask as u32);
 
     let decision = {
-        let guard = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = ENGINE.read().unwrap_or_else(|e| e.into_inner());
         guard.evaluate_with_flags(&req_url, &host, flags)
     };
 
@@ -593,7 +594,7 @@ pub extern "system" fn Java_com_example_core_NativeBridge_nativeClassifyUrlRisk(
 // ---------- Batched Core Foundation Entrypoints (1.5.0) ----------
 
 /// Evaluates AdBlock/Anti-Tracker + DataSaver in ONE single JNI crossing for subresources.
-/// Returns empty string when request is allowed, avoiding allocation on fast-path allow.
+/// Returns null pointer when request is allowed, avoiding jstring allocation on fast-path allow.
 #[no_mangle]
 pub extern "system" fn Java_com_example_core_NativeBridge_nativeEvaluateSubresourceBatch(
     mut env: JNIEnv,
@@ -610,7 +611,7 @@ pub extern "system" fn Java_com_example_core_NativeBridge_nativeEvaluateSubresou
 
     if shields_enabled != JNI_FALSE {
         let flags = FilterFlags::from_mask(flags_mask as u32);
-        let guard = match ENGINE.lock() {
+        let guard = match ENGINE.read() {
             Ok(g) => g,
             Err(poisoned) => {
                 if let Ok(mut diag) = DIAGNOSTICS.lock() {
@@ -644,7 +645,25 @@ pub extern "system" fn Java_com_example_core_NativeBridge_nativeEvaluateSubresou
         }
     }
 
-    string_to_jstring(&env, "")
+    std::ptr::null_mut()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeTrimMemory(
+    _env: JNIEnv,
+    _class: JClass,
+    level: jint,
+) {
+    let mut engine = ENGINE.write().unwrap_or_else(|e| e.into_inner());
+    engine.trim_memory();
+    drop(engine);
+
+    let mut dns = DNS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if level >= 60 || level == 15 {
+        dns.clear();
+    } else {
+        dns.prune_expired();
+    }
 }
 
 /// Computes RAM pressure, dynamic memory budget, and exact tab IDs to suspend in ONE JNI call.
@@ -1029,3 +1048,32 @@ pub extern "system" fn Java_com_example_core_NativeBridge_nativeSelectCacheEvict
     );
     string_to_jstring(&env, evict.join("\n"))
 }
+
+// ---------- In-Page Translation Parser ----------
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeParseTranslateResponse(
+    mut env: JNIEnv,
+    _class: JClass,
+    json: JString,
+) -> jstring {
+    let raw = jstring_to_string(&mut env, &json);
+    match parse_google_translate_gtx_json(&raw) {
+        Some((detected_lang, translated_text)) => {
+            let out = format!("{detected_lang}\x1f{translated_text}");
+            string_to_jstring(&env, out)
+        }
+        None => string_to_jstring(&env, ""),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeNormalizeTranslateLang(
+    mut env: JNIEnv,
+    _class: JClass,
+    lang_code: JString,
+) -> jstring {
+    let raw = jstring_to_string(&mut env, &lang_code);
+    string_to_jstring(&env, normalize_lang_code(&raw))
+}
+
