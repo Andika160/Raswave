@@ -21,6 +21,15 @@ import java.io.FileOutputStream
 object AppUpdater {
 
     const val GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/Andika160/Raswave/releases/latest"
+    const val GITHUB_RELEASES_LIST_URL = "https://api.github.com/repos/Andika160/Raswave/releases?per_page=10"
+
+    fun githubReleaseByTagUrl(versionName: String): String {
+        val clean = versionName.trim().removePrefix("v").removePrefix("V")
+        return "https://api.github.com/repos/Andika160/Raswave/releases/tags/v$clean"
+    }
+
+    fun formatVersionWithChannel(versionName: String, channel: ReleaseChannel?): String =
+        if (channel != null) "$versionName (${channel.label})" else versionName
 
     private val httpClient by lazy {
         SharedHttpPool.client(
@@ -89,12 +98,56 @@ object AppUpdater {
         )
     }
 
+    fun parseGithubReleaseChannel(jsonText: String): ReleaseChannel? {
+        val trimmed = jsonText.trim()
+        if (!trimmed.startsWith("{")) return null
+        val prerelease = extractTopLevelJsonBoolean(trimmed, "prerelease") ?: return null
+        return if (prerelease) ReleaseChannel.BETA else ReleaseChannel.STABLE
+    }
+
+    fun parseHighestReleaseWithApk(jsonArrayText: String): GithubReleaseInfo? {
+        val objects = splitTopLevelJsonObjects(jsonArrayText)
+        var best: GithubReleaseInfo? = null
+        for (obj in objects) {
+            if (extractTopLevelJsonBoolean(obj, "draft") == true) continue
+            val apkUrl = extractApkDownloadUrlFromAssets(obj, strictApkOnly = true) ?: continue
+            val tagName = extractTopLevelJsonString(obj, "tag_name")?.trim().orEmpty()
+            if (tagName.isBlank()) continue
+            val versionCode = parseTagToVersionCode(tagName)
+            if (versionCode <= 0) continue
+            val releaseName = extractTopLevelJsonString(obj, "name")?.trim()
+                .takeUnless { it.isNullOrBlank() } ?: tagName
+            val releaseBody = extractTopLevelJsonString(obj, "body").orEmpty().trim()
+            val isPrerelease = extractTopLevelJsonBoolean(obj, "prerelease") ?: false
+            val candidate = GithubReleaseInfo(
+                tagName = tagName,
+                name = releaseName,
+                body = releaseBody,
+                versionCode = versionCode,
+                apkDownloadUrl = apkUrl,
+                isPrerelease = isPrerelease
+            )
+            val currentBest = best
+            if (currentBest == null) {
+                best = candidate
+            } else {
+                val cmp = compareSemver(candidate.tagName, currentBest.tagName)
+                if (cmp > 0 || (cmp == 0 && candidate.versionCode > currentBest.versionCode)) {
+                    best = candidate
+                }
+            }
+        }
+        return best
+    }
+
     suspend fun checkGithubLatestRelease(
-        currentVersionCode: Int = BuildConfig.VERSION_CODE
+        currentVersionCode: Int = BuildConfig.VERSION_CODE,
+        includeBeta: Boolean = false
     ): GithubReleaseCheckResult = withContext(Dispatchers.IO) {
         try {
+            val targetUrl = if (includeBeta) GITHUB_RELEASES_LIST_URL else GITHUB_LATEST_RELEASE_URL
             val req = Request.Builder()
-                .url(GITHUB_LATEST_RELEASE_URL)
+                .url(targetUrl)
                 .header("Accept", "application/vnd.github+json")
                 .header("User-Agent", "Raswave/${BuildConfig.VERSION_NAME}")
                 .build()
@@ -103,8 +156,17 @@ object AppUpdater {
                     return@withContext GithubReleaseCheckResult.Error("GitHub HTTP ${resp.code}")
                 }
                 val body = resp.body?.string().orEmpty()
-                val release = parseGithubLatestRelease(body)
-                    ?: return@withContext GithubReleaseCheckResult.Error("Invalid GitHub release payload")
+                val release = if (includeBeta) {
+                    val trimmed = body.trim()
+                    if (!trimmed.startsWith("[")) {
+                        return@withContext GithubReleaseCheckResult.Error("Invalid GitHub releases payload")
+                    }
+                    parseHighestReleaseWithApk(trimmed)
+                        ?: return@withContext GithubReleaseCheckResult.UpToDate("v${BuildConfig.VERSION_NAME}")
+                } else {
+                    parseGithubLatestRelease(body)
+                        ?: return@withContext GithubReleaseCheckResult.Error("Invalid GitHub release payload")
+                }
                 if (release.versionCode > currentVersionCode) {
                     GithubReleaseCheckResult.UpdateAvailable(release)
                 } else {
@@ -114,6 +176,25 @@ object AppUpdater {
         } catch (e: Exception) {
             GithubReleaseCheckResult.Error(e.message ?: "Network error")
         }
+    }
+
+    suspend fun fetchReleaseChannelForVersion(
+        versionName: String = BuildConfig.VERSION_NAME
+    ): ReleaseChannel? = withContext(Dispatchers.IO) {
+        val clean = versionName.trim().removePrefix("v").removePrefix("V")
+        if (clean.isBlank()) return@withContext null
+        runCatching {
+            val req = Request.Builder()
+                .url(githubReleaseByTagUrl(clean))
+                .header("Accept", "application/vnd.github+json")
+                .header("User-Agent", "Raswave/${BuildConfig.VERSION_NAME}")
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val body = resp.body?.string().orEmpty()
+                parseGithubReleaseChannel(body)
+            }
+        }.getOrNull()
     }
 
     suspend fun downloadAndVerifyUpdateApk(
@@ -265,11 +346,9 @@ object AppUpdater {
         }.getOrDefault(false)
     }
 
-    private fun extractApkDownloadUrlFromAssets(json: String): String? {
-        val keyIdx = json.indexOf("\"assets\"")
-        if (keyIdx < 0) return null
-        val arrStart = json.indexOf('[', keyIdx)
-        if (arrStart < 0) return null
+    private fun extractApkDownloadUrlFromAssets(json: String, strictApkOnly: Boolean = false): String? {
+        val arrStart = findTopLevelKeyValueStart(json, "assets") ?: return null
+        if (arrStart >= json.length || json[arrStart] != '[') return null
 
         var i = arrStart + 1
         var firstValidUrl: String? = null
@@ -296,7 +375,79 @@ object AppUpdater {
                 i++
             }
         }
-        return firstValidUrl
+        return if (strictApkOnly) null else firstValidUrl
+    }
+
+    private fun splitTopLevelJsonObjects(jsonArray: String): List<String> {
+        val trimmed = jsonArray.trim()
+        if (!trimmed.startsWith("[")) return emptyList()
+        val result = mutableListOf<String>()
+        var i = 1
+        while (i < trimmed.length) {
+            val ch = trimmed[i]
+            when {
+                ch == ']' -> break
+                ch == '{' -> {
+                    val end = findMatchingBrace(trimmed, i)
+                    if (end <= i) break
+                    result.add(trimmed.substring(i, end + 1))
+                    i = end + 1
+                }
+                ch == '"' -> {
+                    val next = readJsonStringLiteral(trimmed, i)?.second ?: break
+                    i = next
+                }
+                else -> i++
+            }
+        }
+        return result
+    }
+
+    private fun extractTopLevelJsonBoolean(json: String, targetKey: String): Boolean? {
+        val valStart = findTopLevelKeyValueStart(json, targetKey) ?: return null
+        return when {
+            json.startsWith("true", startIndex = valStart) -> {
+                val end = valStart + 4
+                if (end >= json.length || !json[end].isLetterOrDigit()) true else null
+            }
+            json.startsWith("false", startIndex = valStart) -> {
+                val end = valStart + 5
+                if (end >= json.length || !json[end].isLetterOrDigit()) false else null
+            }
+            else -> null
+        }
+    }
+
+    private fun findTopLevelKeyValueStart(json: String, targetKey: String): Int? {
+        var i = json.indexOf('{')
+        if (i < 0) return null
+        i++
+        var depth = 1
+        while (i < json.length && depth > 0) {
+            val c = json[i]
+            when {
+                c.isWhitespace() || c == ',' || c == ':' -> i++
+                c == '{' || c == '[' -> { depth++; i++ }
+                c == '}' || c == ']' -> { depth--; i++ }
+                c == '"' -> {
+                    val (str, nextIdx) = readJsonStringLiteral(json, i) ?: return null
+                    if (depth == 1) {
+                        var j = nextIdx
+                        while (j < json.length && json[j].isWhitespace()) j++
+                        if (j < json.length && json[j] == ':') {
+                            j++
+                            while (j < json.length && json[j].isWhitespace()) j++
+                            if (str == targetKey) return j
+                            i = j
+                            continue
+                        }
+                    }
+                    i = nextIdx
+                }
+                else -> i++
+            }
+        }
+        return null
     }
 
     private fun findMatchingBrace(json: String, start: Int): Int {
@@ -326,40 +477,12 @@ object AppUpdater {
     }
 
     private fun extractTopLevelJsonString(json: String, targetKey: String): String? {
-        var i = json.indexOf('{')
-        if (i < 0) return null
-        i++
-        var depth = 1
-        while (i < json.length && depth > 0) {
-            val c = json[i]
-            when {
-                c.isWhitespace() || c == ',' || c == ':' -> i++
-                c == '{' || c == '[' -> { depth++; i++ }
-                c == '}' || c == ']' -> { depth--; i++ }
-                c == '"' -> {
-                    val (str, nextIdx) = readJsonStringLiteral(json, i) ?: return null
-                    if (depth == 1) {
-                        var j = nextIdx
-                        while (j < json.length && json[j].isWhitespace()) j++
-                        if (j < json.length && json[j] == ':') {
-                            j++
-                            while (j < json.length && json[j].isWhitespace()) j++
-                            if (str == targetKey) {
-                                if (j < json.length && json[j] == '"') {
-                                    return readJsonStringLiteral(json, j)?.first
-                                }
-                                return null
-                            }
-                            i = j
-                            continue
-                        }
-                    }
-                    i = nextIdx
-                }
-                else -> i++
-            }
+        val valStart = findTopLevelKeyValueStart(json, targetKey) ?: return null
+        return if (valStart < json.length && json[valStart] == '"') {
+            readJsonStringLiteral(json, valStart)?.first
+        } else {
+            null
         }
-        return null
     }
 
     private fun readJsonStringLiteral(json: String, startQuote: Int): Pair<String, Int>? {

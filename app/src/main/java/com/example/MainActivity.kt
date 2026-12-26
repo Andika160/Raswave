@@ -1,11 +1,18 @@
 package com.example
 
 import android.Manifest
+import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.MediaStore
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
@@ -13,8 +20,10 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import java.io.File
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
@@ -44,9 +53,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.core.AppLanguage
 import com.example.core.BrowserViewModel
 import com.example.core.ScreenRoute
 import com.example.core.ThemeMode
+import com.example.core.WebFileChooserRequest
 import com.example.ui.screens.AboutScreen
 import com.example.ui.screens.BookmarksScreen
 import com.example.ui.screens.BrowserMenuSheet
@@ -61,6 +72,7 @@ import com.example.ui.screens.PrivacyDashboardScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.ShieldsBottomSheet
 import com.example.ui.screens.TabManagerScreen
+import com.example.ui.screens.WebContextMenuBottomSheet
 import com.example.ui.theme.LocalAppStrings
 import com.example.ui.theme.RustLightTheme
 import com.example.ui.theme.appStringsFor
@@ -68,6 +80,116 @@ import com.example.ui.theme.appStringsFor
 class MainActivity : ComponentActivity() {
 
     private val viewModel: BrowserViewModel by viewModels()
+    private var pendingCameraFilePath: String? = null
+    private var pendingCameraUri: Uri? = null
+    private var pendingChooserRequest: WebFileChooserRequest? = null
+
+    private fun isCameraPermissionDeclaredInManifest(): Boolean = runCatching {
+        val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            packageManager.getPackageInfo(
+                packageName,
+                PackageManager.PackageInfoFlags.of(PackageManager.GET_PERMISSIONS.toLong())
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            packageManager.getPackageInfo(packageName, PackageManager.GET_PERMISSIONS)
+        }
+        pkgInfo.requestedPermissions?.contains(Manifest.permission.CAMERA) == true
+    }.getOrDefault(false)
+
+    private fun cleanupPendingCameraFile() {
+        val path = pendingCameraFilePath
+        pendingCameraFilePath = null
+        pendingCameraUri = null
+        if (!path.isNullOrBlank()) {
+            runCatching { File(path).delete() }
+        }
+    }
+
+    private fun createCameraCaptureIntent(): Intent? {
+        val probe = Intent(MediaStore.ACTION_IMAGE_CAPTURE)
+        val hasCameraApp = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.resolveActivity(
+                    probe,
+                    PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong())
+                ) != null
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.resolveActivity(probe, PackageManager.MATCH_DEFAULT_ONLY) != null
+            }
+        }.getOrDefault(false)
+        if (!hasCameraApp) return null
+
+        return runCatching {
+            val captureDir = File(cacheDir, "camera_uploads").apply { mkdirs() }
+            val photoFile = File.createTempFile("capture_", ".jpg", captureDir)
+            val photoUri = FileProvider.getUriForFile(
+                this,
+                "$packageName.fileprovider",
+                photoFile
+            )
+            pendingCameraFilePath = photoFile.absolutePath
+            pendingCameraUri = photoUri
+            Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
+                putExtra(MediaStore.EXTRA_OUTPUT, photoUri)
+                clipData = ClipData.newUri(contentResolver, "camera_capture", photoUri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+            }
+        }.getOrElse {
+            cleanupPendingCameraFile()
+            null
+        }
+    }
+
+    private fun launchFileChooserIntent(
+        request: WebFileChooserRequest,
+        includeCamera: Boolean,
+        chooserLauncher: ActivityResultLauncher<Intent>,
+        chooserTitle: String
+    ) {
+        cleanupPendingCameraFile()
+        try {
+            val acceptsImage = request.acceptTypes.isEmpty() ||
+                request.acceptTypes.any { it == "*/*" || it.startsWith("image/") }
+            val fileIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                when {
+                    request.acceptTypes.isEmpty() -> type = "*/*"
+                    request.acceptTypes.size == 1 -> type = request.acceptTypes.first()
+                    else -> {
+                        type = "*/*"
+                        putExtra(Intent.EXTRA_MIME_TYPES, request.acceptTypes.toTypedArray())
+                    }
+                }
+                if (request.allowMultiple) {
+                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                }
+            }
+            val cameraIntent = if (includeCamera && (acceptsImage || request.captureEnabled)) {
+                createCameraCaptureIntent()
+            } else {
+                null
+            }
+            val chooserIntent = when {
+                request.prefersCamera && !request.allowMultiple && cameraIntent != null -> {
+                    Intent.createChooser(cameraIntent, chooserTitle).apply {
+                        putExtra(Intent.EXTRA_INITIAL_INTENTS, arrayOf(fileIntent))
+                    }
+                }
+                cameraIntent != null -> {
+                    Intent.createChooser(fileIntent, chooserTitle).apply {
+                        putExtra(Intent.EXTRA_INITIAL_INTENTS, arrayOf(cameraIntent))
+                    }
+                }
+                else -> Intent.createChooser(fileIntent, chooserTitle)
+            }
+            chooserLauncher.launch(chooserIntent)
+        } catch (_: Throwable) {
+            cleanupPendingCameraFile()
+            viewModel.deliverFileChooserResult(null)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -110,6 +232,96 @@ class MainActivity : ComponentActivity() {
                         if (!granted) {
                             runCatching { notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }
                         }
+                    }
+                }
+
+                val chooserTitle = if (state.settings.language == AppLanguage.INDONESIAN) "Pilih file" else "Choose file"
+                val fileChooserLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.StartActivityForResult()
+                ) { result ->
+                    try {
+                        val cameraUri = pendingCameraUri
+                        val cameraPath = pendingCameraFilePath
+                        if (result.resultCode == Activity.RESULT_OK) {
+                            val data = result.data
+                            val clipData = data?.clipData
+                            val uris: Array<Uri>? = when {
+                                clipData != null && clipData.itemCount > 0 -> {
+                                    val list = ArrayList<Uri>(clipData.itemCount)
+                                    for (i in 0 until clipData.itemCount) {
+                                        clipData.getItemAt(i)?.uri?.let { list.add(it) }
+                                    }
+                                    cleanupPendingCameraFile()
+                                    if (list.isNotEmpty()) list.toTypedArray() else null
+                                }
+                                data?.data != null -> {
+                                    cleanupPendingCameraFile()
+                                    arrayOf(data.data!!)
+                                }
+                                cameraUri != null && cameraPath != null &&
+                                    File(cameraPath).let { it.exists() && it.length() > 0L } -> {
+                                    pendingCameraFilePath = null
+                                    pendingCameraUri = null
+                                    arrayOf(cameraUri)
+                                }
+                                else -> {
+                                    cleanupPendingCameraFile()
+                                    null
+                                }
+                            }
+                            viewModel.deliverFileChooserResult(uris)
+                        } else {
+                            cleanupPendingCameraFile()
+                            viewModel.deliverFileChooserResult(null)
+                        }
+                    } catch (_: Throwable) {
+                        cleanupPendingCameraFile()
+                        viewModel.deliverFileChooserResult(null)
+                    }
+                }
+
+                val cameraPermissionLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.RequestPermission()
+                ) { granted ->
+                    val req = pendingChooserRequest
+                    pendingChooserRequest = null
+                    if (req != null) {
+                        launchFileChooserIntent(
+                            request = req,
+                            includeCamera = granted,
+                            chooserLauncher = fileChooserLauncher,
+                            chooserTitle = chooserTitle
+                        )
+                    } else {
+                        viewModel.deliverFileChooserResult(null)
+                    }
+                }
+
+                LaunchedEffect(state.pendingFileChooserRequest) {
+                    val req = state.pendingFileChooserRequest ?: return@LaunchedEffect
+                    viewModel.consumeFileChooserRequest()
+                    val acceptsImage = req.acceptTypes.isEmpty() ||
+                        req.acceptTypes.any { it == "*/*" || it.startsWith("image/") }
+                    val wantsCamera = acceptsImage || req.captureEnabled
+                    val cameraDeclared = isCameraPermissionDeclaredInManifest()
+                    if (wantsCamera && cameraDeclared) {
+                        val hasCameraPerm = ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.CAMERA
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (hasCameraPerm) {
+                            launchFileChooserIntent(req, includeCamera = true, fileChooserLauncher, chooserTitle)
+                        } else {
+                            pendingChooserRequest = req
+                            runCatching {
+                                cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                            }.onFailure {
+                                pendingChooserRequest = null
+                                launchFileChooserIntent(req, includeCamera = false, fileChooserLauncher, chooserTitle)
+                            }
+                        }
+                    } else {
+                        launchFileChooserIntent(req, includeCamera = false, fileChooserLauncher, chooserTitle)
                     }
                 }
 
@@ -379,6 +591,7 @@ class MainActivity : ComponentActivity() {
                         onTranslatePage = { viewModel.translateActiveTab() },
                         onDownloadPage = viewModel::downloadCurrentPage,
                         onOpenWebsiteSettings = { viewModel.setShieldSheetVisible(true) },
+                        onAddToHomeScreen = viewModel::addActiveTabToHomeScreen,
                         onSharePage = {
                             val shareUrl = state.activeTab.url
                             if (shareUrl.isNotBlank()) {
@@ -390,6 +603,30 @@ class MainActivity : ComponentActivity() {
                                 context.startActivity(Intent.createChooser(send, "Share link"))
                             }
                         }
+                    )
+                }
+
+                state.pendingContextMenu?.let { ctxMenu ->
+                    val strings = LocalAppStrings.current
+                    WebContextMenuBottomSheet(
+                        request = ctxMenu,
+                        onDismiss = viewModel::dismissWebContextMenu,
+                        onOpenInNewTab = viewModel::openContextMenuUrlInNewTab,
+                        onCopyLink = { url ->
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("url", url))
+                            viewModel.showToast(strings.linkCopied)
+                        },
+                        onShareUrl = { url ->
+                            val send = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_TEXT, url)
+                            }
+                            runCatching {
+                                context.startActivity(Intent.createChooser(send, strings.share))
+                            }
+                        },
+                        onSaveImage = viewModel::saveContextMenuImage
                     )
                 }
 
@@ -469,6 +706,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         if (!isChangingConfigurations) {
+            pendingChooserRequest = null
+            cleanupPendingCameraFile()
+            viewModel.cancelFileChooser()
             viewModel.onHideFullscreen()
         }
         super.onDestroy()

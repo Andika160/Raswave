@@ -1,8 +1,12 @@
 package com.example.ui.screens
 
+import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.Build
+import android.provider.MediaStore
 import android.view.ViewGroup
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -32,6 +36,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -92,6 +97,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -113,8 +119,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -130,6 +138,7 @@ import com.example.core.BrowserSettings
 import com.example.core.BrowserUiState
 import com.example.core.HistoryEntity
 import com.example.core.PageTranslator
+import com.example.core.PullAwareWebView
 import com.example.core.StartPageBackground
 import com.example.core.TabItem
 import com.example.core.TabTranslationState
@@ -244,6 +253,7 @@ fun BrowserScreen(
     onDismissTranslateBar: () -> Unit
 ) {
     val strings = LocalAppStrings.current
+    val context = LocalContext.current
     val activeTab = state.activeTab
     val focusManager = LocalFocusManager.current
     var isEditing by remember { mutableStateOf(false) }
@@ -251,6 +261,73 @@ fun BrowserScreen(
     var showEditStartPage by remember { mutableStateOf(false) }
     var showTranslateLanguageSheet by remember { mutableStateOf(false) }
     val searchFocusRequester = remember { FocusRequester() }
+
+    var lastPhotoPickerLaunchMs by remember { mutableStateOf(0L) }
+    val openImageDocumentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            onPickCustomWallpaper(uri)
+        }
+    }
+    val getImageContentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) {
+            onPickCustomWallpaper(uri)
+        }
+    }
+    val launchDocumentOrContentPicker: () -> Unit = {
+        val openedDoc = runCatching {
+            openImageDocumentLauncher.launch(arrayOf("image/*"))
+        }.isSuccess
+        if (!openedDoc) {
+            val openedContent = runCatching {
+                getImageContentLauncher.launch("image/*")
+            }.isSuccess
+            if (!openedContent) {
+                Toast.makeText(context, strings.wallpaperFailed, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+    val pickVisualMediaLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            onPickCustomWallpaper(uri)
+        } else {
+            val elapsedMs = System.currentTimeMillis() - lastPhotoPickerLaunchMs
+            if (lastPhotoPickerLaunchMs > 0L && elapsedMs in 0L..250L) {
+                lastPhotoPickerLaunchMs = 0L
+                launchDocumentOrContentPicker()
+            }
+        }
+    }
+    val launchWallpaperPicker: () -> Unit = {
+        val canUsePhotoPicker = runCatching {
+            ActivityResultContracts.PickVisualMedia.isPhotoPickerAvailable(context) &&
+                (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                    context.packageManager.resolveActivity(
+                        Intent(MediaStore.ACTION_PICK_IMAGES).apply { type = "image/*" },
+                        0
+                    ) != null)
+        }.getOrDefault(false)
+
+        if (canUsePhotoPicker) {
+            lastPhotoPickerLaunchMs = System.currentTimeMillis()
+            val launched = runCatching {
+                pickVisualMediaLauncher.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                )
+            }.isSuccess
+            if (!launched) {
+                lastPhotoPickerLaunchMs = 0L
+                launchDocumentOrContentPicker()
+            }
+        } else {
+            launchDocumentOrContentPicker()
+        }
+    }
 
     val animDuration = if (state.settings.reduceMotion) 0 else 180
     val isDark = when (state.settings.themeMode) {
@@ -380,23 +457,123 @@ fun BrowserScreen(
                     )
 
                     else -> key(activeTab.id, activeTab.isSuspended) {
+                        var pullOffsetPx by remember(activeTab.id) { mutableStateOf(0f) }
+                        var pullThresholdPx by remember(activeTab.id) { mutableStateOf(1f) }
+                        var pullTriggeredRefresh by remember(activeTab.id) { mutableStateOf(false) }
+
+                        LaunchedEffect(activeTab.isLoading) {
+                            if (!activeTab.isLoading && pullTriggeredRefresh) {
+                                pullTriggeredRefresh = false
+                                pullOffsetPx = 0f
+                            }
+                        }
+                        LaunchedEffect(pullTriggeredRefresh) {
+                            if (pullTriggeredRefresh) {
+                                delay(1_200L)
+                                if (!activeTab.isLoading) {
+                                    pullTriggeredRefresh = false
+                                    pullOffsetPx = 0f
+                                }
+                            }
+                        }
+
                         androidx.compose.runtime.DisposableEffect(activeTab.id) {
                             onDispose {
+                                (webViewPool.getExisting(activeTab.id) as? PullAwareWebView)?.clearPullListeners()
                                 webViewPool.detachHostContext(activeTab.id)
                             }
                         }
-                        AndroidView(
-                            modifier = Modifier.fillMaxSize(),
-                            factory = { activityCtx ->
-                                val wv = webViewPool.getOrCreate(activeTab, activityCtx)
-                                (wv.parent as? ViewGroup)?.removeView(wv)
-                                if (wv.url.isNullOrBlank() && activeTab.url.isNotBlank()) {
-                                    webViewPool.restoreOrLoadTab(activeTab, activityCtx)
+                        Box(modifier = Modifier.fillMaxSize()) {
+                            AndroidView(
+                                modifier = Modifier.fillMaxSize(),
+                                factory = { activityCtx ->
+                                    val wv = webViewPool.getOrCreate(activeTab, activityCtx)
+                                    (wv.parent as? ViewGroup)?.removeView(wv)
+                                    (wv as? PullAwareWebView)?.apply {
+                                        pullToRefreshEnabled = !isEditing
+                                        isRefreshing = activeTab.isLoading && pullTriggeredRefresh
+                                        onPullProgressListener = { progressPx, thresholdPx ->
+                                            pullThresholdPx = thresholdPx.coerceAtLeast(1f)
+                                            pullOffsetPx = progressPx
+                                        }
+                                        onPullRefreshListener = {
+                                            pullTriggeredRefresh = true
+                                            pullOffsetPx = 0f
+                                            reload()
+                                        }
+                                    }
+                                    if (wv.url.isNullOrBlank() && activeTab.url.isNotBlank()) {
+                                        webViewPool.restoreOrLoadTab(activeTab, activityCtx)
+                                    }
+                                    wv
+                                },
+                                update = { wv ->
+                                    (wv as? PullAwareWebView)?.apply {
+                                        pullToRefreshEnabled = !isEditing
+                                        isRefreshing = activeTab.isLoading && pullTriggeredRefresh
+                                    }
                                 }
-                                wv
-                            },
-                            update = { _ -> }
-                        )
+                            )
+
+                            val density = LocalDensity.current
+                            val showIndicator = (pullOffsetPx > 6f || pullTriggeredRefresh) && !isEditing
+                            if (showIndicator) {
+                                val fraction = (pullOffsetPx / pullThresholdPx).coerceIn(0f, 1.3f)
+                                val readyToRefresh = fraction >= 1f
+                                val baseOffsetPx = with(density) { 12.dp.toPx() }
+                                val targetOffsetPx = if (pullTriggeredRefresh) {
+                                    with(density) { 20.dp.toPx() }
+                                } else {
+                                    (pullOffsetPx * 0.85f).coerceAtMost(with(density) { 68.dp.toPx() })
+                                }
+                                Surface(
+                                    shape = CircleShape,
+                                    tonalElevation = 6.dp,
+                                    shadowElevation = 6.dp,
+                                    color = if (readyToRefresh && !pullTriggeredRefresh) {
+                                        MaterialTheme.colorScheme.primaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceContainerHigh
+                                    },
+                                    modifier = Modifier
+                                        .align(Alignment.TopCenter)
+                                        .graphicsLayer {
+                                            translationY = baseOffsetPx + targetOffsetPx
+                                            alpha = if (pullTriggeredRefresh) 1f else fraction.coerceIn(0.25f, 1f)
+                                            val scale = if (pullTriggeredRefresh) 1f else (0.78f + 0.22f * fraction.coerceAtMost(1f))
+                                            scaleX = scale
+                                            scaleY = scale
+                                        }
+                                        .size(40.dp)
+                                        .testTag("pull_to_refresh_indicator")
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        if (pullTriggeredRefresh) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(20.dp),
+                                                strokeWidth = 2.2.dp,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                        } else {
+                                            Icon(
+                                                imageVector = Icons.Default.Refresh,
+                                                contentDescription = "Pull to refresh",
+                                                tint = if (readyToRefresh) {
+                                                    MaterialTheme.colorScheme.primary
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                                },
+                                                modifier = Modifier
+                                                    .size(22.dp)
+                                                    .graphicsLayer {
+                                                        rotationZ = fraction * 270f
+                                                    }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -887,7 +1064,7 @@ fun BrowserScreen(
             isDark = isDark,
             onDismiss = { showEditStartPage = false },
             onUpdateSettings = onUpdateSettings,
-            onPickCustomWallpaper = onPickCustomWallpaper,
+            onLaunchWallpaperPicker = launchWallpaperPicker,
             onRemoveCustomWallpaper = onRemoveCustomWallpaper
         )
     }
@@ -1826,29 +2003,25 @@ private fun EditStartPageSheet(
     isDark: Boolean,
     onDismiss: () -> Unit,
     onUpdateSettings: ((BrowserSettings) -> BrowserSettings) -> Unit,
-    onPickCustomWallpaper: (Uri) -> Unit,
+    onLaunchWallpaperPicker: () -> Unit,
     onRemoveCustomWallpaper: () -> Unit
 ) {
     val strings = LocalAppStrings.current
     val hasCustomWallpaper = settings.customWallpaperPath.isNotBlank()
-    val photoPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        if (uri != null) {
-            onPickCustomWallpaper(uri)
-        }
-    }
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
+        sheetState = sheetState,
         containerColor = MaterialTheme.colorScheme.background
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
+                .navigationBarsPadding()
                 .padding(horizontal = 20.dp)
-                .padding(bottom = 28.dp),
+                .padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
             Text(strings.customizeStartPage, style = MaterialTheme.typography.headlineSmall)
@@ -1949,7 +2122,12 @@ private fun EditStartPageSheet(
                             modifier = Modifier.size(22.dp)
                         )
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(strings.customWallpaper, style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                text = strings.customWallpaper,
+                                style = MaterialTheme.typography.titleSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                             Text(
                                 text = if (hasCustomWallpaper) strings.selected else strings.chooseWallpaper,
                                 style = MaterialTheme.typography.bodySmall,
@@ -1971,11 +2149,7 @@ private fun EditStartPageSheet(
                             }
                         }
                         OutlinedButton(
-                            onClick = {
-                                photoPickerLauncher.launch(
-                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                )
-                            },
+                            onClick = onLaunchWallpaperPicker,
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.testTag("choose_custom_wallpaper_button")
                         ) {

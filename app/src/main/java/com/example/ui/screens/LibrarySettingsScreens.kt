@@ -656,24 +656,37 @@ fun SettingsScreen(
                         }
                     }
 
-                    SettingsCategory.GENERAL -> item {
-                        InsetGroupedSection {
-                            SettingToggleRow(strings.restoreTabsTitle, strings.restoreTabsSubtitle, s.restoreTabsOnStartup, { v -> onUpdateSettings { it.copy(restoreTabsOnStartup = v) } }, "set_restore")
-                            GroupedSeparator()
-                            SettingToggleRow(strings.askDownloadTitle, strings.askDownloadSubtitle, s.askWhereToDownload, { v -> onUpdateSettings { it.copy(askWhereToDownload = v) } }, "set_ask_download")
-                            GroupedSeparator()
-                            SettingToggleRow(strings.crossSiteNewTabTitle, strings.crossSiteNewTabSubtitle, s.openCrossSiteLinksInNewTab, { v -> onUpdateSettings { it.copy(openCrossSiteLinksInNewTab = v) } }, "set_cross_site_new_tab")
-                            GroupedSeparator()
-                            Column(modifier = Modifier.padding(16.dp)) {
-                                OutlinedTextField(
-                                    value = customHome,
-                                    onValueChange = {
-                                        customHome = it
-                                        onUpdateSettings { st -> st.copy(customHomepage = it) }
-                                    },
-                                    label = { Text(strings.customHomepageLabel) },
-                                    singleLine = true,
-                                    modifier = Modifier.fillMaxWidth()
+                    SettingsCategory.GENERAL -> {
+                        item {
+                            InsetGroupedSection {
+                                SettingToggleRow(strings.restoreTabsTitle, strings.restoreTabsSubtitle, s.restoreTabsOnStartup, { v -> onUpdateSettings { it.copy(restoreTabsOnStartup = v) } }, "set_restore")
+                                GroupedSeparator()
+                                SettingToggleRow(strings.askDownloadTitle, strings.askDownloadSubtitle, s.askWhereToDownload, { v -> onUpdateSettings { it.copy(askWhereToDownload = v) } }, "set_ask_download")
+                                GroupedSeparator()
+                                SettingToggleRow(strings.crossSiteNewTabTitle, strings.crossSiteNewTabSubtitle, s.openCrossSiteLinksInNewTab, { v -> onUpdateSettings { it.copy(openCrossSiteLinksInNewTab = v) } }, "set_cross_site_new_tab")
+                                GroupedSeparator()
+                                Column(modifier = Modifier.padding(16.dp)) {
+                                    OutlinedTextField(
+                                        value = customHome,
+                                        onValueChange = {
+                                            customHome = it
+                                            onUpdateSettings { st -> st.copy(customHomepage = it) }
+                                        },
+                                        label = { Text(strings.customHomepageLabel) },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+                            }
+                        }
+                        item {
+                            InsetGroupedSection(header = strings.appUpdatesTitle) {
+                                SettingToggleRow(
+                                    title = strings.betaUpdatesTitle,
+                                    subtitle = strings.betaUpdatesSubtitle,
+                                    checked = s.betaUpdatesEnabled,
+                                    onCheckedChange = { v -> onUpdateSettings { it.copy(betaUpdatesEnabled = v) } },
+                                    testTag = "set_beta_updates"
                                 )
                             }
                         }
@@ -729,6 +742,21 @@ fun SettingsScreen(
                             }
                             GroupedSeparator()
                             SettingToggleRow(strings.dynamicColorTitle, strings.dynamicColorSubtitle, s.dynamicColor, { v -> onUpdateSettings { it.copy(dynamicColor = v) } }, "set_dynamic_color")
+                            GroupedSeparator()
+                            val webDarkSupported = remember { com.example.core.WebViewPool.isWebDarkModeSupported() }
+                            val webDarkSubtitle = when {
+                                !webDarkSupported -> strings.webDarkModeUnsupported
+                                s.themeMode == ThemeMode.LIGHT -> strings.webDarkModeLightHint
+                                else -> strings.webDarkModeSubtitle
+                            }
+                            SettingToggleRow(
+                                title = strings.webDarkModeTitle,
+                                subtitle = webDarkSubtitle,
+                                checked = webDarkSupported && s.webDarkModeEnabled,
+                                onCheckedChange = { v -> onUpdateSettings { it.copy(webDarkModeEnabled = v) } },
+                                testTag = "set_web_dark_mode",
+                                enabled = webDarkSupported
+                            )
                             GroupedSeparator()
                             SettingToggleRow(strings.reduceMotionTitle, strings.reduceMotionSubtitle, s.reduceMotion, { v -> onUpdateSettings { it.copy(reduceMotion = v) } }, "set_reduce_motion")
                             GroupedSeparator()
@@ -956,9 +984,13 @@ fun AboutScreen(
         contentAlignment = Alignment.TopCenter
     ) {
         Column(modifier = Modifier.fillMaxSize().widthIn(max = 700.dp)) {
+            val displayVersion = com.example.core.AppUpdater.formatVersionWithChannel(
+                BuildConfig.VERSION_NAME,
+                state.installedReleaseChannel
+            )
             TopScreenHeader(
                 title = strings.aboutRaswave,
-                subtitle = "Version ${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})",
+                subtitle = "Version $displayVersion (Build ${BuildConfig.VERSION_CODE})",
                 onBack = onBack
             )
 
@@ -969,7 +1001,7 @@ fun AboutScreen(
             ) {
                 item {
                     InsetGroupedSection(header = strings.appUpdatesTitle) {
-                        AboutRow(strings.currentVersionLabel, "v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})")
+                        AboutRow(strings.currentVersionLabel, "v$displayVersion (code ${BuildConfig.VERSION_CODE})")
                         GroupedSeparator()
                         AboutRow("Package ID", BuildConfig.APPLICATION_ID)
                         GroupedSeparator()

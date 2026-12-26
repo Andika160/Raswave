@@ -42,6 +42,15 @@ jobs:
       - run: echo "${{ secrets.KEYSTORE_B64 }}" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/rilis.jks"
       - run: |
           export VERSION_NAME=$(tr -d '[:space:]' < version.txt)
+          if [ ! -f channel.txt ]; then
+            echo "::error::channel.txt tidak ditemukan"
+            exit 1
+          fi
+          CHANNEL=$(tr -d '[:space:]' < channel.txt)
+          if [ "$CHANNEL" != "stable" ] && [ "$CHANNEL" != "beta" ]; then
+            echo "::error::Isi channel.txt harus 'stable' atau 'beta', ditemukan: '$CHANNEL'"
+            exit 1
+          fi
           if gh release view "v$VERSION_NAME" >/dev/null 2>&1; then echo "Versi sudah dirilis"; exit 0; fi
           IFS=. read -r A B C <<< "$VERSION_NAME"
           export VERSION_CODE=$((A*1000000 + B*1000 + C))
@@ -49,7 +58,11 @@ jobs:
           keytool -changealias -keystore "$KEYSTORE_PATH" -alias app -destalias upload -storepass "$STORE_PASSWORD"
           gradle assembleRelease
           cp app/build/outputs/apk/release/*.apk app.apk
-          gh release create "v$VERSION_NAME" app.apk --title "$VERSION_NAME" --generate-notes
+          if [ "$CHANNEL" = "beta" ]; then
+            gh release create "v$VERSION_NAME" app.apk --title "$VERSION_NAME" --generate-notes --prerelease
+          else
+            gh release create "v$VERSION_NAME" app.apk --title "$VERSION_NAME" --generate-notes
+          fi
         env:
           STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}

@@ -271,7 +271,9 @@ class BrowserRepository(
             language = runCatching { AppLanguage.valueOf(map["language"] ?: "ENGLISH") }.getOrDefault(AppLanguage.ENGLISH),
             customDownloadTreeUri = map["customDownloadTreeUri"] ?: "",
             customDownloadFolderLabel = map["customDownloadFolderLabel"] ?: "",
-            preferredDownloadStoragePath = map["preferredDownloadStoragePath"] ?: ""
+            preferredDownloadStoragePath = map["preferredDownloadStoragePath"] ?: "",
+            webDarkModeEnabled = map["webDarkModeEnabled"]?.toBooleanStrictOrNull() ?: false,
+            betaUpdatesEnabled = map["betaUpdatesEnabled"]?.toBooleanStrictOrNull() ?: false
         )
     }
 
@@ -319,9 +321,25 @@ class BrowserRepository(
             "language" to s.language.name,
             "customDownloadTreeUri" to s.customDownloadTreeUri,
             "customDownloadFolderLabel" to s.customDownloadFolderLabel,
-            "preferredDownloadStoragePath" to s.preferredDownloadStoragePath
+            "preferredDownloadStoragePath" to s.preferredDownloadStoragePath,
+            "webDarkModeEnabled" to s.webDarkModeEnabled.toString(),
+            "betaUpdatesEnabled" to s.betaUpdatesEnabled.toString()
         ).map { KvSettingEntity(it.first, it.second) }
         db.kvSettingDao().putAll(pairs)
+    }
+
+    suspend fun loadInstalledReleaseChannel(versionName: String): ReleaseChannel? = withContext(Dispatchers.IO) {
+        val cleanVersion = versionName.trim().removePrefix("v").removePrefix("V")
+        if (cleanVersion.isBlank()) return@withContext null
+        val key = "release_channel_v_$cleanVersion"
+        val raw = db.kvSettingDao().getAll().firstOrNull { it.key == key }?.value
+        ReleaseChannel.fromStorageKey(raw)
+    }
+
+    suspend fun saveInstalledReleaseChannel(versionName: String, channel: ReleaseChannel) = withContext(Dispatchers.IO) {
+        val cleanVersion = versionName.trim().removePrefix("v").removePrefix("V")
+        if (cleanVersion.isBlank()) return@withContext
+        db.kvSettingDao().put(KvSettingEntity("release_channel_v_$cleanVersion", channel.storageKey))
     }
 
     suspend fun loadStats(): PrivacyStatsSnapshot = withContext(Dispatchers.IO) {

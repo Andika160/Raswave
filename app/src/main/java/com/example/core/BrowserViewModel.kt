@@ -55,7 +55,10 @@ data class BrowserUiState(
     val nativeHealthSummary: NativeBridge.NativeHealthSummary? = null,
     val securityAuditSummary: NativeBridge.NativeSecurityAuditSummary? = null,
     val updateState: AppUpdateUiState = AppUpdateUiState(),
-    val tabTranslations: Map<Long, TabTranslationState> = emptyMap()
+    val tabTranslations: Map<Long, TabTranslationState> = emptyMap(),
+    val pendingFileChooserRequest: WebFileChooserRequest? = null,
+    val pendingContextMenu: WebContextMenuRequest? = null,
+    val installedReleaseChannel: ReleaseChannel? = null
 ) {
     val activeTab: TabItem
         get() = tabs.firstOrNull { it.id == activeTabId } ?: tabs.first()
@@ -152,11 +155,14 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private var lastUpdateCheckEpochSecs: Long = 0L
     @Volatile
     private var lastMaintenanceMs: Long = 0L
+    @Volatile
+    private var releaseChannelFetchedThisSession: Boolean = false
 
     init {
         viewModelScope.launch {
             val settings = repository.loadSettings()
             val stats = repository.loadStats()
+            val cachedReleaseChannel = repository.loadInstalledReleaseChannel(com.example.BuildConfig.VERSION_NAME)
             repository.ensureDefaultSubscriptions()
 
             val rulesStartMs = System.currentTimeMillis()
@@ -229,9 +235,11 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     stats = stats.copy(loadedRuleCount = adBlockEngine.loadedRuleCount),
                     deviceMemory = initialMemory,
                     extensions = loadedExtensions,
-                    coldStartMs = elapsed
+                    coldStartMs = elapsed,
+                    installedReleaseChannel = cachedReleaseChannel
                 )
             }
+            refreshInstalledReleaseChannelIfNeeded()
             if (hadPendingExternal) {
                 persistNormalTabs()
             }
@@ -278,7 +286,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     else -> delay(1200L)
                 }
                 lastUpdateCheckEpochSecs = System.currentTimeMillis() / 1000L
-                val check = AppUpdater.checkGithubLatestRelease(com.example.BuildConfig.VERSION_CODE)
+                val check = AppUpdater.checkGithubLatestRelease(
+                    currentVersionCode = com.example.BuildConfig.VERSION_CODE,
+                    includeBeta = _uiState.value.settings.betaUpdatesEnabled
+                )
                 if (check is GithubReleaseCheckResult.UpdateAvailable) {
                     _uiState.update { st ->
                         st.copy(
@@ -354,6 +365,20 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
         if (route == ScreenRoute.MEMORY || route == ScreenRoute.PRIVACY || route == ScreenRoute.ABOUT || route == ScreenRoute.SETTINGS) {
             refreshMemorySnapshot()
+        }
+        if (route == ScreenRoute.ABOUT) {
+            refreshInstalledReleaseChannelIfNeeded()
+        }
+    }
+
+    private fun refreshInstalledReleaseChannelIfNeeded() {
+        if (releaseChannelFetchedThisSession) return
+        viewModelScope.launch {
+            val versionName = com.example.BuildConfig.VERSION_NAME
+            val fetched = AppUpdater.fetchReleaseChannelForVersion(versionName) ?: return@launch
+            releaseChannelFetchedThisSession = true
+            repository.saveInstalledReleaseChannel(versionName, fetched)
+            _uiState.update { it.copy(installedReleaseChannel = fetched) }
         }
     }
 
@@ -1101,7 +1126,13 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             )
         }
         viewModelScope.launch {
-            when (val result = AppUpdater.checkGithubLatestRelease(com.example.BuildConfig.VERSION_CODE)) {
+            val includeBeta = _uiState.value.settings.betaUpdatesEnabled
+            when (
+                val result = AppUpdater.checkGithubLatestRelease(
+                    currentVersionCode = com.example.BuildConfig.VERSION_CODE,
+                    includeBeta = includeBeta
+                )
+            ) {
                 is GithubReleaseCheckResult.UpdateAvailable -> {
                     _uiState.update { st ->
                         st.copy(
@@ -1974,7 +2005,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    private fun showToast(msg: String) {
+    fun showToast(msg: String) {
         _uiState.update { it.copy(statusMessage = msg) }
     }
 
@@ -2310,6 +2341,73 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    override fun onShowFileChooser(request: WebFileChooserRequest): Boolean {
+        _uiState.update { it.copy(pendingFileChooserRequest = request) }
+        return true
+    }
+
+    fun consumeFileChooserRequest() {
+        _uiState.update { it.copy(pendingFileChooserRequest = null) }
+    }
+
+    fun deliverFileChooserResult(uris: Array<Uri>?) {
+        _uiState.update { it.copy(pendingFileChooserRequest = null) }
+        webViewPool.deliverFileChooserResult(uris)
+    }
+
+    fun cancelFileChooser() {
+        _uiState.update { it.copy(pendingFileChooserRequest = null) }
+        webViewPool.cancelPendingFileChooser()
+    }
+
+    override fun onWebContextMenu(request: WebContextMenuRequest) {
+        _uiState.update { it.copy(pendingContextMenu = request) }
+    }
+
+    fun dismissWebContextMenu() {
+        _uiState.update { it.copy(pendingContextMenu = null) }
+    }
+
+    fun openContextMenuUrlInNewTab(url: String, isPrivate: Boolean) {
+        _uiState.update { it.copy(pendingContextMenu = null) }
+        if (!UrlSanitizer.isSafeWebUrl(url)) return
+        val group = if (isPrivate) "Private" else _uiState.value.activeTab.groupName
+        createNewTab(url = url, isPrivate = isPrivate, groupName = group)
+    }
+
+    fun saveContextMenuImage(imageUrl: String) {
+        _uiState.update { it.copy(pendingContextMenu = null) }
+        if (!UrlSanitizer.isSafeWebUrl(imageUrl)) {
+            showToast(
+                if (_uiState.value.settings.language == AppLanguage.INDONESIAN) "URL gambar tidak didukung"
+                else "Unsupported image URL"
+            )
+            return
+        }
+        onDownloadRequested(imageUrl, null, null, 0L)
+    }
+
+    fun addActiveTabToHomeScreen() {
+        val active = _uiState.value.activeTab
+        val url = active.url.trim()
+        val isIndo = _uiState.value.settings.language == AppLanguage.INDONESIAN
+        if (active.isHome || !UrlSanitizer.isSafeWebUrl(url)) {
+            showToast(if (isIndo) "Halaman ini tidak dapat dijadikan shortcut" else "This page cannot be pinned")
+            return
+        }
+        viewModelScope.launch {
+            val result = HomeShortcutHelper.requestPinSiteShortcut(app, url, active.title)
+            val strings = appStringsFor(_uiState.value.settings.language)
+            val msg = when (result) {
+                HomeShortcutResult.REQUESTED -> strings.shortcutAdded
+                HomeShortcutResult.UNSUPPORTED_LAUNCHER -> strings.shortcutUnsupported
+                HomeShortcutResult.INVALID_URL,
+                HomeShortcutResult.FAILED -> strings.shortcutFailed
+            }
+            showToast(msg)
+        }
+    }
+
     override fun onCleared() {
         idleMonitorJob?.cancel()
         statsPersistJob?.cancel()
@@ -2318,6 +2416,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         suggestJob?.cancel()
         fullscreenCallback = null
         _fullscreenView.value = null
+        webViewPool.cancelPendingFileChooser()
         webViewPool.destroyAll()
         super.onCleared()
     }

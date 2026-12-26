@@ -172,7 +172,31 @@ data class AppStrings(
     val removeWallpaper: String,
     val wallpaperUpdated: String,
     val wallpaperRemoved: String,
-    val wallpaperFailed: String
+    val wallpaperFailed: String,
+
+    // Long-press context menu
+    val openInNewTab: String,
+    val openImageInNewTab: String,
+    val copyLink: String,
+    val saveImage: String,
+    val shareImageLink: String,
+    val linkCopied: String,
+
+    // Web dark mode
+    val webDarkModeTitle: String,
+    val webDarkModeSubtitle: String,
+    val webDarkModeLightHint: String,
+    val webDarkModeUnsupported: String,
+
+    // Home screen shortcut
+    val addToHomeScreen: String,
+    val shortcutAdded: String,
+    val shortcutUnsupported: String,
+    val shortcutFailed: String,
+
+    // Release channel updates
+    val betaUpdatesTitle: String,
+    val betaUpdatesSubtitle: String
 )
 
 val EnglishStrings = AppStrings(
@@ -323,11 +347,27 @@ val EnglishStrings = AppStrings(
     clearAppCacheSubtitle = "Frees WebView, favicon, and preview caches without deleting bookmarks, history, or logins",
     appCacheClearedPrefix = "App cache cleared:",
     customWallpaper = "Custom Wallpaper",
-    chooseWallpaper = "Choose from Gallery",
+    chooseWallpaper = "Choose Photo",
     removeWallpaper = "Remove",
     wallpaperUpdated = "Start page wallpaper updated",
     wallpaperRemoved = "Custom wallpaper removed",
-    wallpaperFailed = "Couldn't load selected image"
+    wallpaperFailed = "Couldn't load selected image",
+    openInNewTab = "Open in new tab",
+    openImageInNewTab = "Open image in new tab",
+    copyLink = "Copy link",
+    saveImage = "Save image",
+    shareImageLink = "Share image link",
+    linkCopied = "Link copied",
+    webDarkModeTitle = "Web page dark mode",
+    webDarkModeSubtitle = "Automatically darkens web pages when the app uses a dark theme (algorithmic darkening)",
+    webDarkModeLightHint = "Switch app theme to Dark to activate algorithmic darkening on pages",
+    webDarkModeUnsupported = "Not supported on this device or WebView version",
+    addToHomeScreen = "Add to Home screen",
+    shortcutAdded = "Shortcut request sent to Home screen",
+    shortcutUnsupported = "This launcher doesn't support Home screen shortcuts",
+    shortcutFailed = "Couldn't create shortcut for this page",
+    betaUpdatesTitle = "Include Beta updates",
+    betaUpdatesSubtitle = "Beta versions may be unstable. Turning this off does not downgrade your installed version."
 )
 
 val IndonesianStrings = AppStrings(
@@ -478,11 +518,27 @@ val IndonesianStrings = AppStrings(
     clearAppCacheSubtitle = "Membersihkan cache WebView, ikon situs, dan pratinjau tanpa menghapus markah, riwayat, atau login",
     appCacheClearedPrefix = "Cache aplikasi dibersihkan:",
     customWallpaper = "Wallpaper Kustom",
-    chooseWallpaper = "Pilih dari Galeri",
+    chooseWallpaper = "Pilih Foto",
     removeWallpaper = "Hapus",
     wallpaperUpdated = "Wallpaper halaman awal diperbarui",
     wallpaperRemoved = "Wallpaper kustom dihapus",
-    wallpaperFailed = "Gagal memuat gambar yang dipilih"
+    wallpaperFailed = "Gagal memuat gambar yang dipilih",
+    openInNewTab = "Buka di tab baru",
+    openImageInNewTab = "Buka gambar di tab baru",
+    copyLink = "Salin link",
+    saveImage = "Simpan gambar",
+    shareImageLink = "Bagikan link gambar",
+    linkCopied = "Link disalin",
+    webDarkModeTitle = "Mode gelap halaman web",
+    webDarkModeSubtitle = "Otomatis menggelapkan halaman web saat tema aplikasi gelap (algorithmic darkening)",
+    webDarkModeLightHint = "Gunakan tema Gelap agar mode gelap halaman web aktif",
+    webDarkModeUnsupported = "Tidak didukung pada perangkat atau versi WebView ini",
+    addToHomeScreen = "Tambahkan ke layar utama",
+    shortcutAdded = "Permintaan shortcut dikirim ke layar utama",
+    shortcutUnsupported = "Launcher ini tidak mendukung shortcut layar utama",
+    shortcutFailed = "Gagal membuat shortcut untuk halaman ini",
+    betaUpdatesTitle = "Ikut update Beta",
+    betaUpdatesSubtitle = "Versi Beta mungkin belum stabil. Mematikan pilihan ini tidak menurunkan versi yang sudah terpasang."
 )
 
 fun appStringsFor(language: AppLanguage): AppStrings = when (language) {

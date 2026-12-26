@@ -173,7 +173,9 @@ data class BrowserSettings(
     val language: AppLanguage = AppLanguage.ENGLISH,
     val customDownloadTreeUri: String = "",
     val customDownloadFolderLabel: String = "",
-    val preferredDownloadStoragePath: String = ""
+    val preferredDownloadStoragePath: String = "",
+    val webDarkModeEnabled: Boolean = false,
+    val betaUpdatesEnabled: Boolean = false
 )
 
 data class DownloadStorageOption(
@@ -249,12 +251,26 @@ data class SecurityWarningState(
     val isCertificateError: Boolean
 )
 
+enum class ReleaseChannel(val storageKey: String, val label: String) {
+    STABLE("stable", "Stable"),
+    BETA("beta", "Beta");
+
+    companion object {
+        fun fromStorageKey(raw: String?): ReleaseChannel? = when (raw?.trim()?.lowercase()) {
+            "stable" -> STABLE
+            "beta" -> BETA
+            else -> null
+        }
+    }
+}
+
 data class GithubReleaseInfo(
     val tagName: String,
     val name: String,
     val body: String,
     val versionCode: Int,
-    val apkDownloadUrl: String
+    val apkDownloadUrl: String,
+    val isPrerelease: Boolean = false
 )
 
 sealed class GithubReleaseCheckResult {

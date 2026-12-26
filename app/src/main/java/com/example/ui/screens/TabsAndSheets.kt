@@ -45,10 +45,12 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AcUnit
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AddToHomeScreen
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.BookmarkAdded
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.DataSaverOn
 import androidx.compose.material.icons.filled.DeleteSweep
@@ -57,9 +59,12 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.FindInPage
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.MenuBook
+import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Restore
@@ -126,6 +131,7 @@ import com.example.core.PendingDownloadPrompt
 import com.example.core.ProtectionLevel
 import com.example.core.ScreenRoute
 import com.example.core.TabItem
+import com.example.core.UrlSanitizer
 import com.example.core.VisualCache
 import com.example.ui.components.EmptyStatePanel
 import com.example.ui.components.FaviconBadge
@@ -722,6 +728,7 @@ fun BrowserMenuSheet(
     onTranslatePage: () -> Unit,
     onDownloadPage: () -> Unit,
     onOpenWebsiteSettings: () -> Unit,
+    onAddToHomeScreen: () -> Unit,
     onSharePage: () -> Unit
 ) {
     val tab = state.activeTab
@@ -815,6 +822,12 @@ fun BrowserMenuSheet(
                     ) { onTranslatePage() }
                     GroupedSeparator(startPadding = 52.dp)
                     MenuListRow(strings.download, Icons.Default.Download) { onDownloadPage() }
+                    GroupedSeparator(startPadding = 52.dp)
+                    MenuListRow(
+                        title = strings.addToHomeScreen,
+                        icon = Icons.Default.AddToHomeScreen,
+                        testTag = "menu_add_to_home_screen"
+                    ) { onDismiss(); onAddToHomeScreen() }
                     GroupedSeparator(startPadding = 52.dp)
                     MenuListRow(strings.websiteSettings, Icons.Default.Tune) { onDismiss(); onOpenWebsiteSettings() }
                 }
@@ -917,6 +930,108 @@ fun BrowserMenuSheet(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun WebContextMenuBottomSheet(
+    request: com.example.core.WebContextMenuRequest,
+    onDismiss: () -> Unit,
+    onOpenInNewTab: (url: String, isPrivate: Boolean) -> Unit,
+    onCopyLink: (url: String) -> Unit,
+    onShareUrl: (url: String) -> Unit,
+    onSaveImage: (url: String) -> Unit
+) {
+    val strings = LocalAppStrings.current
+    val previewUrl = request.linkUrl ?: request.imageUrl.orEmpty()
+    val previewHost = UrlSanitizer.extractHost(previewUrl).ifBlank { previewUrl }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.background
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    imageVector = if (request.linkUrl != null) Icons.Default.Link else Icons.Default.Image,
+                    contentDescription = null,
+                    tint = if (request.isPrivateTab) PrivateAccentDark else MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(20.dp)
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = previewHost,
+                        style = MaterialTheme.typography.titleSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = previewUrl,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            if (request.linkUrl != null) {
+                InsetGroupedSection {
+                    MenuListRow(
+                        title = strings.openInNewTab,
+                        icon = Icons.Default.OpenInNew,
+                        testTag = "ctx_open_link_new_tab"
+                    ) { onOpenInNewTab(request.linkUrl, request.isPrivateTab) }
+                    GroupedSeparator(startPadding = 52.dp)
+                    MenuListRow(
+                        title = strings.copyLink,
+                        icon = Icons.Default.ContentCopy,
+                        testTag = "ctx_copy_link"
+                    ) { onCopyLink(request.linkUrl); onDismiss() }
+                    GroupedSeparator(startPadding = 52.dp)
+                    MenuListRow(
+                        title = strings.share,
+                        icon = Icons.Outlined.IosShare,
+                        testTag = "ctx_share_link"
+                    ) { onShareUrl(request.linkUrl); onDismiss() }
+                }
+            }
+
+            if (request.imageUrl != null) {
+                InsetGroupedSection {
+                    MenuListRow(
+                        title = strings.openImageInNewTab,
+                        icon = Icons.Default.Image,
+                        testTag = "ctx_open_image_new_tab"
+                    ) { onOpenInNewTab(request.imageUrl, request.isPrivateTab) }
+                    GroupedSeparator(startPadding = 52.dp)
+                    MenuListRow(
+                        title = strings.saveImage,
+                        icon = Icons.Default.Download,
+                        testTag = "ctx_save_image"
+                    ) { onSaveImage(request.imageUrl) }
+                    GroupedSeparator(startPadding = 52.dp)
+                    MenuListRow(
+                        title = strings.shareImageLink,
+                        icon = Icons.Outlined.IosShare,
+                        testTag = "ctx_share_image_link"
+                    ) { onShareUrl(request.imageUrl); onDismiss() }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun QuickMenuPill(
     label: String,
@@ -1008,11 +1123,13 @@ private fun MenuToggleRow(
 private fun MenuListRow(
     title: String,
     icon: ImageVector,
+    testTag: String = "",
     onClick: () -> Unit
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .let { if (testTag.isNotBlank()) it.testTag(testTag) else it }
             .clickable { onClick() }
             .padding(horizontal = 16.dp, vertical = 13.dp),
         verticalAlignment = Alignment.CenterVertically

@@ -960,4 +960,289 @@ class RustLightCoreTest {
         assertTrue(com.example.core.StartPageBackground.entries.contains(com.example.core.StartPageBackground.OCEAN))
         assertEquals("", BrowserSettings().customWallpaperPath)
     }
+
+    @Test
+    fun `file chooser normalizeAcceptTypes handles extensions, comma lists, deduplication, and blanks`() {
+        assertEquals(
+            listOf("image/jpeg", "image/png", "application/pdf"),
+            WebViewPool.normalizeAcceptTypes(listOf(".JPG, image/png", "image/jpeg", "  ", ".pdf"))
+        )
+        assertEquals(
+            listOf("image/*"),
+            WebViewPool.normalizeAcceptTypes(listOf("IMAGE/*", "image/*"))
+        )
+        assertEquals(
+            emptyList<String>(),
+            WebViewPool.normalizeAcceptTypes(listOf("", "   ", "not-a-mime"))
+        )
+    }
+
+    @Test
+    fun `tls popup filter shows only for main frame including redirects and ignores subresources`() {
+        // Direct main-frame load fails TLS -> MUST show popup
+        assertTrue(
+            WebViewPool.isMainFrameSslError(
+                errorUrl = "https://expired.badssl.com/",
+                viewUrl = "https://example.com/",
+                lastMainFrameUrl = "https://expired.badssl.com",
+                pendingMainFrameUrls = setOf("https://expired.badssl.com"),
+                recentSubresourceUrls = emptySet()
+            )
+        )
+
+        // Main-frame HTTP redirect chain fails TLS before onPageStarted -> MUST show popup
+        assertTrue(
+            WebViewPool.isMainFrameSslError(
+                errorUrl = "https://self-signed.badssl.com:443/#top",
+                viewUrl = "https://start.example.com/",
+                lastMainFrameUrl = "https://self-signed.badssl.com/",
+                pendingMainFrameUrls = setOf("https://start.example.com/", "https://self-signed.badssl.com/"),
+                recentSubresourceUrls = setOf("https://start.example.com/logo.png")
+            )
+        )
+
+        // Subresource image/script/tracker on third-party host -> MUST NOT show popup
+        assertFalse(
+            WebViewPool.isMainFrameSslError(
+                errorUrl = "https://tracker.badssl.com/pixel.gif",
+                viewUrl = "https://news.example.com/article",
+                lastMainFrameUrl = "https://news.example.com/article",
+                pendingMainFrameUrls = setOf("https://news.example.com/article"),
+                recentSubresourceUrls = setOf("https://tracker.badssl.com/pixel.gif")
+            )
+        )
+
+        // Subresource on SAME host as main frame -> MUST NOT show popup
+        assertFalse(
+            WebViewPool.isMainFrameSslError(
+                errorUrl = "https://bad.example.com/assets/app.js",
+                viewUrl = "https://bad.example.com/home",
+                lastMainFrameUrl = "https://bad.example.com/home",
+                pendingMainFrameUrls = setOf("https://bad.example.com/home"),
+                recentSubresourceUrls = setOf("https://bad.example.com/assets/app.js")
+            )
+        )
+
+        // Blank error URL or unknown non-main-frame URL -> MUST NOT show popup
+        assertFalse(
+            WebViewPool.isMainFrameSslError(
+                errorUrl = "",
+                viewUrl = "https://news.example.com/",
+                lastMainFrameUrl = "https://news.example.com/",
+                pendingMainFrameUrls = setOf("https://news.example.com/"),
+                recentSubresourceUrls = emptySet()
+            )
+        )
+        assertFalse(
+            WebViewPool.isMainFrameSslError(
+                errorUrl = "https://cdn-unknown.example.org/font.woff2",
+                viewUrl = "https://news.example.com/",
+                lastMainFrameUrl = "https://news.example.com/",
+                pendingMainFrameUrls = setOf("https://news.example.com/"),
+                recentSubresourceUrls = emptySet()
+            )
+        )
+    }
+
+    @Test
+    fun `pull to refresh gesture guards allow top pull only and reject mid-page, horizontal, and scrolling down`() {
+        assertTrue(com.example.core.PullRefreshGesture.shouldAllowAtDown(enabled = true, isRefreshing = false, scrollY = 0, canScrollUp = false))
+        assertFalse(com.example.core.PullRefreshGesture.shouldAllowAtDown(enabled = true, isRefreshing = false, scrollY = 12, canScrollUp = false))
+        assertFalse(com.example.core.PullRefreshGesture.shouldAllowAtDown(enabled = true, isRefreshing = false, scrollY = 0, canScrollUp = true))
+        assertFalse(com.example.core.PullRefreshGesture.shouldAllowAtDown(enabled = true, isRefreshing = true, scrollY = 0, canScrollUp = false))
+        assertFalse(com.example.core.PullRefreshGesture.shouldAllowAtDown(enabled = false, isRefreshing = false, scrollY = 0, canScrollUp = false))
+
+        assertTrue(com.example.core.PullRefreshGesture.isHorizontalSwipe(dx = 40f, dy = 12f, touchSlop = 24f))
+        assertFalse(com.example.core.PullRefreshGesture.isHorizontalSwipe(dx = 10f, dy = 48f, touchSlop = 24f))
+
+        assertTrue(com.example.core.PullRefreshGesture.isScrollingDownPage(dy = -30f, touchSlop = 24f))
+        assertFalse(com.example.core.PullRefreshGesture.isScrollingDownPage(dy = 30f, touchSlop = 24f))
+
+        assertEquals(0f, com.example.core.PullRefreshGesture.computeDampedPullPx(-20f, 0.55f, 96f), 0.001f)
+        assertEquals(55f, com.example.core.PullRefreshGesture.computeDampedPullPx(100f, 0.55f, 96f), 0.001f)
+        assertEquals(96f, com.example.core.PullRefreshGesture.computeDampedPullPx(500f, 0.55f, 96f), 0.001f)
+
+        val js = com.example.core.PullRefreshGesture.buildTopElementBlockProbeJs(normX = 0.5f, normY = 0.2f)
+        assertTrue(js.contains("visualViewport"))
+        assertTrue(js.contains("overscrollBehaviorY"))
+        assertTrue(js.contains("overflowY"))
+        assertTrue(js.contains("touchAction"))
+    }
+
+    @Test
+    fun `long press hit test classifier handles link, image, linked image, preserves privacy, and ignores text or unsafe urls`() {
+        // SRC_ANCHOR_TYPE = 7
+        val link = WebViewPool.classifyHitTestResult(
+            tabId = 10L,
+            isPrivateTab = true,
+            type = 7,
+            extra = "https://example.com/article"
+        )
+        assertEquals(10L, link?.tabId)
+        assertTrue(link?.isPrivateTab == true)
+        assertEquals("https://example.com/article", link?.linkUrl)
+        assertNull(link?.imageUrl)
+
+        // IMAGE_TYPE = 5
+        val image = WebViewPool.classifyHitTestResult(
+            tabId = 11L,
+            isPrivateTab = false,
+            type = 5,
+            extra = "https://cdn.example.com/photo.jpg"
+        )
+        assertNull(image?.linkUrl)
+        assertEquals("https://cdn.example.com/photo.jpg", image?.imageUrl)
+        assertFalse(image?.isPrivateTab ?: true)
+
+        // SRC_IMAGE_ANCHOR_TYPE = 8 with both href and src
+        val linkedImage = WebViewPool.classifyHitTestResult(
+            tabId = 12L,
+            isPrivateTab = true,
+            type = 8,
+            extra = "https://cdn.example.com/fallback.png",
+            focusHrefUrl = "https://example.com/target",
+            focusSrcUrl = "https://cdn.example.com/banner.png"
+        )
+        assertTrue(linkedImage?.isPrivateTab == true)
+        assertEquals("https://example.com/target", linkedImage?.linkUrl)
+        assertEquals("https://cdn.example.com/banner.png", linkedImage?.imageUrl)
+
+        // Linked image falls back to HitTestResult.extra when focusSrcUrl is blank
+        val linkedFallback = WebViewPool.classifyHitTestResult(
+            tabId = 13L,
+            isPrivateTab = false,
+            type = 8,
+            extra = "https://cdn.example.com/thumb.webp",
+            focusHrefUrl = "https://example.com/post",
+            focusSrcUrl = "  "
+        )
+        assertEquals("https://example.com/post", linkedFallback?.linkUrl)
+        assertEquals("https://cdn.example.com/thumb.webp", linkedFallback?.imageUrl)
+
+        // Plain text / unknown (0), edit text (9), and unsafe schemes return null
+        assertNull(WebViewPool.classifyHitTestResult(1L, false, 0, "https://example.com"))
+        assertNull(WebViewPool.classifyHitTestResult(1L, false, 9, null))
+        assertNull(WebViewPool.classifyHitTestResult(1L, false, 7, "javascript:alert(1)"))
+        assertNull(WebViewPool.classifyHitTestResult(1L, false, 5, "file:///etc/passwd"))
+        assertNull(
+            WebViewPool.classifyHitTestResult(
+                tabId = 1L,
+                isPrivateTab = false,
+                type = 8,
+                extra = "javascript:void(0)",
+                focusHrefUrl = "data:text/html,hi",
+                focusSrcUrl = "content://secret"
+            )
+        )
+    }
+
+    @Test
+    fun `home shortcut helper normalizes titles, truncates cleanly, and builds deterministic ids`() {
+        assertEquals(
+            "example.com",
+            com.example.core.HomeShortcutHelper.normalizeShortcutTitle("   ", "https://example.com/path")
+        )
+        assertEquals(
+            "docs.rs",
+            com.example.core.HomeShortcutHelper.normalizeShortcutTitle("New Tab", "https://docs.rs/tokio")
+        )
+        assertEquals(
+            "Rust Guide",
+            com.example.core.HomeShortcutHelper.normalizeShortcutTitle("  Rust   Guide  ", "https://rust-lang.org")
+        )
+
+        val longTitle = "A Very Long Website Title Exceeding Thirty Two Characters Easily"
+        val normalizedLong = com.example.core.HomeShortcutHelper.normalizeShortcutTitle(longTitle, "https://example.com")
+        assertEquals(32, normalizedLong.length)
+        assertTrue(normalizedLong.endsWith("…"))
+
+        val id1 = com.example.core.HomeShortcutHelper.buildShortcutId("https://Example.COM/page")
+        val id2 = com.example.core.HomeShortcutHelper.buildShortcutId("  https://example.com/page  ")
+        val id3 = com.example.core.HomeShortcutHelper.buildShortcutId("https://example.com/other")
+        assertTrue(id1.startsWith("site_"))
+        assertEquals(id1, id2)
+        assertTrue(id1 != id3)
+    }
+
+    @Test
+    fun `app updater parses prerelease channel label and formats version independently of beta toggle`() {
+        assertEquals(
+            "https://api.github.com/repos/Andika160/Raswave/releases/tags/v1.10.0",
+            AppUpdater.githubReleaseByTagUrl("1.10.0")
+        )
+        assertEquals(
+            "https://api.github.com/repos/Andika160/Raswave/releases/tags/v1.10.0",
+            AppUpdater.githubReleaseByTagUrl("v1.10.0")
+        )
+        assertEquals(
+            com.example.core.ReleaseChannel.BETA,
+            AppUpdater.parseGithubReleaseChannel("""{"tag_name":"v1.10.0","prerelease":true,"body":"prerelease: false"}""")
+        )
+        assertEquals(
+            com.example.core.ReleaseChannel.STABLE,
+            AppUpdater.parseGithubReleaseChannel("""{"tag_name":"v1.10.0","prerelease":false,"body":"\"prerelease\": true"}""")
+        )
+        assertNull(AppUpdater.parseGithubReleaseChannel("""{"tag_name":"v1.10.0","body":"no flag"}"""))
+        assertNull(AppUpdater.parseGithubReleaseChannel("""{"nested":{"prerelease":true}}"""))
+
+        assertEquals("1.10.0 (Stable)", AppUpdater.formatVersionWithChannel("1.10.0", com.example.core.ReleaseChannel.STABLE))
+        assertEquals("1.10.0 (Beta)", AppUpdater.formatVersionWithChannel("1.10.0", com.example.core.ReleaseChannel.BETA))
+        assertEquals("1.10.0", AppUpdater.formatVersionWithChannel("1.10.0", null))
+        assertFalse(BrowserSettings().betaUpdatesEnabled)
+    }
+
+    @Test
+    fun `beta release picker skips drafts and non-apk releases and picks highest version`() {
+        val payload = """
+            [
+              {
+                "tag_name": "v2.0.0",
+                "name": "Draft Release",
+                "draft": true,
+                "prerelease": true,
+                "body": "should be ignored",
+                "assets": [
+                  { "name": "Raswave-2.0.0.apk", "content_type": "application/vnd.android.package-archive", "browser_download_url": "https://example.com/draft.apk" }
+                ]
+              },
+              {
+                "tag_name": "v1.12.0",
+                "name": "No APK Release",
+                "draft": false,
+                "prerelease": true,
+                "body": "only checksum",
+                "assets": [
+                  { "name": "checksums.txt", "content_type": "text/plain", "browser_download_url": "https://example.com/checksums.txt" }
+                ]
+              },
+              {
+                "tag_name": "v1.9.0",
+                "name": "Stable 1.9.0",
+                "draft": false,
+                "prerelease": false,
+                "body": "stable notes {with braces}",
+                "assets": [
+                  { "name": "Raswave-1.9.0.apk", "content_type": "application/vnd.android.package-archive", "browser_download_url": "https://example.com/1.9.0.apk" }
+                ]
+              },
+              {
+                "tag_name": "v1.10.0",
+                "name": "Beta 1.10.0",
+                "draft": false,
+                "prerelease": true,
+                "body": "beta notes",
+                "assets": [
+                  { "name": "checksums.txt", "content_type": "text/plain", "browser_download_url": "https://example.com/c.txt" },
+                  { "name": "Raswave-1.10.0.apk", "content_type": "application/vnd.android.package-archive", "browser_download_url": "https://example.com/1.10.0.apk" }
+                ]
+              }
+            ]
+        """.trimIndent()
+
+        val picked = AppUpdater.parseHighestReleaseWithApk(payload)!!
+        assertEquals("v1.10.0", picked.tagName)
+        assertEquals(1_010_000, picked.versionCode)
+        assertTrue(picked.isPrerelease)
+        assertEquals("https://example.com/1.10.0.apk", picked.apkDownloadUrl)
+    }
 }

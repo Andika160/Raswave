@@ -8,15 +8,21 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.net.http.SslError
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.Message
+import android.view.ContextThemeWrapper
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.content.res.Configuration
 import android.webkit.CookieManager
 import android.webkit.GeolocationPermissions
+import android.webkit.MimeTypeMap
 import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.SslErrorHandler
+import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -25,8 +31,295 @@ import android.webkit.WebSettings
 import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.webkit.WebSettingsCompat
+import androidx.webkit.WebViewFeature
 import java.io.ByteArrayInputStream
+import java.net.URI
+import java.util.Collections
+import java.util.LinkedHashMap
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.abs
+
+data class WebFileChooserRequest(
+    val tabId: Long,
+    val acceptTypes: List<String>,
+    val allowMultiple: Boolean,
+    val captureEnabled: Boolean,
+    val prefersCamera: Boolean
+)
+
+data class WebContextMenuRequest(
+    val tabId: Long,
+    val isPrivateTab: Boolean,
+    val linkUrl: String? = null,
+    val imageUrl: String? = null
+)
+
+/**
+ * Pure gesture guard helpers for [PullAwareWebView] so state rules can be unit-tested on JVM.
+ */
+object PullRefreshGesture {
+    fun shouldAllowAtDown(
+        enabled: Boolean,
+        isRefreshing: Boolean,
+        scrollY: Int,
+        canScrollUp: Boolean
+    ): Boolean = enabled && !isRefreshing && scrollY <= 0 && !canScrollUp
+
+    fun isHorizontalSwipe(dx: Float, dy: Float, touchSlop: Float): Boolean =
+        abs(dx) > touchSlop && abs(dx) > abs(dy)
+
+    fun isScrollingDownPage(dy: Float, touchSlop: Float): Boolean =
+        dy < -touchSlop
+
+    fun computeDampedPullPx(rawPullPx: Float, damping: Float, maxPullPx: Float): Float =
+        (rawPullPx.coerceAtLeast(0f) * damping).coerceAtMost(maxPullPx)
+
+    fun buildTopElementBlockProbeJs(normX: Float, normY: Float): String {
+        val sx = normX.coerceIn(0f, 1f)
+        val sy = normY.coerceIn(0f, 1f)
+        return "(function(){try{" +
+            "if(window.visualViewport&&window.visualViewport.offsetTop>1)return 1;" +
+            "var se=document.scrollingElement||document.documentElement;" +
+            "if(se&&se.scrollTop>1)return 1;" +
+            "if(window.scrollY>1)return 1;" +
+            "var x=$sx*window.innerWidth,y=$sy*window.innerHeight;" +
+            "var el=document.elementFromPoint(x,y);" +
+            "while(el&&el!==document.body&&el!==document.documentElement){" +
+            "var s=window.getComputedStyle(el);" +
+            "var ta=s.touchAction||'';" +
+            "if(ta==='none'||ta==='pan-x')return 1;" +
+            "var ob=s.overscrollBehaviorY||'';" +
+            "if(ob==='contain'||ob==='none')return 1;" +
+            "var oy=s.overflowY||'';" +
+            "var isScrollable=(oy==='auto'||oy==='scroll'||oy==='overlay')&&el.scrollHeight>el.clientHeight+1;" +
+            "if(isScrollable&&(el.scrollTop>0||el.tagName==='TEXTAREA'||el.isContentEditable))return 1;" +
+            "el=el.parentElement;" +
+            "}return 0;}catch(e){return 0;}})()"
+    }
+}
+
+/**
+ * WebView subclass that detects pull-to-refresh strictly when the page is already at the top
+ * on ACTION_DOWN. Works reliably across Android versions, emulators, and short pages (where
+ * Chromium often skips [overScrollBy] when using stretch EdgeEffect), while protecting normal
+ * scrolling, inner scrollable containers, horizontal swipes, maps/sliders, and pinch-to-zoom.
+ */
+class PullAwareWebView(context: Context) : WebView(context) {
+    private val density: Float = context.resources.displayMetrics.density
+    private val touchSlop: Int = ViewConfiguration.get(context).scaledTouchSlop
+    private val maxPullPx: Float = 96f * density
+    private val triggerThresholdPx: Float = 56f * density
+    private val damping: Float = 0.55f
+
+    var pullToRefreshEnabled: Boolean = true
+    var isRefreshing: Boolean = false
+    var onPullProgressListener: ((progressPx: Float, thresholdPx: Float) -> Unit)? = null
+    var onPullRefreshListener: (() -> Unit)? = null
+
+    private var pullAllowedAtDown: Boolean = false
+    private var isPulling: Boolean = false
+    private var overscrollSeen: Boolean = false
+    private var multiTouchDetected: Boolean = false
+    private var horizontalScrollDetected: Boolean = false
+    private var domProbeBlocked: Boolean = false
+    private var domProbePending: Boolean = false
+    private var domProbeSeq: Int = 0
+    private var downTimeMs: Long = 0L
+    private var downX: Float = 0f
+    private var downY: Float = 0f
+    private var pullStartY: Float = 0f
+    private var currentDampedPullPx: Float = 0f
+
+    init {
+        overScrollMode = View.OVER_SCROLL_ALWAYS
+    }
+
+    private fun resetPullState(emitZero: Boolean) {
+        val wasEmitting = currentDampedPullPx > 0f || isPulling
+        pullAllowedAtDown = false
+        isPulling = false
+        overscrollSeen = false
+        multiTouchDetected = false
+        horizontalScrollDetected = false
+        domProbeBlocked = false
+        domProbePending = false
+        domProbeSeq++
+        currentDampedPullPx = 0f
+        if (emitZero && wasEmitting) {
+            onPullProgressListener?.invoke(0f, triggerThresholdPx)
+        }
+    }
+
+    fun clearPullListeners() {
+        resetPullState(emitZero = true)
+        onPullProgressListener = null
+        onPullRefreshListener = null
+    }
+
+    private fun cancelPullIfActive() {
+        if (isPulling || currentDampedPullPx > 0f) {
+            isPulling = false
+            currentDampedPullPx = 0f
+            onPullProgressListener?.invoke(0f, triggerThresholdPx)
+        }
+        pullAllowedAtDown = false
+    }
+
+    private fun probeInnerScrollabilityAt(x: Float, y: Float) {
+        if (width <= 0 || height <= 0 || !settings.javaScriptEnabled) {
+            domProbePending = false
+            domProbeBlocked = false
+            return
+        }
+        val seq = ++domProbeSeq
+        domProbePending = true
+        domProbeBlocked = false
+        val js = PullRefreshGesture.buildTopElementBlockProbeJs(x / width.toFloat(), y / height.toFloat())
+        runCatching {
+            evaluateJavascript(js) { raw ->
+                if (seq != domProbeSeq) return@evaluateJavascript
+                domProbePending = false
+                if (raw?.trim() == "1") {
+                    domProbeBlocked = true
+                    cancelPullIfActive()
+                }
+            }
+        }.onFailure {
+            if (seq == domProbeSeq) {
+                domProbePending = false
+                domProbeBlocked = false
+            }
+        }
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                resetPullState(emitZero = true)
+                downTimeMs = System.currentTimeMillis()
+                downX = ev.x
+                downY = ev.y
+                pullAllowedAtDown = PullRefreshGesture.shouldAllowAtDown(
+                    enabled = pullToRefreshEnabled,
+                    isRefreshing = isRefreshing,
+                    scrollY = scrollY,
+                    canScrollUp = canScrollVertically(-1)
+                )
+                if (pullAllowedAtDown) {
+                    probeInnerScrollabilityAt(ev.x, ev.y)
+                }
+            }
+
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                multiTouchDetected = true
+                cancelPullIfActive()
+            }
+
+            MotionEvent.ACTION_MOVE -> {
+                if (multiTouchDetected ||
+                    ev.pointerCount > 1 ||
+                    !pullToRefreshEnabled ||
+                    isRefreshing ||
+                    domProbeBlocked ||
+                    scrollY > 0 ||
+                    canScrollVertically(-1)
+                ) {
+                    cancelPullIfActive()
+                } else if (pullAllowedAtDown) {
+                    val dx = ev.x - downX
+                    val dy = ev.y - downY
+                    when {
+                        !isPulling && PullRefreshGesture.isHorizontalSwipe(dx, dy, touchSlop.toFloat()) -> {
+                            horizontalScrollDetected = true
+                            cancelPullIfActive()
+                        }
+
+                        !isPulling && PullRefreshGesture.isScrollingDownPage(dy, touchSlop.toFloat()) -> {
+                            cancelPullIfActive()
+                        }
+
+                        !isPulling && dy > touchSlop && dy > abs(dx) * 1.15f -> {
+                            val probeTimedOut = (System.currentTimeMillis() - downTimeMs) > 65L
+                            if (!domProbePending || overscrollSeen || probeTimedOut) {
+                                isPulling = true
+                                pullStartY = ev.y - (dy - touchSlop)
+                                val rawPull = (ev.y - pullStartY).coerceAtLeast(0f)
+                                val damped = PullRefreshGesture.computeDampedPullPx(rawPull, damping, maxPullPx)
+                                currentDampedPullPx = damped
+                                onPullProgressListener?.invoke(damped, triggerThresholdPx)
+                            }
+                        }
+
+                        isPulling && !horizontalScrollDetected -> {
+                            val rawPull = (ev.y - pullStartY).coerceAtLeast(0f)
+                            if (rawPull <= 0f && dy < touchSlop * 0.5f) {
+                                isPulling = false
+                                currentDampedPullPx = 0f
+                                onPullProgressListener?.invoke(0f, triggerThresholdPx)
+                            } else {
+                                val damped = PullRefreshGesture.computeDampedPullPx(rawPull, damping, maxPullPx)
+                                if (damped != currentDampedPullPx) {
+                                    currentDampedPullPx = damped
+                                    onPullProgressListener?.invoke(damped, triggerThresholdPx)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            MotionEvent.ACTION_UP -> {
+                val shouldTrigger = isPulling &&
+                    !multiTouchDetected &&
+                    !horizontalScrollDetected &&
+                    !domProbeBlocked &&
+                    pullToRefreshEnabled &&
+                    !isRefreshing &&
+                    scrollY == 0 &&
+                    !canScrollVertically(-1) &&
+                    currentDampedPullPx >= triggerThresholdPx
+                resetPullState(emitZero = true)
+                if (shouldTrigger) {
+                    onPullRefreshListener?.invoke()
+                }
+            }
+
+            MotionEvent.ACTION_CANCEL -> {
+                resetPullState(emitZero = true)
+            }
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
+    override fun overScrollBy(
+        deltaX: Int,
+        deltaY: Int,
+        scrollX: Int,
+        scrollY: Int,
+        scrollRangeX: Int,
+        scrollRangeY: Int,
+        maxOverScrollX: Int,
+        maxOverScrollY: Int,
+        isTouchEvent: Boolean
+    ): Boolean {
+        val result = super.overScrollBy(
+            deltaX,
+            deltaY,
+            scrollX,
+            scrollY,
+            scrollRangeX,
+            scrollRangeY,
+            maxOverScrollX,
+            maxOverScrollY,
+            isTouchEvent
+        )
+        if (isTouchEvent && scrollY == 0 && deltaY < 0) {
+            overscrollSeen = true
+        }
+        return result
+    }
+}
 
 interface WebViewCallbacks {
     fun onPageStarted(tabId: Long, url: String)
@@ -56,6 +349,8 @@ interface WebViewCallbacks {
         query: String,
         setAsDefault: Boolean
     )
+    fun onShowFileChooser(request: WebFileChooserRequest): Boolean
+    fun onWebContextMenu(request: WebContextMenuRequest)
 }
 
 /**
@@ -71,6 +366,7 @@ class WebViewPool(
 ) {
     private val pool = ConcurrentHashMap<Long, WebView>()
     private val contextWrappers = ConcurrentHashMap<Long, MutableContextWrapper>()
+    private val themedWrappers = ConcurrentHashMap<Long, ContextThemeWrapper>()
     private val currentPageHosts = ConcurrentHashMap<Long, String>()
     private val pendingRestoreUseSavedState = ConcurrentHashMap<Long, Boolean>()
     private val pendingScrollRestore = ConcurrentHashMap<Long, Pair<Int, Int>>()
@@ -79,9 +375,91 @@ class WebViewPool(
     private val lastInteractionAt = ConcurrentHashMap<Long, Long>()
     private val retriedWithTunnel = ConcurrentHashMap<Long, String>()
     private val recoveryShownForTabUrl = ConcurrentHashMap<Long, String>()
+    private val pendingMainFrameUrls = ConcurrentHashMap<Long, MutableSet<String>>()
+    private val lastMainFrameUrl = ConcurrentHashMap<Long, String>()
+    private val recentSubresourceUrls = ConcurrentHashMap<Long, MutableSet<String>>()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val fileChooserLock = Any()
+    private var pendingFileChooserCallback: ValueCallback<Array<Uri>>? = null
+    private var pendingFileChooserTabId: Long? = null
     private var mobileUserAgent: String? = null
     private val desktopUserAgent: String =
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+
+    private fun newBoundedUrlSet(maxSize: Int): MutableSet<String> =
+        Collections.synchronizedSet(
+            Collections.newSetFromMap(
+                object : LinkedHashMap<String, Boolean>(16, 0.75f, true) {
+                    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?): Boolean {
+                        return size > maxSize
+                    }
+                }
+            )
+        )
+
+    private fun recordMainFrameUrl(tabId: Long, rawUrl: String, clearPrevious: Boolean = false) {
+        val norm = normalizeUrlForMatch(rawUrl)
+        if (norm.isBlank()) return
+        val pending = pendingMainFrameUrls.getOrPut(tabId) { newBoundedUrlSet(32) }
+        if (clearPrevious) {
+            pending.clear()
+            recentSubresourceUrls[tabId]?.clear()
+        } else {
+            recentSubresourceUrls[tabId]?.remove(norm)
+        }
+        pending.add(norm)
+        lastMainFrameUrl[tabId] = norm
+    }
+
+    private fun recordSubresourceUrl(tabId: Long, rawUrl: String) {
+        val norm = normalizeUrlForMatch(rawUrl)
+        if (norm.isBlank()) return
+        val sub = recentSubresourceUrls.getOrPut(tabId) { newBoundedUrlSet(256) }
+        sub.add(norm)
+    }
+
+    private fun clearTabUrlTracking(tabId: Long) {
+        pendingMainFrameUrls.remove(tabId)
+        lastMainFrameUrl.remove(tabId)
+        recentSubresourceUrls.remove(tabId)
+    }
+
+    fun deliverFileChooserResult(uris: Array<Uri>?) {
+        val callback = synchronized(fileChooserLock) {
+            val cb = pendingFileChooserCallback
+            pendingFileChooserCallback = null
+            pendingFileChooserTabId = null
+            cb
+        } ?: return
+        val invoke = {
+            runCatching { callback.onReceiveValue(uris) }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            invoke()
+        } else {
+            mainHandler.post { invoke() }
+        }
+    }
+
+    fun cancelPendingFileChooser(onlyForTabId: Long? = null) {
+        val callback = synchronized(fileChooserLock) {
+            if (onlyForTabId != null && pendingFileChooserTabId != onlyForTabId) {
+                return
+            }
+            val cb = pendingFileChooserCallback
+            pendingFileChooserCallback = null
+            pendingFileChooserTabId = null
+            cb
+        } ?: return
+        val invoke = {
+            runCatching { callback.onReceiveValue(null) }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            invoke()
+        } else {
+            mainHandler.post { invoke() }
+        }
+    }
 
     private val emptyBlockedResponse: WebResourceResponse
         get() = WebResourceResponse(
@@ -183,8 +561,16 @@ class WebViewPool(
             }
         }
         contextWrappers[tab.id] = wrapper
+        val initialSettings = callbacks.getCurrentSettings()
+        val initialThemeRes = if (isDarkThemeActive(initialSettings)) {
+            android.R.style.Theme_DeviceDefault_NoActionBar
+        } else {
+            android.R.style.Theme_DeviceDefault_Light_NoActionBar
+        }
+        val themedWrapper = ContextThemeWrapper(wrapper, initialThemeRes)
+        themedWrappers[tab.id] = themedWrapper
 
-        val wv = WebView(wrapper).apply {
+        val wv = PullAwareWebView(themedWrapper).apply {
             layoutParams = android.view.ViewGroup.LayoutParams(
                 android.view.ViewGroup.LayoutParams.MATCH_PARENT,
                 android.view.ViewGroup.LayoutParams.MATCH_PARENT
@@ -245,6 +631,24 @@ class WebViewPool(
             setAcceptCookie(!isPrivate)
             setAcceptThirdPartyCookies(wv, !isPrivate && !settings.blockThirdPartyCookies)
         }
+
+        // Apply algorithmic darkening via androidx.webkit matched to active app theme.
+        val isDarkActive = isDarkThemeActive(settings)
+        themedWrappers[tab.id]?.setTheme(
+            if (isDarkActive) {
+                android.R.style.Theme_DeviceDefault_NoActionBar
+            } else {
+                android.R.style.Theme_DeviceDefault_Light_NoActionBar
+            }
+        )
+        if (isWebDarkModeSupported()) {
+            runCatching {
+                WebSettingsCompat.setAlgorithmicDarkeningAllowed(
+                    wv.settings,
+                    settings.webDarkModeEnabled && isDarkActive
+                )
+            }
+        }
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -257,6 +661,60 @@ class WebViewPool(
                 lastInteractionAt[tabId] = System.currentTimeMillis()
             }
             false
+        }
+
+        wv.setOnLongClickListener { view ->
+            val webView = view as? WebView ?: return@setOnLongClickListener false
+            val hit = webView.hitTestResult
+            val isPriv = callbacks.isTabPrivate(tabId)
+            when (hit.type) {
+                WebView.HitTestResult.SRC_ANCHOR_TYPE,
+                WebView.HitTestResult.IMAGE_TYPE -> {
+                    val req = classifyHitTestResult(
+                        tabId = tabId,
+                        isPrivateTab = isPriv,
+                        type = hit.type,
+                        extra = hit.extra
+                    ) ?: return@setOnLongClickListener false
+                    callbacks.onWebContextMenu(req)
+                    true
+                }
+
+                WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE -> {
+                    val fallbackImageUrl = hit.extra
+                    val responseHandler = Handler(Looper.getMainLooper()) { msg ->
+                        val bundle = msg.data
+                        val href = bundle?.getString("url")
+                        val src = bundle?.getString("src")
+                        val req = classifyHitTestResult(
+                            tabId = tabId,
+                            isPrivateTab = callbacks.isTabPrivate(tabId),
+                            type = WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE,
+                            extra = fallbackImageUrl,
+                            focusHrefUrl = href,
+                            focusSrcUrl = src
+                        )
+                        if (req != null) {
+                            callbacks.onWebContextMenu(req)
+                        }
+                        true
+                    }
+                    val msg = responseHandler.obtainMessage()
+                    runCatching { webView.requestFocusNodeHref(msg) }
+                        .onFailure {
+                            val req = classifyHitTestResult(
+                                tabId = tabId,
+                                isPrivateTab = isPriv,
+                                type = WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE,
+                                extra = fallbackImageUrl
+                            )
+                            if (req != null) callbacks.onWebContextMenu(req)
+                        }
+                    true
+                }
+
+                else -> false // Preserve native text selection on plain text & input fields.
+            }
         }
 
         wv.setDownloadListener { url, _, contentDisposition, mimeType, contentLength ->
@@ -276,6 +734,7 @@ class WebViewPool(
                     (request.method.equals("GET", ignoreCase = true) || request.method.equals("HEAD", ignoreCase = true))
 
                 if (request.isForMainFrame) {
+                    recordMainFrameUrl(tabId, reqUrl)
                     if (isHttpGetOrHead &&
                         !adBlockEngine.isKnownThreatDomain(reqHost) &&
                         DohWebTunnel.shouldTunnelHost(reqHost, settings.dohEnabled)
@@ -299,6 +758,8 @@ class WebViewPool(
                     }
                     return null
                 }
+
+                recordSubresourceUrl(tabId, reqUrl)
 
                 // Never call view.url / WebView methods here — runs on Chromium background thread.
                 val pageHost = currentPageHosts[tabId]
@@ -473,6 +934,12 @@ class WebViewPool(
                     callbacks.onHttpsNavigation(upgraded)
                 }
 
+                if (request?.isForMainFrame != false) {
+                    recordMainFrameUrl(tabId, rawUrl, clearPrevious = !isRedirect)
+                    if (finalUrl != rawUrl) {
+                        recordMainFrameUrl(tabId, finalUrl, clearPrevious = false)
+                    }
+                }
                 currentPageHosts[tabId] = UrlSanitizer.extractHost(finalUrl)
 
                 return if (finalUrl != rawUrl) {
@@ -492,6 +959,7 @@ class WebViewPool(
                 }
                 if (u.isNotBlank() && !u.startsWith("about:")) {
                     currentPageHosts[tabId] = UrlSanitizer.extractHost(u)
+                    recordMainFrameUrl(tabId, u, clearPrevious = false)
                 }
                 callbacks.onPageStarted(tabId, u)
                 callbacks.onNavigationStateChanged(
@@ -637,17 +1105,31 @@ class WebViewPool(
             ) {
                 // CRITICAL SECURITY RULE: NEVER call handler.proceed()
                 handler?.cancel()
-                val badUrl = error?.url ?: view?.url.orEmpty()
-                val badHost = UrlSanitizer.extractHost(badUrl)
-                NativeBridge.recordSecurityEvent("TLS", "cert_error code=${error?.primaryError ?: -1} host=$badHost")
-                callbacks.onSecurityWarning(
-                    SecurityWarningState(
-                        url = badUrl,
-                        host = badHost,
-                        reason = "TLS certificate validation failed (code ${error?.primaryError ?: -1}). Connection blocked to protect against interception.",
-                        isCertificateError = true
-                    )
+                val errorUrl = error?.url.orEmpty()
+                val viewUrl = view?.url.orEmpty()
+                val isMainFrame = isMainFrameSslError(
+                    errorUrl = errorUrl,
+                    viewUrl = viewUrl,
+                    lastMainFrameUrl = lastMainFrameUrl[tabId].orEmpty(),
+                    pendingMainFrameUrls = pendingMainFrameUrls[tabId]?.toSet().orEmpty(),
+                    recentSubresourceUrls = recentSubresourceUrls[tabId]?.toSet().orEmpty()
                 )
+                val badUrl = errorUrl.ifBlank { viewUrl }
+                val badHost = UrlSanitizer.extractHost(badUrl)
+                NativeBridge.recordSecurityEvent(
+                    "TLS",
+                    "cert_error code=${error?.primaryError ?: -1} host=$badHost main_frame=$isMainFrame"
+                )
+                if (isMainFrame) {
+                    callbacks.onSecurityWarning(
+                        SecurityWarningState(
+                            url = badUrl,
+                            host = badHost,
+                            reason = "TLS certificate validation failed (code ${error?.primaryError ?: -1}). Connection blocked to protect against interception.",
+                            isCertificateError = true
+                        )
+                    )
+                }
             }
 
             override fun onRenderProcessGone(
@@ -655,10 +1137,14 @@ class WebViewPool(
                 detail: RenderProcessGoneDetail?
             ): Boolean {
                 // Recover gracefully without crashing the entire browser process.
+                cancelPendingFileChooser(onlyForTabId = tabId)
+                clearTabUrlTracking(tabId)
+                themedWrappers.remove(tabId)
                 currentPageHosts.remove(tabId)
                 VisualCache.removeThumbnail(tabId)
                 val removed = pool.remove(tabId) ?: view
                 runCatching {
+                    (removed as? PullAwareWebView)?.clearPullListeners()
                     removed?.stopLoading()
                     (removed?.parent as? android.view.ViewGroup)?.removeView(removed)
                     removed?.destroy()
@@ -838,6 +1324,43 @@ class WebViewPool(
                 resultMsg.sendToTarget()
                 return true
             }
+
+            override fun onShowFileChooser(
+                webView: WebView?,
+                filePathCallback: ValueCallback<Array<Uri>>?,
+                fileChooserParams: FileChooserParams?
+            ): Boolean {
+                if (filePathCallback == null) return false
+                // Always resolve any previously pending callback with null so uploads never hang.
+                cancelPendingFileChooser()
+                synchronized(fileChooserLock) {
+                    pendingFileChooserCallback = filePathCallback
+                    pendingFileChooserTabId = tabId
+                }
+
+                val acceptTypes = normalizeAcceptTypes(
+                    fileChooserParams?.acceptTypes?.toList().orEmpty()
+                )
+                val allowMultiple = fileChooserParams?.mode == FileChooserParams.MODE_OPEN_MULTIPLE
+                val captureEnabled = fileChooserParams?.isCaptureEnabled == true
+                val prefersCamera = captureEnabled && (
+                    acceptTypes.isEmpty() ||
+                        acceptTypes.any { it == "*/*" || it.startsWith("image/") }
+                    )
+                val request = WebFileChooserRequest(
+                    tabId = tabId,
+                    acceptTypes = acceptTypes,
+                    allowMultiple = allowMultiple,
+                    captureEnabled = captureEnabled,
+                    prefersCamera = prefersCamera
+                )
+                val launched = runCatching { callbacks.onShowFileChooser(request) }.getOrDefault(false)
+                if (!launched) {
+                    cancelPendingFileChooser(onlyForTabId = tabId)
+                    return false
+                }
+                return true
+            }
         }
     }
 
@@ -892,11 +1415,13 @@ class WebViewPool(
                 if (restoredHistory != null && restoredHistory.size > 0) {
                     val restoredUrl = restoredHistory.currentItem?.url ?: saved.url.ifBlank { tab.url }
                     currentPageHosts[tab.id] = UrlSanitizer.extractHost(restoredUrl)
+                    recordMainFrameUrl(tab.id, restoredUrl, clearPrevious = true)
                     return
                 }
                 val fallbackUrl = saved.url.ifBlank { tab.url }
                 if (fallbackUrl.isNotBlank()) {
                     currentPageHosts[tab.id] = UrlSanitizer.extractHost(fallbackUrl)
+                    recordMainFrameUrl(tab.id, fallbackUrl, clearPrevious = true)
                     wv.loadUrl(fallbackUrl, buildPrivacyHeaders(callbacks.getCurrentSettings()))
                     return
                 }
@@ -925,6 +1450,7 @@ class WebViewPool(
             if (removed > 0) callbacks.onParamsStripped(removed)
         }
         currentPageHosts[tab.id] = UrlSanitizer.extractHost(target)
+        recordMainFrameUrl(tab.id, target, clearPrevious = true)
         val wv = getOrCreate(tab, hostContext)
         if (target.startsWith("https://", true)) {
             callbacks.onHttpsNavigation(false)
@@ -1123,6 +1649,163 @@ class WebViewPool(
             }
             return true
         }
+
+        private val extensionToMimeFallback = mapOf(
+            "jpg" to "image/jpeg",
+            "jpeg" to "image/jpeg",
+            "png" to "image/png",
+            "gif" to "image/gif",
+            "webp" to "image/webp",
+            "avif" to "image/avif",
+            "svg" to "image/svg+xml",
+            "heic" to "image/heic",
+            "pdf" to "application/pdf",
+            "txt" to "text/plain",
+            "csv" to "text/csv",
+            "json" to "application/json",
+            "xml" to "application/xml",
+            "doc" to "application/msword",
+            "docx" to "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "xls" to "application/vnd.ms-excel",
+            "xlsx" to "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "zip" to "application/zip",
+            "mp3" to "audio/mpeg",
+            "wav" to "audio/wav",
+            "mp4" to "video/mp4",
+            "webm" to "video/webm",
+            "apk" to "application/vnd.android.package-archive"
+        )
+
+        /**
+         * Normalizes HTML `<input accept="...">` entries into valid deduplicated MIME types.
+         * Handles comma-separated entries, file extensions (e.g. `.jpg`, `.pdf`), and blanks safely on JVM.
+         */
+        fun normalizeAcceptTypes(rawTypes: List<String>): List<String> {
+            val result = LinkedHashSet<String>()
+            for (raw in rawTypes) {
+                raw.split(',').forEach { token ->
+                    val cleaned = token.trim().lowercase()
+                    if (cleaned.isEmpty()) return@forEach
+                    if (cleaned.startsWith(".")) {
+                        val ext = cleaned.removePrefix(".")
+                        if (ext.isBlank()) return@forEach
+                        val mimeFromAndroid = runCatching {
+                            MimeTypeMap.getSingleton()?.getMimeTypeFromExtension(ext)
+                        }.getOrNull()
+                        val resolved = mimeFromAndroid?.lowercase() ?: extensionToMimeFallback[ext]
+                        if (!resolved.isNullOrBlank()) {
+                            result.add(resolved)
+                        }
+                    } else if (cleaned.contains("/")) {
+                        result.add(cleaned)
+                    }
+                }
+            }
+            return result.toList()
+        }
+
+        /**
+         * Normalizes URLs for reliable main-frame vs subresource TLS error matching.
+         * Strips fragment, lowercases scheme/host, removes default ports (:80/:443), and normalizes empty path to "/".
+         */
+        fun normalizeUrlForMatch(rawUrl: String): String {
+            val trimmed = rawUrl.trim()
+            if (trimmed.isEmpty()) return ""
+            val noFragment = trimmed.substringBefore('#')
+            return runCatching {
+                val uri = URI(noFragment)
+                val scheme = uri.scheme?.lowercase() ?: return noFragment.lowercase()
+                val host = uri.host?.lowercase() ?: return noFragment.lowercase()
+                val port = when {
+                    uri.port == -1 -> ""
+                    scheme == "https" && uri.port == 443 -> ""
+                    scheme == "http" && uri.port == 80 -> ""
+                    else -> ":${uri.port}"
+                }
+                val path = uri.rawPath.orEmpty().ifEmpty { "/" }
+                val query = uri.rawQuery?.let { "?$it" }.orEmpty()
+                "$scheme://$host$port$path$query"
+            }.getOrElse {
+                noFragment.lowercase()
+            }
+        }
+
+        /**
+         * Determines whether a TLS error came from the main frame (direct load or redirect)
+         * rather than a subresource (image, script, CSS, font, iframe, XHR, or tracker).
+         */
+        fun isMainFrameSslError(
+            errorUrl: String,
+            viewUrl: String,
+            lastMainFrameUrl: String,
+            pendingMainFrameUrls: Set<String>,
+            recentSubresourceUrls: Set<String>
+        ): Boolean {
+            val normError = normalizeUrlForMatch(errorUrl)
+            if (normError.isBlank()) return false
+
+            val normPending = pendingMainFrameUrls.mapTo(HashSet()) { normalizeUrlForMatch(it) }
+            if (normError in normPending) return true
+
+            val normSubs = recentSubresourceUrls.mapTo(HashSet()) { normalizeUrlForMatch(it) }
+            if (normError in normSubs) return false
+
+            val normLast = normalizeUrlForMatch(lastMainFrameUrl)
+            if (normLast.isNotBlank() && normError == normLast) return true
+
+            val normView = normalizeUrlForMatch(viewUrl)
+            if (normView.isNotBlank() && normError == normView) return true
+
+            return false
+        }
+
+        fun isWebDarkModeSupported(): Boolean = runCatching {
+            WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)
+        }.getOrDefault(false)
+
+        /**
+         * Classifies a WebView [HitTestResult] into a safe [WebContextMenuRequest].
+         * Returns null for plain text, input fields, or unsafe schemes so native selection stays intact.
+         */
+        fun classifyHitTestResult(
+            tabId: Long,
+            isPrivateTab: Boolean,
+            type: Int,
+            extra: String?,
+            focusHrefUrl: String? = null,
+            focusSrcUrl: String? = null
+        ): WebContextMenuRequest? {
+            fun safeHttpUrl(candidate: String?): String? {
+                val trimmed = candidate?.trim().orEmpty()
+                return if (trimmed.isNotBlank() && UrlSanitizer.isSafeWebUrl(trimmed)) trimmed else null
+            }
+
+            return when (type) {
+                WebView.HitTestResult.SRC_ANCHOR_TYPE -> {
+                    val link = safeHttpUrl(extra) ?: return null
+                    WebContextMenuRequest(tabId = tabId, isPrivateTab = isPrivateTab, linkUrl = link)
+                }
+
+                WebView.HitTestResult.IMAGE_TYPE -> {
+                    val image = safeHttpUrl(extra) ?: return null
+                    WebContextMenuRequest(tabId = tabId, isPrivateTab = isPrivateTab, imageUrl = image)
+                }
+
+                WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE -> {
+                    val link = safeHttpUrl(focusHrefUrl)
+                    val image = safeHttpUrl(focusSrcUrl) ?: safeHttpUrl(extra)
+                    if (link == null && image == null) return null
+                    WebContextMenuRequest(
+                        tabId = tabId,
+                        isPrivateTab = isPrivateTab,
+                        linkUrl = link,
+                        imageUrl = image
+                    )
+                }
+
+                else -> null
+            }
+        }
     }
 
     private fun isDarkThemeActive(settings: BrowserSettings): Boolean = when (settings.themeMode) {
@@ -1198,14 +1881,18 @@ class WebViewPool(
     }
 
     fun suspendTab(tabId: Long) {
+        cancelPendingFileChooser(onlyForTabId = tabId)
+        clearTabUrlTracking(tabId)
         currentPageHosts.remove(tabId)
         tabPageReady.remove(tabId)
         lastInteractionAt.remove(tabId)
         retriedWithTunnel.remove(tabId)
         recoveryShownForTabUrl.remove(tabId)
         contextWrappers.remove(tabId)?.baseContext = context.applicationContext
+        themedWrappers.remove(tabId)
         val wv = pool.remove(tabId) ?: return
         runCatching {
+            (wv as? PullAwareWebView)?.clearPullListeners()
             wv.stopLoading()
             wv.onPause()
             applyRendererPriority(wv, isActive = false)
@@ -1250,6 +1937,7 @@ class WebViewPool(
     }
 
     fun destroyAll() {
+        cancelPendingFileChooser()
         val ids = pool.keys.toList()
         ids.forEach { suspendTab(it) }
     }
