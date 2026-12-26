@@ -114,7 +114,7 @@ impl MemoryPressureEngine {
             || input.trim_level == 5
             || heap_ratio_pct >= 62
             || avail_pct <= 24
-            || (input.total_ram_mb in 1..=3200 && input.live_tab_count >= 3)
+            || ((1..=3200).contains(&input.total_ram_mb) && input.live_tab_count >= 3)
         {
             (PressureLevel::Moderate, "moderate_pressure_or_background_ui_hidden")
         } else {

@@ -127,11 +127,8 @@ mod tests {
         }
         assert_eq!(log.len(), 16);
         assert_eq!(log.tls_blocks, 20);
-        assert!(log
-            .records
-            .back()
-            .unwrap()
-            .detail
-            .contains("[REDACTED_QUERY]"));
+        let last_detail = &log.records.back().unwrap().detail;
+        assert!(last_detail.contains("https://bad.example/[redacted]"));
+        assert!(!last_detail.contains("supersecret123"));
     }
 }
