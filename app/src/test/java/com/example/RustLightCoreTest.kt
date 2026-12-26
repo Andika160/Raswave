@@ -6,11 +6,14 @@ import com.example.core.AppFileOpener
 import com.example.core.AppLanguage
 import com.example.core.AppUpdater
 import com.example.core.BrowserSettings
+import com.example.core.DohWebTunnel
 import com.example.core.ExtensionEngine
 import com.example.core.ExtensionRunAt
 import com.example.core.FilterCategory
 import com.example.core.MemoryMode
+import com.example.core.MemoryPressureLevel
 import com.example.core.MemorySaverManager
+import com.example.core.RecoveryAction
 import com.example.core.SearchEngine
 import com.example.core.SearchSuggestionClient
 import com.example.core.TabItem
@@ -19,6 +22,7 @@ import com.example.core.VisualCache
 import com.example.core.WebViewPool
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -493,5 +497,385 @@ class RustLightCoreTest {
             listOf("application/pdf", "*/*"),
             AppFileOpener.buildMimeCandidates("dokumen.pdf", "application/octet-stream")
         )
+    }
+
+    @Test
+    fun `doh web tunnel pins bootstrap ips, parses doh answers, and respects cooldown`() {
+        val cfIps = DohWebTunnel.bootstrapAddressesFor("cloudflare-dns.com").map { it.hostAddress }
+        assertTrue("1.1.1.1" in cfIps)
+        val googleIps = DohWebTunnel.bootstrapAddressesFor("dns.google").map { it.hostAddress }
+        assertTrue("8.8.8.8" in googleIps)
+
+        val dohJson = """
+            {"Status":0,"Answer":[{"name":"duckduckgo.com","type":1,"TTL":180,"data":"52.142.124.215"},{"data":"40.89.244.232","TTL":240,"type":1,"name":"duckduckgo.com"}]}
+        """.trimIndent()
+        val parsed = DohWebTunnel.parseDohARecords(dohJson)
+        assertFalse(parsed.blocked)
+        assertEquals(listOf("52.142.124.215", "40.89.244.232"), parsed.ips)
+
+        val sinkholeJson = """{"Status":0,"Answer":[{"name":"ads.example","type":1,"TTL":60,"data":"0.0.0.0"}]}"""
+        val sinkholed = DohWebTunnel.parseDohARecords(sinkholeJson)
+        assertTrue(sinkholed.blocked)
+        assertTrue(sinkholed.ips.isEmpty())
+
+        assertTrue(DohWebTunnel.shouldTunnelHost("duckduckgo.com", dohEnabled = true, nowMs = 1_000L))
+        assertTrue(DohWebTunnel.shouldTunnelHost("links.duckduckgo.com", dohEnabled = true, nowMs = 1_000L))
+        assertFalse(DohWebTunnel.shouldTunnelHost("duckduckgo.com", dohEnabled = false, nowMs = 1_000L))
+        assertFalse(DohWebTunnel.shouldTunnelHost("1.1.1.1", dohEnabled = true, nowMs = 1_000L))
+
+        DohWebTunnel.markCooldown("duckduckgo.com", durationMs = 60_000L, nowMs = 10_000L)
+        assertFalse(DohWebTunnel.shouldTunnelHost("duckduckgo.com", dohEnabled = true, nowMs = 20_000L))
+        assertTrue(DohWebTunnel.shouldTunnelHost("duckduckgo.com", dohEnabled = true, nowMs = 80_000L))
+        DohWebTunnel.clearCooldown("duckduckgo.com")
+    }
+
+    @Test
+    fun `doh web tunnel sanitizes headers, extracts search query, and verifies recovery action token`() {
+        assertEquals("OK", DohWebTunnel.defaultReasonPhrase(200))
+        assertEquals("Not Found", DohWebTunnel.defaultReasonPhrase(404))
+        assertTrue(DohWebTunnel.defaultReasonPhrase(418).isNotBlank())
+
+        val (mime, charset) = DohWebTunnel.parseContentType("text/html; charset=utf-8")
+        assertEquals("text/html", mime)
+        assertEquals("utf-8", charset)
+
+        val sanitized = DohWebTunnel.sanitizeResponseHeaders(
+            mapOf(
+                "Content-Type" to listOf("text/html; charset=utf-8"),
+                "Content-Encoding" to listOf("gzip"),
+                "Content-Length" to listOf("1234"),
+                "Transfer-Encoding" to listOf("chunked"),
+                "Set-Cookie" to listOf("session=abc"),
+                "Cache-Control" to listOf("no-cache")
+            ),
+            isPrivate = true
+        )
+        assertEquals("text/html; charset=utf-8", sanitized["Content-Type"])
+        assertEquals("no-cache", sanitized["Cache-Control"])
+        assertFalse(sanitized.containsKey("Content-Encoding"))
+        assertFalse(sanitized.containsKey("Content-Length"))
+        assertFalse(sanitized.containsKey("Transfer-Encoding"))
+        assertFalse(sanitized.containsKey("Set-Cookie"))
+
+        assertEquals(
+            "youtube tutorial",
+            DohWebTunnel.extractSearchQuery("https://duckduckgo.com/?q=youtube+tutorial&ia=web")
+        )
+
+        val token = DohWebTunnel.recoveryActionToken
+        val retryAction = DohWebTunnel.parseRecoveryAction(
+            "raswave-action://retry?token=$token&url=https%3A%2F%2Fduckduckgo.com%2F%3Fq%3Dyoutube",
+            expectedToken = token
+        )
+        assertEquals(RecoveryAction.Retry("https://duckduckgo.com/?q=youtube"), retryAction)
+
+        val searchAction = DohWebTunnel.parseRecoveryAction(
+            "raswave-action://search?token=$token&engine=BING&q=youtube&default=1",
+            expectedToken = token
+        )
+        assertEquals(RecoveryAction.SwitchAndSearch(SearchEngine.BING, "youtube", true), searchAction)
+
+        // Forged link from untrusted web content must be rejected
+        assertNull(
+            DohWebTunnel.parseRecoveryAction(
+                "raswave-action://search?token=forged123&engine=BING&q=youtube&default=1",
+                expectedToken = token
+            )
+        )
+
+        val html = DohWebTunnel.buildRecoveryHtml(
+            failedUrl = "https://duckduckgo.com/?q=%3Cscript%3Ealert(1)%3C%2Fscript%3E",
+            host = "duckduckgo.com",
+            errorDetail = "ERR_SSL_VERSION_OR_CIPHER_MISMATCH",
+            isIndonesian = true,
+            isDarkTheme = true,
+            actionToken = token
+        )
+        assertFalse(html.contains("<script>alert(1)</script>"))
+        assertTrue(html.contains("Cari &quot;&lt;script&gt;alert(1)&lt;/script&gt;&quot; di Bing"))
+    }
+
+    @Test
+    fun `adaptive memory plan scales budgets across 2gb and 8gb devices while protecting active pinned and dirty tabs`() {
+        val now = 2_000_000L
+        val tabs = listOf(
+            TabItem(id = 1L, url = "https://active.com", lastActiveAt = now),
+            TabItem(id = 2L, url = "https://pinned.com", isPinned = true, lastActiveAt = now - 900_000L),
+            TabItem(id = 3L, url = "https://form.com", hasUnsavedForm = true, lastActiveAt = now - 900_000L),
+            TabItem(id = 4L, url = "https://newer.com", lastActiveAt = now - 5_000L),
+            TabItem(id = 5L, url = "https://older.com", lastActiveAt = now - 500_000L)
+        )
+
+        val lowPlan = MemorySaverManager.computeMemoryPlan(
+            tabs = tabs,
+            activeTabId = 1L,
+            mode = MemoryMode.PERFORMANCE,
+            totalRamMb = 2048L,
+            availableRamMb = 150L,
+            isLowMemory = true,
+            heapUsedMb = 96L,
+            heapMaxMb = 128L,
+            trimLevel = 15,
+            forceLowRam = false,
+            nowMs = now
+        )
+        assertEquals(MemoryPressureLevel.CRITICAL, lowPlan.pressureLevel)
+        assertEquals("2GB_TIER", lowPlan.deviceTier)
+        assertEquals(1, lowPlan.maxLiveTabs)
+        assertTrue(lowPlan.shouldTrimCaches)
+        assertTrue(lowPlan.shouldPauseTimers)
+        assertEquals(listOf(5L, 4L), lowPlan.suspendTabIds)
+
+        val highPlan = MemorySaverManager.computeMemoryPlan(
+            tabs = tabs,
+            activeTabId = 1L,
+            mode = MemoryMode.PERFORMANCE,
+            totalRamMb = 8192L,
+            availableRamMb = 4200L,
+            isLowMemory = false,
+            heapUsedMb = 64L,
+            heapMaxMb = 512L,
+            trimLevel = 0,
+            forceLowRam = false,
+            nowMs = now
+        )
+        assertEquals(MemoryPressureLevel.NORMAL, highPlan.pressureLevel)
+        assertEquals("8GB_PLUS_TIER", highPlan.deviceTier)
+        assertEquals(6, highPlan.maxLiveTabs)
+        assertFalse(highPlan.shouldTrimCaches)
+        assertEquals(emptyList<Long>(), highPlan.suspendTabIds)
+    }
+
+    @Test
+    fun `shared http pool unifies dns cache entries across resolver and tunnel`() {
+        com.example.core.SharedHttpPool.clearDnsCache()
+        val key = com.example.core.SharedHttpPool.dnsCacheKey(
+            "https://security.cloudflare-dns.com/dns-query",
+            "https://WWW.Example.org."
+        )
+        assertEquals("https://security.cloudflare-dns.com/dns-query|example.org", key)
+
+        val now = System.currentTimeMillis()
+        com.example.core.SharedHttpPool.putCachedDns(
+            cacheKey = key,
+            entry = com.example.core.SharedHttpPool.SharedDnsEntry(
+                addresses = emptyList(),
+                ipString = "93.184.216.34",
+                blocked = false,
+                expiresAtMs = now + 60_000L,
+                note = "Verified via DoH (93.184.216.34)"
+            ),
+            persistNative = false,
+            ttlSecs = 60L
+        )
+        assertEquals(1, com.example.core.SharedHttpPool.dnsCacheSize())
+        val cached = com.example.core.SharedHttpPool.getCachedDns(key, now)
+        assertEquals("93.184.216.34", cached?.ipString)
+        assertFalse(cached?.blocked ?: true)
+
+        com.example.core.SharedHttpPool.clearDnsCache()
+        assertEquals(0, com.example.core.SharedHttpPool.dnsCacheSize())
+    }
+
+    @Test
+    fun `visual cache evicts oldest and expired favicons and tab state store cleans orphan tmp files`() {
+        val tempRoot = java.nio.file.Files.createTempDirectory("raswave_phase5_test").toFile()
+        try {
+            val faviconDir = java.io.File(tempRoot, "favicons").apply { mkdirs() }
+            val oldFav = java.io.File(faviconDir, "old.png").apply {
+                writeBytes(ByteArray(1200))
+                setLastModified(100_000L)
+            }
+            val midFav = java.io.File(faviconDir, "mid.png").apply {
+                writeBytes(ByteArray(1200))
+                setLastModified(500_000L)
+            }
+            val freshFav = java.io.File(faviconDir, "fresh.png").apply {
+                writeBytes(ByteArray(1200))
+                setLastModified(990_000L)
+            }
+
+            val deletedFavs = VisualCache.pruneFaviconDir(
+                dir = faviconDir,
+                targetMaxBytes = 1500L,
+                maxFiles = 10,
+                maxAgeSecs = 600L,
+                nowEpochSecs = 1_000L
+            )
+            assertEquals(2, deletedFavs)
+            assertFalse(oldFav.exists())
+            assertFalse(midFav.exists())
+            assertTrue(freshFav.exists())
+
+            val tabDir = java.io.File(tempRoot, "tab_states").apply { mkdirs() }
+            val orphanTmp = java.io.File(tabDir, "tab_11.state.tmp").apply {
+                writeBytes(ByteArray(32))
+                setLastModified(100_000L)
+            }
+            val closedTab = java.io.File(tabDir, "tab_99.state").apply {
+                writeBytes(ByteArray(64))
+                setLastModified(990_000L)
+            }
+            val activeTab = java.io.File(tabDir, "tab_11.state").apply {
+                writeBytes(ByteArray(64))
+                setLastModified(990_000L)
+            }
+
+            val cleaned = com.example.core.TabStateStore.cleanupOrphanTempAndExpiredInDir(
+                dir = tabDir,
+                activeTabIds = setOf(11L),
+                maxAgeSecs = 86_400L,
+                nowMs = 1_000_000L
+            )
+            assertEquals(2, cleaned)
+            assertFalse(orphanTmp.exists())
+            assertFalse(closedTab.exists())
+            assertTrue(activeTab.exists())
+
+            val thermalPlan = com.example.core.DevicePowerTelemetry.evaluateMaintenancePlan(
+                power = com.example.core.DevicePowerSnapshot(
+                    batteryLevelPct = 60,
+                    isCharging = false,
+                    powerSaveMode = false,
+                    thermalStatus = 4,
+                    tempTenthsC = 460,
+                    freeStorageMb = 2000L
+                ),
+                pressureCode = "NORMAL",
+                cacheUsedBytes = 50L * 1024L * 1024L,
+                faviconDirBytes = 20L * 1024L * 1024L,
+                budgetMb = 64L,
+                isForeground = false
+            )
+            assertEquals("CRITICAL_THERMAL", thermalPlan.batteryProfile)
+            assertFalse(thermalPlan.runCacheEviction)
+            assertFalse(thermalPlan.runFilterSync)
+            assertTrue(thermalPlan.throttleBackgroundTimers)
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `shared http pool shares single connection pool and dispatcher and expires stale dns entries`() {
+        val c1 = com.example.core.SharedHttpPool.client(connectTimeoutSecs = 4L, readTimeoutSecs = 5L)
+        val c2 = com.example.core.SharedHttpPool.client(connectTimeoutSecs = 12L, readTimeoutSecs = 30L, followRedirects = false)
+        assertTrue(c1.connectionPool === c2.connectionPool)
+        assertTrue(c1.dispatcher === c2.dispatcher)
+
+        com.example.core.SharedHttpPool.clearDnsCache()
+        val key = com.example.core.SharedHttpPool.dnsCacheKey("https://dns.google/resolve", "https://sub.example.com/path")
+        assertEquals("https://dns.google/resolve|sub.example.com", key)
+
+        com.example.core.SharedHttpPool.putCachedDns(
+            cacheKey = key,
+            entry = com.example.core.SharedHttpPool.SharedDnsEntry(
+                addresses = emptyList(),
+                ipString = "1.2.3.4",
+                blocked = false,
+                expiresAtMs = 5_000L,
+                note = "OK"
+            ),
+            persistNative = false,
+            ttlSecs = 30L
+        )
+        assertEquals("1.2.3.4", com.example.core.SharedHttpPool.getCachedDns(key, 4_999L)?.ipString)
+        assertNull(com.example.core.SharedHttpPool.getCachedDns(key, 5_001L))
+        assertEquals(0, com.example.core.SharedHttpPool.dnsCacheSize())
+    }
+
+    @Test
+    fun `memory plan scales 3gb tier, trim levels, and filter flags bitmask accurately`() {
+        val now = 5_000_000L
+        val tabs = listOf(
+            TabItem(id = 1L, url = "https://active.com", lastActiveAt = now),
+            TabItem(id = 2L, url = "https://pinned.com", isPinned = true, lastActiveAt = now - 800_000L),
+            TabItem(id = 3L, url = "https://form.com", hasUnsavedForm = true, lastActiveAt = now - 800_000L),
+            TabItem(id = 4L, url = "https://bg1.com", lastActiveAt = now - 60_000L),
+            TabItem(id = 5L, url = "https://bg2.com", lastActiveAt = now - 200_000L),
+            TabItem(id = 6L, url = "https://bg3.com", lastActiveAt = now - 400_000L)
+        )
+
+        val elevated3Gb = MemorySaverManager.computeMemoryPlan(
+            tabs = tabs,
+            activeTabId = 1L,
+            mode = MemoryMode.BALANCED,
+            totalRamMb = 3072L,
+            availableRamMb = 400L,
+            isLowMemory = false,
+            heapUsedMb = 128L,
+            heapMaxMb = 256L,
+            trimLevel = 10, // TRIM_MEMORY_RUNNING_LOW
+            forceLowRam = false,
+            nowMs = now
+        )
+        assertEquals("3GB_TIER", elevated3Gb.deviceTier)
+        assertEquals(MemoryPressureLevel.ELEVATED, elevated3Gb.pressureLevel)
+        assertTrue(elevated3Gb.shouldTrimCaches)
+        assertTrue(elevated3Gb.shouldPauseTimers)
+        assertFalse(1L in elevated3Gb.suspendTabIds)
+        assertFalse(2L in elevated3Gb.suspendTabIds)
+        assertFalse(3L in elevated3Gb.suspendTabIds)
+        assertTrue(6L in elevated3Gb.suspendTabIds)
+
+        val settings = BrowserSettings(
+            adBlockEnabled = true,
+            antiTrackingEnabled = false,
+            fingerprintProtectionEnabled = true,
+            blockThirdPartyScripts = true
+        )
+        val mask = com.example.core.NativeBridge.buildFilterFlags(settings)
+        assertEquals(
+            com.example.core.NativeBridge.FLAG_AD_BLOCK or
+                com.example.core.NativeBridge.FLAG_FINGERPRINT or
+                com.example.core.NativeBridge.FLAG_STRICT_THIRD_PARTY,
+            mask
+        )
+    }
+
+    @Test
+    fun `storage and battery planner enforces low disk 4mb ceiling and file count limit`() {
+        val lowDiskPlan = com.example.core.DevicePowerTelemetry.evaluateMaintenancePlan(
+            power = com.example.core.DevicePowerSnapshot(
+                batteryLevelPct = 15,
+                isCharging = false,
+                powerSaveMode = true,
+                thermalStatus = 1,
+                tempTenthsC = 310,
+                freeStorageMb = 250L
+            ),
+            pressureCode = "MODERATE",
+            cacheUsedBytes = 32L * 1024L * 1024L,
+            faviconDirBytes = 5L * 1024L * 1024L,
+            budgetMb = 64L,
+            isForeground = true
+        )
+        assertEquals("POWER_SAVER", lowDiskPlan.batteryProfile)
+        assertEquals("LOW_DISK", lowDiskPlan.storageHealth)
+        assertEquals(4L * 1024L * 1024L, lowDiskPlan.faviconTargetBytes)
+        assertEquals(3L * 24L * 3600L, lowDiskPlan.tabStateMaxAgeSecs)
+        assertTrue(lowDiskPlan.runCacheEviction)
+        assertFalse(lowDiskPlan.runFilterSync)
+        assertTrue(lowDiskPlan.throttleBackgroundTimers)
+
+        val tempDir = java.nio.file.Files.createTempDirectory("raswave_maxfiles_test").toFile()
+        try {
+            val f1 = java.io.File(tempDir, "1.png").apply { writeBytes(ByteArray(64)); setLastModified(100_000L) }
+            val f2 = java.io.File(tempDir, "2.png").apply { writeBytes(ByteArray(64)); setLastModified(200_000L) }
+            val f3 = java.io.File(tempDir, "3.png").apply { writeBytes(ByteArray(64)); setLastModified(300_000L) }
+            val evicted = VisualCache.pruneFaviconDir(
+                dir = tempDir,
+                targetMaxBytes = 10_000L,
+                maxFiles = 2,
+                maxAgeSecs = 0L,
+                nowEpochSecs = 1_000L
+            )
+            assertEquals(1, evicted)
+            assertFalse(f1.exists())
+            assertTrue(f2.exists())
+            assertTrue(f3.exists())
+        } finally {
+            tempDir.deleteRecursively()
+        }
     }
 }

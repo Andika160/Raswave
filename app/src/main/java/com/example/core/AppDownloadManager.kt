@@ -20,14 +20,12 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
 import java.io.OutputStream
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.TimeUnit
 
 /**
  * Real OkHttp multi-download queue with pause/resume HTTP Range support,
@@ -40,10 +38,10 @@ class AppDownloadManager(
     private val scope: CoroutineScope,
     private val onDownloadCompleted: ((localPath: String, fileName: String, mimeType: String) -> Unit)? = null
 ) {
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .build()
+    private val client = SharedHttpPool.client(
+        connectTimeoutSecs = 12L,
+        readTimeoutSecs = 30L
+    )
 
     private val activeJobs = ConcurrentHashMap<Long, Job>()
     private val pausedFlags = ConcurrentHashMap<Long, Boolean>()

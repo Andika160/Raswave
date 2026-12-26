@@ -48,6 +48,8 @@ data class BrowserUiState(
     val extensions: List<BrowserExtension> = emptyList(),
     val isInstallingExtension: Boolean = false,
     val coldStartMs: Long = 0L,
+    val nativeHealthSummary: NativeBridge.NativeHealthSummary? = null,
+    val securityAuditSummary: NativeBridge.NativeSecurityAuditSummary? = null,
     val updateState: AppUpdateUiState = AppUpdateUiState()
 ) {
     val activeTab: TabItem
@@ -100,9 +102,21 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     val fullscreenView: StateFlow<View?> = _fullscreenView.asStateFlow()
     private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
     private var statsPersistJob: Job? = null
+    private var filteredFlushJob: Job? = null
     private var suggestJob: Job? = null
     private val sessionPersistScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var cachedCustomRules: List<String> = emptyList()
+    private val pendingFilteredCount = AtomicLong(0L)
+    @Volatile
+    private var isAppForeground: Boolean = true
+    @Volatile
+    private var lastPausedAtMs: Long = 0L
+    @Volatile
+    private var coldStartCompleted: Boolean = false
+    @Volatile
+    private var lastUpdateCheckEpochSecs: Long = 0L
+    @Volatile
+    private var lastMaintenanceMs: Long = 0L
 
     init {
         viewModelScope.launch {
@@ -110,8 +124,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             val stats = repository.loadStats()
             repository.ensureDefaultSubscriptions()
 
+            val rulesStartMs = System.currentTimeMillis()
             val baseRules = repository.loadBundledFilterRules()
             adBlockEngine.clearAllAndReload(baseRules, emptyList())
+            val rulesLoadMs = (System.currentTimeMillis() - rulesStartMs).coerceAtLeast(0L)
 
             var initialTabs = listOf(TabItem(id = tabIdSeq.incrementAndGet(), title = "New Tab"))
             var initialActiveId = initialTabs.first().id
@@ -128,21 +144,55 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             TabStateStore.pruneExcept(app, initialTabs.map { it.id }.toSet())
 
             val loadedExtensions = ExtensionEngine.loadAll(app)
+            DohWebTunnel.configure(settings)
             val elapsed = (System.currentTimeMillis() - coldStartTimestamp).coerceAtLeast(1L)
+            coldStartCompleted = true
+            NativeBridge.recordStartupMetric(elapsedMs = elapsed, rulesLoadMs = rulesLoadMs, isCold = true)
+
+            val initialMemory = MemorySaverManager.snapshot(app, initialTabs)
             _uiState.update {
                 it.copy(
                     tabs = initialTabs,
                     activeTabId = initialActiveId,
                     settings = settings,
                     stats = stats.copy(loadedRuleCount = adBlockEngine.loadedRuleCount),
-                    deviceMemory = MemorySaverManager.snapshot(app, initialTabs),
+                    deviceMemory = initialMemory,
                     extensions = loadedExtensions,
                     coldStartMs = elapsed
                 )
             }
 
-            // Always check GitHub latest release silently on startup; ignore errors without crashing
+            // Defer background GitHub update check when active tab is loading, during cold paint, or on critical battery/thermal
             launch {
+                val nowSecs = System.currentTimeMillis() / 1000L
+                val isPageLoading = _uiState.value.tabs.any { it.isLoading }
+                val power = withContext(Dispatchers.IO) { DevicePowerTelemetry.read(app) }
+                val idlePrecheck = DevicePowerTelemetry.evaluateMaintenancePlan(
+                    power = power,
+                    pressureCode = if (initialMemory.isLowMemory) "CRITICAL" else "NORMAL",
+                    cacheUsedBytes = (initialMemory.webViewCacheMb * 1024.0 * 1024.0).toLong(),
+                    faviconDirBytes = withContext(Dispatchers.IO) { VisualCache.faviconDiskBytes(app) },
+                    budgetMb = settings.memoryMode.autoClearCacheMb,
+                    isForeground = isAppForeground
+                )
+                if (!idlePrecheck.runFilterSync) return@launch
+
+                val schedule = NativeBridge.evaluateTaskSchedule(
+                    taskId = "github_update",
+                    priority = 2,
+                    isForeground = isAppForeground,
+                    isPageLoading = isPageLoading,
+                    pressureLevelCode = if (initialMemory.isLowMemory) "CRITICAL" else "NORMAL",
+                    nowEpochSecs = nowSecs,
+                    lastRunEpochSecs = lastUpdateCheckEpochSecs,
+                    minIntervalSecs = 1800L
+                )
+                when (schedule?.action) {
+                    NativeBridge.TaskAction.SKIP -> return@launch
+                    NativeBridge.TaskAction.DEFER -> delay(schedule.deferMs.coerceIn(1000L, 6000L))
+                    else -> delay(1200L)
+                }
+                lastUpdateCheckEpochSecs = System.currentTimeMillis() / 1000L
                 val check = AppUpdater.checkGithubLatestRelease(com.example.BuildConfig.VERSION_CODE)
                 if (check is GithubReleaseCheckResult.UpdateAvailable) {
                     _uiState.update { st ->
@@ -210,7 +260,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 shieldSheetVisible = false
             )
         }
-        if (route == ScreenRoute.MEMORY || route == ScreenRoute.PRIVACY) {
+        if (route == ScreenRoute.MEMORY || route == ScreenRoute.PRIVACY || route == ScreenRoute.ABOUT) {
             refreshMemorySnapshot()
         }
     }
@@ -256,9 +306,18 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             return
         }
         val engine = settings.searchEngine
+        val dohEnabled = settings.dohEnabled
+        val dohProvider = settings.dohProvider
+        val customDohEndpoint = settings.customDohEndpoint
         suggestJob = viewModelScope.launch {
             delay(220L)
-            val hints = SearchSuggestionClient.fetch(trimmed, engine)
+            val hints = SearchSuggestionClient.fetch(
+                query = trimmed,
+                engine = engine,
+                dohEnabled = dohEnabled,
+                dohProvider = dohProvider,
+                customDohEndpoint = customDohEndpoint
+            )
             _uiState.update { it.copy(searchHints = hints) }
         }
     }
@@ -386,6 +445,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val restored = target.copy(isSuspended = false, lastActiveAt = System.currentTimeMillis())
         replaceTab(restored)
         _uiState.update { it.copy(activeTabId = tabId, currentRoute = ScreenRoute.BROWSER) }
+        webViewPool.syncActiveWebView(tabId)
         enforceMemoryPolicy()
     }
 
@@ -1126,6 +1186,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun updateSettings(transform: (BrowserSettings) -> BrowserSettings) {
         val next = transform(_uiState.value.settings)
+        DohWebTunnel.configure(next)
         _uiState.update { it.copy(settings = next) }
         _uiState.value.tabs.forEach { tab ->
             webViewPool.getExisting(tab.id)?.let { webViewPool.applySettings(it, tab, next) }
@@ -1260,7 +1321,15 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun refreshMemorySnapshot() {
-        _uiState.update { it.copy(deviceMemory = MemorySaverManager.snapshot(app, it.tabs)) }
+        val health = NativeBridge.getNativeHealthSummary()
+        val audit = NativeBridge.getSecurityAuditSummary()
+        _uiState.update {
+            it.copy(
+                deviceMemory = MemorySaverManager.snapshot(app, it.tabs),
+                nativeHealthSummary = health,
+                securityAuditSummary = audit
+            )
+        }
     }
 
     fun clearDnsCache() {
@@ -1287,24 +1356,115 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun clearFinishedDownloads() = viewModelScope.launch { repository.clearFinishedDownloads() }
 
-    private fun enforceMemoryPolicy() {
+    fun onTrimMemory(level: Int) {
+        enforceMemoryPolicy(trimLevel = level)
+    }
+
+    fun onAppPaused() {
+        isAppForeground = false
+        lastPausedAtMs = System.currentTimeMillis()
+        flushPendingFilteredCount()
+        webViewPool.setAppForeground(isForeground = false, activeTabId = _uiState.value.activeTabId)
+        runIdleStorageAndBatteryMaintenance(isForeground = false)
+    }
+
+    fun onAppResumed() {
+        val now = System.currentTimeMillis()
+        isAppForeground = true
+        webViewPool.setAppForeground(isForeground = true, activeTabId = _uiState.value.activeTabId)
+        if (coldStartCompleted && lastPausedAtMs > 0L) {
+            val resumeDelta = (now - lastPausedAtMs).coerceIn(1L, 10_000L)
+            NativeBridge.recordStartupMetric(elapsedMs = resumeDelta, rulesLoadMs = 0L, isCold = false)
+            lastPausedAtMs = 0L
+        }
+    }
+
+    private fun runIdleStorageAndBatteryMaintenance(isForeground: Boolean) {
+        val nowMs = System.currentTimeMillis()
+        if (nowMs - lastMaintenanceMs < 5 * 60 * 1000L) return
+        lastMaintenanceMs = nowMs
+
+        val stateSnapshot = _uiState.value
+        val activeIds = stateSnapshot.tabs.map { it.id }.toSet()
+        val budgetMb = stateSnapshot.settings.memoryMode.autoClearCacheMb
+        val pressureCode = if (stateSnapshot.deviceMemory.isLowMemory) "CRITICAL" else "NORMAL"
+        val cacheUsedBytes = (stateSnapshot.deviceMemory.webViewCacheMb * 1024.0 * 1024.0).toLong()
+
+        sessionPersistScope.launch {
+            val power = DevicePowerTelemetry.read(app)
+            val faviconBytes = VisualCache.faviconDiskBytes(app)
+            val plan = DevicePowerTelemetry.evaluateMaintenancePlan(
+                power = power,
+                pressureCode = pressureCode,
+                cacheUsedBytes = cacheUsedBytes,
+                faviconDirBytes = faviconBytes,
+                budgetMb = budgetMb,
+                isForeground = isForeground
+            )
+
+            var evictedFavicons = 0
+            if (plan.runCacheEviction) {
+                evictedFavicons = VisualCache.pruneFaviconDiskCache(
+                    context = app,
+                    targetMaxBytes = plan.faviconTargetBytes,
+                    maxFiles = if (plan.storageHealth == "LOW_DISK") 120 else 250
+                )
+            }
+            var removedTempOrExpired = 0
+            if (plan.runTempCleanup) {
+                removedTempOrExpired = TabStateStore.cleanupOrphanTempAndExpired(
+                    context = app,
+                    activeTabIds = activeIds,
+                    maxAgeSecs = plan.tabStateMaxAgeSecs,
+                    nowMs = nowMs
+                )
+            }
+            if (plan.throttleBackgroundTimers) {
+                withContext(Dispatchers.Main) {
+                    webViewPool.pauseInactiveWebViews(_uiState.value.activeTabId)
+                }
+            }
+            if (evictedFavicons > 0 || removedTempOrExpired > 0 || plan.batteryProfile != "NORMAL") {
+                NativeBridge.recordDiagnosticEvent(
+                    category = "STORAGE",
+                    message = "profile=${plan.batteryProfile} storage=${plan.storageHealth} evicted=$evictedFavicons cleaned=$removedTempOrExpired"
+                )
+            }
+        }
+    }
+
+    fun enforceMemoryPolicy(trimLevel: Int = 0) {
         val state = _uiState.value
-        val mem = MemorySaverManager.snapshot(app, state.tabs)
-        val forceLow = state.settings.lowRamMode || mem.isLowMemory
-        val toSuspend = MemorySaverManager.selectTabsToSuspend(
+        val forceLow = state.settings.lowRamMode
+        val (mem, plan) = MemorySaverManager.computeMemoryPlan(
+            context = app,
             tabs = state.tabs,
             activeTabId = state.activeTabId,
             mode = state.settings.memoryMode,
-            forceLowRam = forceLow
+            forceLowRam = forceLow,
+            trimLevel = trimLevel
         )
-        toSuspend.forEach { tabId ->
+        val suspendSet = plan.suspendTabIds.toSet()
+        suspendSet.forEach { tabId ->
             webViewPool.saveLiveTabState(tabId)
             webViewPool.suspendTab(tabId)
-            _uiState.update { st ->
-                st.copy(tabs = st.tabs.map { if (it.id == tabId) it.copy(isSuspended = true, isLoading = false) else it })
-            }
         }
-        _uiState.update { it.copy(deviceMemory = mem) }
+        if (plan.shouldPauseTimers) {
+            webViewPool.pauseInactiveWebViews(state.activeTabId)
+        }
+        if (plan.shouldTrimCaches) {
+            VisualCache.clearThumbnails()
+            VisualCache.trimMemoryCaches(plan.maxThumbnails, plan.maxFavicons)
+            NativeBridge.recordDiagnosticEvent("MEMORY", "trim=${plan.pressureLevel.code} tier=${plan.deviceTier}")
+        } else {
+            VisualCache.trimMemoryCaches(plan.maxThumbnails, plan.maxFavicons)
+        }
+        _uiState.update { st ->
+            val updatedTabs = if (suspendSet.isEmpty()) st.tabs else {
+                st.tabs.map { if (it.id in suspendSet) it.copy(isSuspended = true, isLoading = false) else it }
+            }
+            st.copy(tabs = updatedTabs, deviceMemory = mem)
+        }
     }
 
     private fun replaceTab(updated: TabItem) {
@@ -1314,6 +1474,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun saveSessionOnBackground() {
+        flushPendingFilteredCount()
         val st = _uiState.value
         val liveSnapshots = webViewPool.saveAllLiveStates(st.tabs)
         val mergedTabs = if (liveSnapshots.isEmpty()) st.tabs else {
@@ -1355,6 +1516,29 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private fun flushPendingFilteredCount() {
+        val delta = pendingFilteredCount.getAndSet(0L)
+        if (delta <= 0L) return
+        _uiState.update { st ->
+            st.copy(stats = st.stats.copy(totalRequestsFiltered = st.stats.totalRequestsFiltered + delta))
+        }
+    }
+
+    @Synchronized
+    private fun scheduleFilteredFlush() {
+        if (filteredFlushJob?.isActive == true) return
+        val loadingCount = _uiState.value.tabs.count { it.isLoading }
+        val flushMs = NativeBridge.getPerformanceSnapshot(
+            isForeground = isAppForeground,
+            activeLoadingTabs = loadingCount,
+            pressureLevelCode = if (_uiState.value.deviceMemory.isLowMemory) "CRITICAL" else "NORMAL"
+        )?.statsFlushIntervalMs ?: 350L
+        filteredFlushJob = viewModelScope.launch {
+            delay(flushMs.coerceIn(200L, 1500L))
+            flushPendingFilteredCount()
+        }
+    }
+
     private fun showToast(msg: String) {
         _uiState.update { it.copy(statusMessage = msg) }
     }
@@ -1379,6 +1563,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     override fun onPageFinished(tabId: Long, url: String, title: String, canBack: Boolean, canForward: Boolean) {
+        val filteredDelta = pendingFilteredCount.getAndSet(0L)
         _uiState.update { st ->
             st.copy(
                 tabs = st.tabs.map {
@@ -1391,7 +1576,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                         canGoForward = canForward,
                         isHttps = url.startsWith("https://", true)
                     ) else it
-                }
+                },
+                stats = if (filteredDelta > 0L) {
+                    st.stats.copy(totalRequestsFiltered = st.stats.totalRequestsFiltered + filteredDelta)
+                } else st.stats
             )
         }
         persistNormalTabs()
@@ -1435,12 +1623,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     override fun onRequestFiltered(tabId: Long) {
-        _uiState.update { st ->
-            st.copy(stats = st.stats.copy(totalRequestsFiltered = st.stats.totalRequestsFiltered + 1))
-        }
+        pendingFilteredCount.incrementAndGet()
+        scheduleFilteredFlush()
     }
 
     override fun onDataSaved(tabId: Long, estimatedBytes: Long) {
+        val filteredDelta = pendingFilteredCount.getAndSet(0L)
         _uiState.update { st ->
             val updatedTabs = st.tabs.map {
                 if (it.id == tabId) {
@@ -1451,6 +1639,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             st.copy(
                 tabs = updatedTabs,
                 stats = s.copy(
+                    totalRequestsFiltered = s.totalRequestsFiltered + filteredDelta,
                     dataSaverRequestsSaved = s.dataSaverRequestsSaved + 1,
                     dataSaverEstimatedBytesSaved = s.dataSaverEstimatedBytesSaved + estimatedBytes,
                     totalEstimatedBytesSaved = s.totalEstimatedBytesSaved + estimatedBytes
@@ -1465,6 +1654,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             decision.category == FilterCategory.MALVERTISING ||
             decision.category == FilterCategory.MINER ||
             decision.category == FilterCategory.CUSTOM
+        val filteredDelta = pendingFilteredCount.getAndSet(0L)
 
         _uiState.update { st ->
             val updatedTabs = st.tabs.map {
@@ -1479,6 +1669,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             }
             val s = st.stats
             val nextStats = s.copy(
+                totalRequestsFiltered = s.totalRequestsFiltered + filteredDelta,
                 totalAdsBlocked = s.totalAdsBlocked + if (decision.category == FilterCategory.AD || decision.category == FilterCategory.CUSTOM) 1 else 0,
                 totalTrackersBlocked = s.totalTrackersBlocked + if (decision.category == FilterCategory.TRACKER || decision.category == FilterCategory.THIRD_PARTY) 1 else 0,
                 totalAnalyticsBlocked = s.totalAnalyticsBlocked + if (decision.category == FilterCategory.ANALYTICS) 1 else 0,
@@ -1527,8 +1718,18 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             showToast("Unsupported download link")
             return
         }
+        val suggested = downloadManager.guessFileName(url, contentDisposition, mimeType)
+        val risk = NativeBridge.analyzeDownloadRisk(url, suggested, mimeType.orEmpty())
+        if (risk != null && (risk.riskLevel == "CRITICAL" || risk.riskLevel == "HIGH")) {
+            NativeBridge.recordSecurityEvent(
+                "DOWNLOAD",
+                "risk=${risk.riskLevel} host=${UrlSanitizer.extractHost(url)} reason=${risk.reason}"
+            )
+            if (risk.riskLevel == "CRITICAL") {
+                showToast("Warning: unencrypted or risky file (${risk.reason})")
+            }
+        }
         if (_uiState.value.settings.askWhereToDownload) {
-            val suggested = downloadManager.guessFileName(url, contentDisposition, mimeType)
             _uiState.update {
                 it.copy(
                     pendingDownload = PendingDownloadPrompt(
@@ -1578,6 +1779,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         _uiState.value.tabs.firstOrNull { it.id == tabId }?.isPrivate ?: false
 
     override fun onRenderProcessGone(tabId: Long, didCrash: Boolean) {
+        NativeBridge.recordDiagnosticEvent("CRASH", "webview_renderer didCrash=$didCrash")
         _uiState.update { st ->
             st.copy(
                 tabs = st.tabs.map {
@@ -1630,6 +1832,44 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     override fun getEnabledExtensions(): List<BrowserExtension> =
         _uiState.value.extensions.filter { it.enabled }
+
+    override fun onSwitchSearchEngineAndSearch(
+        tabId: Long,
+        engine: SearchEngine,
+        query: String,
+        setAsDefault: Boolean
+    ) {
+        val cleanQuery = query.trim()
+        if (cleanQuery.isBlank()) return
+        viewModelScope.launch(Dispatchers.Main.immediate) {
+            if (setAsDefault) {
+                updateSettings { it.copy(searchEngine = engine) }
+                val isIndo = _uiState.value.settings.language == AppLanguage.INDONESIAN
+                showToast(
+                    if (isIndo) "Mesin pencari diubah ke ${engine.label}"
+                    else "Default search engine set to ${engine.label}"
+                )
+            }
+            val encoded = runCatching { java.net.URLEncoder.encode(cleanQuery, "UTF-8") }.getOrNull() ?: return@launch
+            val searchUrl = engine.searchUrlTemplate.replace("%s", encoded)
+            val targetTab = _uiState.value.tabs.firstOrNull { it.id == tabId } ?: _uiState.value.activeTab
+            val host = UrlSanitizer.extractHost(searchUrl)
+            val updated = targetTab.copy(
+                url = searchUrl,
+                title = host.ifBlank { searchUrl },
+                isSuspended = false,
+                isLoading = true,
+                loadProgress = 10,
+                lastActiveAt = System.currentTimeMillis(),
+                isHttps = searchUrl.startsWith("https://", true),
+                hasTlsError = false,
+                isReaderMode = false
+            )
+            replaceTab(updated)
+            webViewPool.loadUrl(updated, searchUrl)
+            persistNormalTabs()
+        }
+    }
 
     override fun onCleared() {
         super.onCleared()

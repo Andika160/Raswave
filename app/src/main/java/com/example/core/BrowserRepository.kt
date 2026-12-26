@@ -4,19 +4,17 @@ import android.content.Context
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
-import java.util.concurrent.TimeUnit
 
 class BrowserRepository(
     private val context: Context,
     private val db: BrowserDatabase
 ) {
-    private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
-        .build()
+    private val httpClient = SharedHttpPool.client(
+        connectTimeoutSecs = 10L,
+        readTimeoutSecs = 15L
+    )
 
     val bookmarks: Flow<List<BookmarkEntity>> = db.bookmarkDao().observeAll()
     val bookmarkFolders: Flow<List<String>> = db.bookmarkDao().observeFolders()

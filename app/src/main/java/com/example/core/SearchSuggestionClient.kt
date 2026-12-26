@@ -2,10 +2,8 @@ package com.example.core
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.net.URLEncoder
-import java.util.concurrent.TimeUnit
 
 /**
  * Lightweight, privacy-respecting search autocomplete client matching the active SearchEngine.
@@ -13,26 +11,39 @@ import java.util.concurrent.TimeUnit
  */
 object SearchSuggestionClient {
 
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(4, TimeUnit.SECONDS)
-        .readTimeout(4, TimeUnit.SECONDS)
-        .build()
+    private val client by lazy {
+        SharedHttpPool.client(
+            connectTimeoutSecs = 4L,
+            readTimeoutSecs = 4L
+        )
+    }
 
     private val QuotedPhraseRegex = Regex(""""phrase"\s*:\s*"((?:\\.|[^"\\])*)"""")
     private val QuotedStringRegex = Regex(""""((?:\\.|[^"\\])*)"""")
 
-    suspend fun fetch(query: String, engine: SearchEngine): List<String> = withContext(Dispatchers.IO) {
+    suspend fun fetch(
+        query: String,
+        engine: SearchEngine,
+        dohEnabled: Boolean = true,
+        dohProvider: DohProvider = DohProvider.CLOUDFLARE_SECURITY,
+        customDohEndpoint: String = ""
+    ): List<String> = withContext(Dispatchers.IO) {
         val clean = query.trim()
         if (clean.length < 2) return@withContext emptyList()
         val encoded = runCatching { URLEncoder.encode(clean, "UTF-8") }.getOrNull() ?: return@withContext emptyList()
         val url = endpointFor(engine, encoded)
+        val activeClient = if (dohEnabled) {
+            DohWebTunnel.clientForSuggestions(dohEnabled, dohProvider, customDohEndpoint)
+        } else {
+            client
+        }
         runCatching {
             val req = Request.Builder()
                 .url(url)
                 .header("Accept", "application/json")
                 .header("User-Agent", "RaswaveBrowser/1.0")
                 .build()
-            client.newCall(req).execute().use { res ->
+            activeClient.newCall(req).execute().use { res ->
                 if (!res.isSuccessful) return@withContext emptyList()
                 val body = res.body?.string().orEmpty()
                 parseSuggestions(body, clean)

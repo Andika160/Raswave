@@ -9,11 +9,9 @@ import android.provider.Settings
 import com.example.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
-import java.util.concurrent.TimeUnit
 
 /**
  * GitHub Releases updater for Raswave (`Andika160/Raswave`).
@@ -25,11 +23,11 @@ object AppUpdater {
     const val GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/Andika160/Raswave/releases/latest"
 
     private val httpClient by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
-            .followRedirects(true)
-            .build()
+        SharedHttpPool.client(
+            connectTimeoutSecs = 10L,
+            readTimeoutSecs = 30L,
+            followRedirects = true
+        )
     }
 
     fun parseTagToVersionCode(tagName: String): Int {

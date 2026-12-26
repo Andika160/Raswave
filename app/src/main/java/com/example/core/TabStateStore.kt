@@ -114,18 +114,56 @@ object TabStateStore {
     fun pruneExcept(context: Context, activeTabIds: Set<Long>) {
         val appCtx = context.applicationContext
         ioExecutor.execute {
-            runCatching {
-                stateDir(appCtx).listFiles()?.forEach { file ->
-                    val name = file.name
-                    if (name.startsWith("tab_") && name.endsWith(".state")) {
+            cleanupOrphanTempAndExpiredInDir(
+                dir = stateDir(appCtx),
+                activeTabIds = activeTabIds,
+                maxAgeSecs = 14L * 24L * 3600L,
+                nowMs = System.currentTimeMillis()
+            )
+        }
+    }
+
+    fun cleanupOrphanTempAndExpired(
+        context: Context,
+        activeTabIds: Set<Long>,
+        maxAgeSecs: Long = 14L * 24L * 3600L,
+        nowMs: Long = System.currentTimeMillis()
+    ): Int = cleanupOrphanTempAndExpiredInDir(
+        dir = stateDir(context),
+        activeTabIds = activeTabIds,
+        maxAgeSecs = maxAgeSecs,
+        nowMs = nowMs
+    )
+
+    internal fun cleanupOrphanTempAndExpiredInDir(
+        dir: File,
+        activeTabIds: Set<Long>,
+        maxAgeSecs: Long,
+        nowMs: Long
+    ): Int {
+        if (!dir.exists() || !dir.isDirectory) return 0
+        var removed = 0
+        val maxAgeMs = maxAgeSecs.coerceAtLeast(60L) * 1000L
+        runCatching {
+            dir.listFiles()?.forEach { file ->
+                val name = file.name
+                val ageMs = (nowMs - file.lastModified()).coerceAtLeast(0L)
+                when {
+                    name.endsWith(".tmp") && ageMs >= 60_000L -> {
+                        if (file.delete()) removed++
+                    }
+                    name.startsWith("tab_") && name.endsWith(".state") -> {
                         val id = name.removePrefix("tab_").removeSuffix(".state").toLongOrNull()
-                        if (id == null || id !in activeTabIds) {
-                            file.delete()
+                        val isOrphan = id == null || id !in activeTabIds
+                        val isExpired = ageMs >= maxAgeMs
+                        if (isOrphan || isExpired) {
+                            if (file.delete()) removed++
                         }
                     }
                 }
             }
         }
+        return removed
     }
 
     internal fun marshalBundle(bundle: Bundle): ByteArray? {

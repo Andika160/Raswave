@@ -419,14 +419,24 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        viewModel.onAppResumed()
+    }
+
     override fun onPause() {
-        viewModel.saveSessionOnBackground()
+        viewModel.onAppPaused()
         super.onPause()
     }
 
     override fun onStop() {
         viewModel.saveSessionOnBackground()
         super.onStop()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        viewModel.onTrimMemory(level)
     }
 
     override fun onNewIntent(intent: Intent) {

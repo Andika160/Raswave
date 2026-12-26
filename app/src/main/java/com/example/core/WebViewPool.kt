@@ -2,6 +2,7 @@ package com.example.core
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.MutableContextWrapper
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
@@ -10,10 +11,14 @@ import android.os.Build
 import android.os.Message
 import android.view.MotionEvent
 import android.view.View
+import android.content.res.Configuration
 import android.webkit.CookieManager
+import android.webkit.GeolocationPermissions
+import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -45,6 +50,12 @@ interface WebViewCallbacks {
     fun onRenderProcessGone(tabId: Long, didCrash: Boolean)
     fun onOpenUrlInNewTab(sourceTabId: Long, url: String)
     fun getEnabledExtensions(): List<BrowserExtension>
+    fun onSwitchSearchEngineAndSearch(
+        tabId: Long,
+        engine: SearchEngine,
+        query: String,
+        setAsDefault: Boolean
+    )
 }
 
 /**
@@ -59,12 +70,15 @@ class WebViewPool(
     private val callbacks: WebViewCallbacks
 ) {
     private val pool = ConcurrentHashMap<Long, WebView>()
+    private val contextWrappers = ConcurrentHashMap<Long, MutableContextWrapper>()
     private val currentPageHosts = ConcurrentHashMap<Long, String>()
     private val pendingRestoreUseSavedState = ConcurrentHashMap<Long, Boolean>()
     private val pendingScrollRestore = ConcurrentHashMap<Long, Pair<Int, Int>>()
     private val continueCacheModeOverride = ConcurrentHashMap<Long, Boolean>()
     private val tabPageReady = ConcurrentHashMap<Long, Boolean>()
     private val lastInteractionAt = ConcurrentHashMap<Long, Long>()
+    private val retriedWithTunnel = ConcurrentHashMap<Long, String>()
+    private val recoveryShownForTabUrl = ConcurrentHashMap<Long, String>()
     private var mobileUserAgent: String? = null
     private val desktopUserAgent: String =
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -83,13 +97,74 @@ class WebViewPool(
 
     fun activeCount(): Int = pool.size
 
+    fun attachHostContext(tabId: Long, hostContext: Context) {
+        contextWrappers[tabId]?.let { wrapper ->
+            if (wrapper.baseContext !== hostContext) {
+                wrapper.baseContext = hostContext
+            }
+        }
+    }
+
+    fun detachHostContext(tabId: Long) {
+        contextWrappers[tabId]?.let { wrapper ->
+            val appCtx = context.applicationContext
+            if (wrapper.baseContext !== appCtx) {
+                wrapper.baseContext = appCtx
+            }
+        }
+    }
+
+    fun syncActiveWebView(activeTabId: Long) {
+        pool.forEach { (id, wv) ->
+            runCatching {
+                if (id == activeTabId) {
+                    wv.onResume()
+                } else {
+                    wv.onPause()
+                }
+            }
+        }
+    }
+
+    fun pauseInactiveWebViews(activeTabId: Long) {
+        pool.forEach { (id, wv) ->
+            if (id != activeTabId) {
+                runCatching { wv.onPause() }
+            }
+        }
+    }
+
+    fun setAppForeground(isForeground: Boolean, activeTabId: Long) {
+        pool.forEach { (id, wv) ->
+            runCatching {
+                if (isForeground && id == activeTabId) {
+                    wv.onResume()
+                    wv.resumeTimers()
+                } else {
+                    wv.onPause()
+                }
+            }
+        }
+        if (!isForeground) {
+            pool.values.firstOrNull()?.let { runCatching { it.pauseTimers() } }
+        }
+    }
+
     fun getOrCreate(tab: TabItem, hostContext: Context = context): WebView {
         pool[tab.id]?.let { existing ->
+            attachHostContext(tab.id, hostContext)
             applySettings(existing, tab, callbacks.getCurrentSettings())
             return existing
         }
 
-        val wv = WebView(hostContext).apply {
+        val wrapper = MutableContextWrapper(context.applicationContext).apply {
+            if (hostContext !== context.applicationContext) {
+                baseContext = hostContext
+            }
+        }
+        contextWrappers[tab.id] = wrapper
+
+        val wv = WebView(wrapper).apply {
             layoutParams = android.view.ViewGroup.LayoutParams(
                 android.view.ViewGroup.LayoutParams.MATCH_PARENT,
                 android.view.ViewGroup.LayoutParams.MATCH_PARENT
@@ -177,17 +252,69 @@ class WebViewPool(
                 request: WebResourceRequest?
             ): WebResourceResponse? {
                 val reqUrl = request?.url?.toString() ?: return null
-                if (request.isForMainFrame) return null
-
                 val settings = callbacks.getCurrentSettings()
+                val reqHost = UrlSanitizer.extractHost(reqUrl)
+                val isHttpGetOrHead = (reqUrl.startsWith("https://", true) || reqUrl.startsWith("http://", true)) &&
+                    (request.method.equals("GET", ignoreCase = true) || request.method.equals("HEAD", ignoreCase = true))
+
+                if (request.isForMainFrame) {
+                    if (isHttpGetOrHead &&
+                        !adBlockEngine.isKnownThreatDomain(reqHost) &&
+                        DohWebTunnel.shouldTunnelHost(reqHost, settings.dohEnabled)
+                    ) {
+                        when (val result = DohWebTunnel.fetchForWebView(request, settings, callbacks.isTabPrivate(tabId))) {
+                            is TunnelFetchResult.Success -> {
+                                recoveryShownForTabUrl.remove(tabId)
+                                return result.response
+                            }
+                            is TunnelFetchResult.Failure -> {
+                                recoveryShownForTabUrl[tabId] = reqUrl
+                                return DohWebTunnel.buildRecoveryWebResponse(
+                                    failedUrl = reqUrl,
+                                    host = reqHost,
+                                    errorDetail = result.reason,
+                                    isIndonesian = settings.language == AppLanguage.INDONESIAN,
+                                    isDarkTheme = isDarkThemeActive(settings)
+                                )
+                            }
+                        }
+                    }
+                    return null
+                }
+
                 // Never call view.url / WebView methods here — runs on Chromium background thread.
                 val pageHost = currentPageHosts[tabId]
                     ?: request.requestHeaders?.get("Referer")?.let { UrlSanitizer.extractHost(it) }
                     ?: ""
                 val siteOverride = callbacks.onSiteSettingsLookup(pageHost)
+                val shieldsActive = siteOverride?.shieldsEnabled != false
 
-                if (siteOverride?.shieldsEnabled != false) {
+                if (shieldsActive) {
                     callbacks.onRequestFiltered(tabId)
+                }
+
+                if (NativeBridge.isRustNativeLoaded && !adBlockEngine.isWhitelisted(pageHost)) {
+                    val flagsMask = NativeBridge.buildFilterFlags(settings)
+                    val batch = NativeBridge.evaluateSubresourceBatch(
+                        url = reqUrl,
+                        pageHost = pageHost,
+                        shieldsEnabled = shieldsActive,
+                        flagsMask = flagsMask,
+                        dataSaverEnabled = settings.dataSaverEnabled,
+                        blockImages = settings.dataSaverEnabled && settings.dataSaverBlockImages
+                    )
+                    when (batch) {
+                        is NativeBridge.SubresourceBatchResult.BlockedByShield -> {
+                            callbacks.onRequestBlocked(tabId, batch.decision)
+                            return emptyBlockedResponse
+                        }
+                        is NativeBridge.SubresourceBatchResult.BlockedByDataSaver -> {
+                            callbacks.onDataSaved(tabId, batch.savedBytes)
+                            return emptyBlockedResponse
+                        }
+                        null -> Unit
+                    }
+                } else if (shieldsActive) {
                     val decision = adBlockEngine.evaluate(reqUrl, pageHost, settings)
                     if (decision.blocked) {
                         callbacks.onRequestBlocked(tabId, decision)
@@ -210,6 +337,13 @@ class WebViewPool(
                         return emptyBlockedResponse
                     }
                 }
+
+                if (isHttpGetOrHead && DohWebTunnel.shouldTunnelHost(reqHost, settings.dohEnabled)) {
+                    val result = DohWebTunnel.fetchForWebView(request, settings, callbacks.isTabPrivate(tabId))
+                    if (result is TunnelFetchResult.Success) {
+                        return result.response
+                    }
+                }
                 return null
             }
 
@@ -218,6 +352,30 @@ class WebViewPool(
                 request: WebResourceRequest?
             ): Boolean {
                 val rawUrl = request?.url?.toString() ?: return false
+                when (val action = DohWebTunnel.parseRecoveryAction(rawUrl)) {
+                    is RecoveryAction.Retry -> {
+                        val host = UrlSanitizer.extractHost(action.url)
+                        DohWebTunnel.clearCooldown(host)
+                        DohWebTunnel.markForceTunnel(host)
+                        retriedWithTunnel.remove(tabId)
+                        recoveryShownForTabUrl.remove(tabId)
+                        val headers = buildPrivacyHeaders(callbacks.getCurrentSettings())
+                        view?.post { view.loadUrl(action.url, headers) }
+                        return true
+                    }
+                    is RecoveryAction.SwitchAndSearch -> {
+                        retriedWithTunnel.remove(tabId)
+                        recoveryShownForTabUrl.remove(tabId)
+                        callbacks.onSwitchSearchEngineAndSearch(
+                            tabId = tabId,
+                            engine = action.engine,
+                            query = action.query,
+                            setAsDefault = action.setAsDefault
+                        )
+                        return true
+                    }
+                    null -> if (rawUrl.startsWith("raswave-action://", ignoreCase = true)) return true
+                }
                 if (!UrlSanitizer.isSafeExternalScheme(rawUrl)) {
                     tryLaunchExternalApp(view?.context ?: context, rawUrl, view)
                     return true
@@ -227,6 +385,7 @@ class WebViewPool(
                 val host = UrlSanitizer.extractHost(rawUrl)
 
                 if (adBlockEngine.isKnownThreatDomain(host)) {
+                    NativeBridge.recordSecurityEvent("THREAT", "host=$host")
                     callbacks.onSecurityWarning(
                         SecurityWarningState(
                             url = rawUrl,
@@ -310,6 +469,9 @@ class WebViewPool(
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 if (!pool.containsKey(tabId)) return
                 val u = url.orEmpty()
+                if (recoveryShownForTabUrl[tabId] != u) {
+                    recoveryShownForTabUrl.remove(tabId)
+                }
                 if (u.isNotBlank() && !u.startsWith("about:")) {
                     currentPageHosts[tabId] = UrlSanitizer.extractHost(u)
                 }
@@ -397,10 +559,55 @@ class WebViewPool(
                 if (view != null && u.startsWith("http") && callbacks.getCurrentSettings().javascriptEnabled) {
                     injectMatchingExtensions(view, u, ExtensionRunAt.DOCUMENT_END)
                 }
-                if (!callbacks.isTabPrivate(tabId) && u.startsWith("http")) {
+                val isRecoveryPage = recoveryShownForTabUrl[tabId] == u
+                if (!isRecoveryPage && !callbacks.isTabPrivate(tabId) && u.startsWith("http")) {
                     callbacks.onRecordHistory(title, u)
                     if (view != null) {
                         TabStateStore.saveFromWebView(context, tabId, view)
+                    }
+                }
+            }
+
+            override fun onReceivedError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                error: WebResourceError?
+            ) {
+                if (!pool.containsKey(tabId)) return
+                if (request?.isForMainFrame != true) return
+                val failedUrl = request.url?.toString().orEmpty()
+                if (!UrlSanitizer.isSafeWebUrl(failedUrl)) return
+
+                val errorCode = error?.errorCode ?: 0
+                val errorDesc = error?.description?.toString().orEmpty()
+                NativeBridge.recordNetworkSample(0L, false, errorCode, errorDesc)
+                if (!DohWebTunnel.isNetworkOrBlockError(errorCode, errorDesc)) return
+
+                val host = UrlSanitizer.extractHost(failedUrl)
+                val settings = callbacks.getCurrentSettings()
+                if (settings.dohEnabled &&
+                    host.isNotBlank() &&
+                    !DohWebTunnel.isInCooldown(host) &&
+                    retriedWithTunnel[tabId] != failedUrl
+                ) {
+                    DohWebTunnel.markForceTunnel(host)
+                    retriedWithTunnel[tabId] = failedUrl
+                    val headers = buildPrivacyHeaders(settings)
+                    view?.post { view.loadUrl(failedUrl, headers) }
+                    return
+                }
+
+                if (recoveryShownForTabUrl[tabId] != failedUrl) {
+                    recoveryShownForTabUrl[tabId] = failedUrl
+                    val html = DohWebTunnel.buildRecoveryHtml(
+                        failedUrl = failedUrl,
+                        host = host,
+                        errorDetail = errorDesc.ifBlank { "Error $errorCode" },
+                        isIndonesian = settings.language == AppLanguage.INDONESIAN,
+                        isDarkTheme = isDarkThemeActive(settings)
+                    )
+                    view?.post {
+                        view.loadDataWithBaseURL(failedUrl, html, "text/html", "UTF-8", failedUrl)
                     }
                 }
             }
@@ -413,10 +620,12 @@ class WebViewPool(
                 // CRITICAL SECURITY RULE: NEVER call handler.proceed()
                 handler?.cancel()
                 val badUrl = error?.url ?: view?.url.orEmpty()
+                val badHost = UrlSanitizer.extractHost(badUrl)
+                NativeBridge.recordSecurityEvent("TLS", "cert_error code=${error?.primaryError ?: -1} host=$badHost")
                 callbacks.onSecurityWarning(
                     SecurityWarningState(
                         url = badUrl,
-                        host = UrlSanitizer.extractHost(badUrl),
+                        host = badHost,
                         reason = "TLS certificate validation failed (code ${error?.primaryError ?: -1}). Connection blocked to protect against interception.",
                         isCertificateError = true
                     )
@@ -472,6 +681,46 @@ class WebViewPool(
 
             override fun onHideCustomView() {
                 callbacks.onHideFullscreen()
+            }
+
+            override fun onPermissionRequest(request: PermissionRequest?) {
+                if (request == null) return
+                val origin = request.origin?.toString().orEmpty()
+                val isPrivate = callbacks.isTabPrivate(tabId)
+                val resources = request.resources ?: emptyArray()
+                val allowedResources = resources.filter { res ->
+                    when (res) {
+                        PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID -> {
+                            NativeBridge.evaluateSitePermission(origin, "PROTECTED_MEDIA", isPrivate)?.allowed
+                                ?: origin.startsWith("https://", true)
+                        }
+                        else -> {
+                            val code = when (res) {
+                                PermissionRequest.RESOURCE_VIDEO_CAPTURE -> "CAMERA"
+                                PermissionRequest.RESOURCE_AUDIO_CAPTURE -> "MICROPHONE"
+                                else -> "MEDIA"
+                            }
+                            NativeBridge.evaluateSitePermission(origin, code, isPrivate)
+                            false
+                        }
+                    }
+                }
+                if (allowedResources.isNotEmpty() && allowedResources.size == resources.size) {
+                    request.grant(allowedResources.toTypedArray())
+                } else {
+                    NativeBridge.recordSecurityEvent("PERMISSION", "denied origin=$origin")
+                    request.deny()
+                }
+            }
+
+            override fun onGeolocationPermissionsShowPrompt(
+                origin: String?,
+                callback: GeolocationPermissions.Callback?
+            ) {
+                val safeOrigin = origin.orEmpty()
+                NativeBridge.evaluateSitePermission(safeOrigin, "GEOLOCATION", callbacks.isTabPrivate(tabId))
+                NativeBridge.recordSecurityEvent("PERMISSION", "denied_geo origin=$safeOrigin")
+                callback?.invoke(origin, false, false)
             }
 
             @SuppressLint("SetJavaScriptEnabled")
@@ -648,6 +897,8 @@ class WebViewPool(
         continueCacheModeOverride.remove(tab.id)
         tabPageReady[tab.id] = false
         lastInteractionAt.remove(tab.id)
+        retriedWithTunnel.remove(tab.id)
+        recoveryShownForTabUrl.remove(tab.id)
         val settings = callbacks.getCurrentSettings()
         var target = rawUrl
         if (settings.stripTrackingParams) {
@@ -856,13 +1107,26 @@ class WebViewPool(
         }
     }
 
+    private fun isDarkThemeActive(settings: BrowserSettings): Boolean = when (settings.themeMode) {
+        ThemeMode.DARK -> true
+        ThemeMode.LIGHT -> false
+        ThemeMode.SYSTEM -> {
+            val nightMask = context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+            nightMask == Configuration.UI_MODE_NIGHT_YES
+        }
+    }
+
     fun suspendTab(tabId: Long) {
         currentPageHosts.remove(tabId)
         tabPageReady.remove(tabId)
         lastInteractionAt.remove(tabId)
+        retriedWithTunnel.remove(tabId)
+        recoveryShownForTabUrl.remove(tabId)
+        contextWrappers.remove(tabId)?.baseContext = context.applicationContext
         val wv = pool.remove(tabId) ?: return
         runCatching {
             wv.stopLoading()
+            wv.onPause()
             (wv.parent as? android.view.ViewGroup)?.removeView(wv)
             wv.destroy()
         }

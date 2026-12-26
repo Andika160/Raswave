@@ -301,6 +301,474 @@ object NativeBridge {
     fun classifyUrlRisk(url: String): String? =
         if (isRustNativeLoaded) runCatching { nativeClassifyUrlRisk(url) }.getOrNull() else null
 
+    // ---------- Batched Core Foundation (1.5.0) ----------
+
+    sealed class SubresourceBatchResult {
+        data class BlockedByShield(val decision: FilterDecision) : SubresourceBatchResult()
+        data class BlockedByDataSaver(val savedBytes: Long) : SubresourceBatchResult()
+    }
+
+    data class NativeMemoryPlan(
+        val pressureLevel: String,
+        val deviceTier: String,
+        val maxLiveTabs: Int,
+        val maxThumbnails: Int,
+        val maxFavicons: Int,
+        val maxCacheMb: Long,
+        val shouldTrimCaches: Boolean,
+        val shouldPauseTimers: Boolean,
+        val heapRatioPct: Int,
+        val suspendTabIds: List<Long>,
+        val reason: String
+    )
+
+    data class NativeHealthSummary(
+        val status: String,
+        val totalEvents: Long,
+        val totalErrors: Long,
+        val rendererCrashes: Long,
+        val oomWarnings: Long
+    )
+
+    fun evaluateSubresourceBatch(
+        url: String,
+        pageHost: String,
+        shieldsEnabled: Boolean,
+        flagsMask: Int,
+        dataSaverEnabled: Boolean,
+        blockImages: Boolean
+    ): SubresourceBatchResult? {
+        if (!isRustNativeLoaded) return null
+        val raw = runCatching {
+            nativeEvaluateSubresourceBatch(
+                url = url,
+                pageHost = pageHost,
+                shieldsEnabled = shieldsEnabled,
+                flagsMask = flagsMask,
+                dataSaverEnabled = dataSaverEnabled,
+                blockImages = blockImages
+            )
+        }.getOrNull() ?: return null
+        if (raw.isEmpty()) return null
+        val parts = raw.split('|', limit = 4)
+        if (parts.size < 4) return null
+        val bytes = parts[2].toLongOrNull() ?: 0L
+        return when (parts[0]) {
+            "AD" -> SubresourceBatchResult.BlockedByShield(
+                FilterDecision(
+                    blocked = true,
+                    category = FilterCategory.fromCode(parts[1]),
+                    estimatedBytesSaved = bytes,
+                    matchedRule = parts[3]
+                )
+            )
+            "DS" -> SubresourceBatchResult.BlockedByDataSaver(bytes)
+            else -> null
+        }
+    }
+
+    fun computeMemoryPlan(
+        tabs: List<TabItem>,
+        activeTabId: Long,
+        mode: MemoryMode,
+        nowMs: Long,
+        totalRamMb: Long,
+        availableRamMb: Long,
+        androidLowMem: Boolean,
+        heapUsedMb: Long,
+        heapMaxMb: Long,
+        trimLevel: Int,
+        forceLowRam: Boolean
+    ): NativeMemoryPlan? {
+        if (!isRustNativeLoaded) return null
+        val tsv = tabs
+            .filter { !it.isHome }
+            .joinToString("\n") { t ->
+                val active = if (t.id == activeTabId) "1" else "0"
+                val pinned = if (t.isPinned) "1" else "0"
+                val suspended = if (t.isSuspended) "1" else "0"
+                val dirty = if (t.hasUnsavedForm) "1" else "0"
+                val lastSecs = (t.lastActiveAt / 1000L).coerceAtLeast(0L)
+                "${t.id}\t$active\t$pinned\t$suspended\t$dirty\t$lastSecs"
+            }
+        val raw = runCatching {
+            nativeComputeMemoryPlan(
+                tabsTsv = tsv,
+                modeCode = mode.name,
+                nowEpochSecs = (nowMs / 1000L).coerceAtLeast(0L),
+                totalRamMb = totalRamMb.coerceAtLeast(0L),
+                availRamMb = availableRamMb.coerceAtLeast(0L),
+                androidLowMem = androidLowMem,
+                heapUsedMb = heapUsedMb.coerceAtLeast(0L),
+                heapMaxMb = heapMaxMb.coerceAtLeast(0L),
+                trimLevel = trimLevel,
+                forceLowRam = forceLowRam
+            )
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: return null
+        val parts = raw.split('|', limit = 11)
+        if (parts.size < 11) return null
+        val suspendIds = if (parts[9].isBlank()) {
+            emptyList()
+        } else {
+            parts[9].split(',').mapNotNull { it.trim().toLongOrNull() }
+        }
+        return NativeMemoryPlan(
+            pressureLevel = parts[0],
+            deviceTier = parts[1],
+            maxLiveTabs = parts[2].toIntOrNull() ?: 1,
+            maxThumbnails = parts[3].toIntOrNull() ?: 6,
+            maxFavicons = parts[4].toIntOrNull() ?: 32,
+            maxCacheMb = parts[5].toLongOrNull() ?: 48L,
+            shouldTrimCaches = parts[6] == "1",
+            shouldPauseTimers = parts[7] == "1",
+            heapRatioPct = parts[8].toIntOrNull() ?: 0,
+            suspendTabIds = suspendIds,
+            reason = parts[10]
+        )
+    }
+
+    fun recordDiagnosticEvent(
+        category: String,
+        message: String,
+        timestampMs: Long = System.currentTimeMillis()
+    ): String? {
+        if (!isRustNativeLoaded) return null
+        return runCatching {
+            nativeRecordDiagnosticEvent((timestampMs / 1000L).coerceAtLeast(0L), category, message)
+        }.getOrNull()
+    }
+
+    fun getNativeHealthSummary(): NativeHealthSummary? {
+        if (!isRustNativeLoaded) return null
+        val raw = runCatching { nativeGetNativeHealthSummary() }.getOrNull() ?: return null
+        val parts = raw.split('|', limit = 5)
+        if (parts.size < 5) return null
+        return NativeHealthSummary(
+            status = parts[0],
+            totalEvents = parts[1].toLongOrNull() ?: 0L,
+            totalErrors = parts[2].toLongOrNull() ?: 0L,
+            rendererCrashes = parts[3].toLongOrNull() ?: 0L,
+            oomWarnings = parts[4].toLongOrNull() ?: 0L
+        )
+    }
+
+    // ---------- Performance, Startup & Task Scheduler (1.5.0) ----------
+
+    data class NativeStartupReport(
+        val grade: String,
+        val coldStartMs: Long,
+        val rulesLoadMs: Long,
+        val avgWarmResumeMs: Long,
+        val warmSampleCount: Int
+    )
+
+    enum class TaskAction { RUN, DEFER, SKIP }
+
+    data class NativeTaskSchedule(
+        val action: TaskAction,
+        val deferMs: Long,
+        val reason: String
+    )
+
+    data class NativePerformanceSnapshot(
+        val startupGrade: String,
+        val coldStartMs: Long,
+        val avgWarmResumeMs: Long,
+        val statsFlushIntervalMs: Long,
+        val pauseInactiveWebViews: Boolean,
+        val deferBackgroundJobs: Boolean
+    )
+
+    fun recordStartupMetric(
+        elapsedMs: Long,
+        rulesLoadMs: Long = 0L,
+        isCold: Boolean = true
+    ): NativeStartupReport? {
+        if (!isRustNativeLoaded) return null
+        val raw = runCatching {
+            nativeRecordStartupMetric(
+                elapsedMs = elapsedMs.coerceAtLeast(0L),
+                rulesLoadMs = rulesLoadMs.coerceAtLeast(0L),
+                isCold = isCold
+            )
+        }.getOrNull() ?: return null
+        val parts = raw.split('|', limit = 5)
+        if (parts.size < 5) return null
+        return NativeStartupReport(
+            grade = parts[0],
+            coldStartMs = parts[1].toLongOrNull() ?: elapsedMs,
+            rulesLoadMs = parts[2].toLongOrNull() ?: rulesLoadMs,
+            avgWarmResumeMs = parts[3].toLongOrNull() ?: 0L,
+            warmSampleCount = parts[4].toIntOrNull() ?: 0
+        )
+    }
+
+    fun evaluateTaskSchedule(
+        taskId: String,
+        priority: Int,
+        isForeground: Boolean,
+        isPageLoading: Boolean,
+        pressureLevelCode: String,
+        nowEpochSecs: Long = System.currentTimeMillis() / 1000L,
+        lastRunEpochSecs: Long = 0L,
+        minIntervalSecs: Long = 0L
+    ): NativeTaskSchedule? {
+        if (!isRustNativeLoaded) return null
+        val raw = runCatching {
+            nativeEvaluateTaskSchedule(
+                taskId = taskId,
+                priority = priority,
+                isForeground = isForeground,
+                isPageLoading = isPageLoading,
+                pressureLevelCode = pressureLevelCode,
+                nowEpochSecs = nowEpochSecs.coerceAtLeast(0L),
+                lastRunEpochSecs = lastRunEpochSecs.coerceAtLeast(0L),
+                minIntervalSecs = minIntervalSecs.coerceAtLeast(0L)
+            )
+        }.getOrNull() ?: return null
+        val parts = raw.split('|', limit = 3)
+        if (parts.size < 3) return null
+        val action = when (parts[0]) {
+            "DEFER" -> TaskAction.DEFER
+            "SKIP" -> TaskAction.SKIP
+            else -> TaskAction.RUN
+        }
+        return NativeTaskSchedule(
+            action = action,
+            deferMs = parts[1].toLongOrNull() ?: 0L,
+            reason = parts[2]
+        )
+    }
+
+    fun getPerformanceSnapshot(
+        isForeground: Boolean,
+        activeLoadingTabs: Int,
+        pressureLevelCode: String
+    ): NativePerformanceSnapshot? {
+        if (!isRustNativeLoaded) return null
+        val raw = runCatching {
+            nativeGetPerformanceSnapshot(
+                isForeground = isForeground,
+                activeLoadingTabs = activeLoadingTabs.coerceAtLeast(0),
+                pressureLevelCode = pressureLevelCode
+            )
+        }.getOrNull() ?: return null
+        val parts = raw.split('|', limit = 6)
+        if (parts.size < 6) return null
+        return NativePerformanceSnapshot(
+            startupGrade = parts[0],
+            coldStartMs = parts[1].toLongOrNull() ?: 0L,
+            avgWarmResumeMs = parts[2].toLongOrNull() ?: 0L,
+            statsFlushIntervalMs = parts[3].toLongOrNull() ?: 350L,
+            pauseInactiveWebViews = parts[4] == "1",
+            deferBackgroundJobs = parts[5] == "1"
+        )
+    }
+
+    // ---------- Network Telemetry, Redirects, Permissions & Security Audit (1.5.0) ----------
+
+    data class NativeNetworkAssessment(
+        val errorClass: String,
+        val avgLatencyMs: Long,
+        val failureRatePct: Int,
+        val suggestDohTunnel: Boolean
+    )
+
+    data class NativeRedirectAnalysis(
+        val verdict: String,
+        val targetRisk: String,
+        val reason: String
+    )
+
+    data class NativeDownloadRisk(
+        val riskLevel: String,
+        val isApk: Boolean,
+        val reason: String
+    )
+
+    data class NativePermissionDecision(
+        val allowed: Boolean,
+        val reason: String
+    )
+
+    data class NativeSecurityAuditSummary(
+        val posture: String,
+        val totalEvents: Long,
+        val tlsBlocks: Long,
+        val threatBlocks: Long,
+        val dnsBlocks: Long,
+        val downgradeBlocks: Long
+    )
+
+    fun recordNetworkSample(
+        latencyMs: Long,
+        success: Boolean,
+        statusCode: Int = if (success) 200 else 0,
+        errorDesc: String = ""
+    ): NativeNetworkAssessment? {
+        if (!isRustNativeLoaded) return null
+        val raw = runCatching {
+            nativeRecordNetworkSample(
+                latencyMs = latencyMs.coerceAtLeast(0L),
+                success = success,
+                statusCode = statusCode,
+                errorDesc = errorDesc
+            )
+        }.getOrNull() ?: return null
+        val parts = raw.split('|', limit = 4)
+        if (parts.size < 4) return null
+        return NativeNetworkAssessment(
+            errorClass = parts[0],
+            avgLatencyMs = parts[1].toLongOrNull() ?: latencyMs,
+            failureRatePct = parts[2].toIntOrNull() ?: 0,
+            suggestDohTunnel = parts[3] == "1"
+        )
+    }
+
+    fun analyzeRedirect(fromUrl: String, toUrl: String, hopCount: Int): NativeRedirectAnalysis? {
+        if (!isRustNativeLoaded) return null
+        val raw = runCatching {
+            nativeAnalyzeRedirect(fromUrl, toUrl, hopCount.coerceAtLeast(0))
+        }.getOrNull() ?: return null
+        val parts = raw.split('|', limit = 3)
+        if (parts.size < 3) return null
+        return NativeRedirectAnalysis(
+            verdict = parts[0],
+            targetRisk = parts[1],
+            reason = parts[2]
+        )
+    }
+
+    fun analyzeDownloadRisk(url: String, fileName: String, mimeType: String = ""): NativeDownloadRisk? {
+        if (!isRustNativeLoaded) return null
+        val raw = runCatching {
+            nativeAnalyzeDownloadRisk(url, fileName, mimeType)
+        }.getOrNull() ?: return null
+        val parts = raw.split('|', limit = 3)
+        if (parts.size < 3) return null
+        return NativeDownloadRisk(
+            riskLevel = parts[0],
+            isApk = parts[1] == "1",
+            reason = parts[2]
+        )
+    }
+
+    fun evaluateSitePermission(
+        originUrl: String,
+        permissionCode: String,
+        isPrivate: Boolean
+    ): NativePermissionDecision? {
+        if (!isRustNativeLoaded) return null
+        val raw = runCatching {
+            nativeEvaluateSitePermission(originUrl, permissionCode, isPrivate)
+        }.getOrNull() ?: return null
+        val parts = raw.split('|', limit = 2)
+        if (parts.size < 2) return null
+        return NativePermissionDecision(
+            allowed = parts[0] == "ALLOW",
+            reason = parts[1]
+        )
+    }
+
+    fun recordSecurityEvent(
+        kindCode: String,
+        detail: String,
+        timestampMs: Long = System.currentTimeMillis()
+    ) {
+        if (isRustNativeLoaded) {
+            runCatching {
+                nativeRecordSecurityEvent((timestampMs / 1000L).coerceAtLeast(0L), kindCode, detail)
+            }
+        }
+    }
+
+    fun getSecurityAuditSummary(): NativeSecurityAuditSummary? {
+        if (!isRustNativeLoaded) return null
+        val raw = runCatching { nativeGetSecurityAuditSummary() }.getOrNull() ?: return null
+        val parts = raw.split('|', limit = 6)
+        if (parts.size < 6) return null
+        return NativeSecurityAuditSummary(
+            posture = parts[0],
+            totalEvents = parts[1].toLongOrNull() ?: 0L,
+            tlsBlocks = parts[2].toLongOrNull() ?: 0L,
+            threatBlocks = parts[3].toLongOrNull() ?: 0L,
+            dnsBlocks = parts[4].toLongOrNull() ?: 0L,
+            downgradeBlocks = parts[5].toLongOrNull() ?: 0L
+        )
+    }
+
+    // ---------- Storage Eviction & Battery Idle Maintenance (1.5.0) ----------
+
+    data class NativeIdleMaintenancePlan(
+        val batteryProfile: String,
+        val storageHealth: String,
+        val runCacheEviction: Boolean,
+        val runTempCleanup: Boolean,
+        val runFilterSync: Boolean,
+        val throttleBackgroundTimers: Boolean,
+        val faviconTargetBytes: Long,
+        val tabStateMaxAgeSecs: Long
+    )
+
+    fun planIdleMaintenance(
+        power: DevicePowerSnapshot,
+        pressureCode: String,
+        cacheUsedBytes: Long,
+        faviconDirBytes: Long,
+        budgetMb: Long,
+        isForeground: Boolean
+    ): NativeIdleMaintenancePlan? {
+        if (!isRustNativeLoaded) return null
+        val raw = runCatching {
+            nativePlanIdleMaintenance(
+                levelPct = power.batteryLevelPct,
+                isCharging = power.isCharging,
+                powerSave = power.powerSaveMode,
+                thermalStatus = power.thermalStatus,
+                tempTenthsC = power.tempTenthsC,
+                pressureCode = pressureCode,
+                cacheUsedBytes = cacheUsedBytes.coerceAtLeast(0L),
+                faviconDirBytes = faviconDirBytes.coerceAtLeast(0L),
+                budgetMb = budgetMb.coerceAtLeast(16L),
+                freeStorageMb = power.freeStorageMb.coerceAtLeast(0L),
+                isForeground = isForeground
+            )
+        }.getOrNull() ?: return null
+        val parts = raw.split('|', limit = 8)
+        if (parts.size < 8) return null
+        return NativeIdleMaintenancePlan(
+            batteryProfile = parts[0],
+            storageHealth = parts[1],
+            runCacheEviction = parts[2] == "1",
+            runTempCleanup = parts[3] == "1",
+            runFilterSync = parts[4] == "1",
+            throttleBackgroundTimers = parts[5] == "1",
+            faviconTargetBytes = parts[6].toLongOrNull() ?: (12L * 1024L * 1024L),
+            tabStateMaxAgeSecs = parts[7].toLongOrNull() ?: (14L * 24L * 3600L)
+        )
+    }
+
+    fun selectCacheEvictions(
+        entriesTsv: String,
+        targetMaxBytes: Long,
+        maxFiles: Int,
+        maxAgeSecs: Long,
+        nowEpochSecs: Long = System.currentTimeMillis() / 1000L
+    ): List<String>? {
+        if (!isRustNativeLoaded) return null
+        val raw = runCatching {
+            nativeSelectCacheEvictions(
+                entriesTsv = entriesTsv,
+                targetMaxBytes = targetMaxBytes.coerceAtLeast(0L),
+                maxFiles = maxFiles.coerceAtLeast(0),
+                maxAgeSecs = maxAgeSecs.coerceAtLeast(0L),
+                nowEpochSecs = nowEpochSecs.coerceAtLeast(0L)
+            )
+        }.getOrNull() ?: return null
+        if (raw.isBlank()) return emptyList()
+        return raw.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+    }
+
     // ---------- External JNI Declarations ----------
 
     private external fun nativeEngineVersion(): String
@@ -337,4 +805,89 @@ object NativeBridge {
     private external fun nativeEstimateDataSaverBlockedBytes(requestUrl: String, isMainFrame: Boolean, dataSaverEnabled: Boolean, blockImages: Boolean): Long
     private external fun nativeBuildPrivacyHeaders(dnt: Boolean, gpc: Boolean, saveData: Boolean, acceptLanguage: String): String
     private external fun nativeClassifyUrlRisk(url: String): String
+    private external fun nativeEvaluateSubresourceBatch(
+        url: String,
+        pageHost: String,
+        shieldsEnabled: Boolean,
+        flagsMask: Int,
+        dataSaverEnabled: Boolean,
+        blockImages: Boolean
+    ): String
+    private external fun nativeComputeMemoryPlan(
+        tabsTsv: String,
+        modeCode: String,
+        nowEpochSecs: Long,
+        totalRamMb: Long,
+        availRamMb: Long,
+        androidLowMem: Boolean,
+        heapUsedMb: Long,
+        heapMaxMb: Long,
+        trimLevel: Int,
+        forceLowRam: Boolean
+    ): String
+    private external fun nativeRecordDiagnosticEvent(timestampSecs: Long, category: String, message: String): String
+    private external fun nativeGetNativeHealthSummary(): String
+    private external fun nativeRecordStartupMetric(elapsedMs: Long, rulesLoadMs: Long, isCold: Boolean): String
+    private external fun nativeEvaluateTaskSchedule(
+        taskId: String,
+        priority: Int,
+        isForeground: Boolean,
+        isPageLoading: Boolean,
+        pressureLevelCode: String,
+        nowEpochSecs: Long,
+        lastRunEpochSecs: Long,
+        minIntervalSecs: Long
+    ): String
+    private external fun nativeGetPerformanceSnapshot(
+        isForeground: Boolean,
+        activeLoadingTabs: Int,
+        pressureLevelCode: String
+    ): String
+    private external fun nativeRecordNetworkSample(
+        latencyMs: Long,
+        success: Boolean,
+        statusCode: Int,
+        errorDesc: String
+    ): String
+    private external fun nativeAnalyzeRedirect(
+        fromUrl: String,
+        toUrl: String,
+        hopCount: Int
+    ): String
+    private external fun nativeAnalyzeDownloadRisk(
+        url: String,
+        fileName: String,
+        mimeType: String
+    ): String
+    private external fun nativeEvaluateSitePermission(
+        originUrl: String,
+        permissionCode: String,
+        isPrivate: Boolean
+    ): String
+    private external fun nativeRecordSecurityEvent(
+        timestampSecs: Long,
+        kindCode: String,
+        detail: String
+    )
+    private external fun nativeGetSecurityAuditSummary(): String
+    private external fun nativePlanIdleMaintenance(
+        levelPct: Int,
+        isCharging: Boolean,
+        powerSave: Boolean,
+        thermalStatus: Int,
+        tempTenthsC: Int,
+        pressureCode: String,
+        cacheUsedBytes: Long,
+        faviconDirBytes: Long,
+        budgetMb: Long,
+        freeStorageMb: Long,
+        isForeground: Boolean
+    ): String
+    private external fun nativeSelectCacheEvictions(
+        entriesTsv: String,
+        targetMaxBytes: Long,
+        maxFiles: Int,
+        maxAgeSecs: Long,
+        nowEpochSecs: Long
+    ): String
 }

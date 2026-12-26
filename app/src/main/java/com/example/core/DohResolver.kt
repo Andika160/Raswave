@@ -2,10 +2,8 @@ package com.example.core
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 data class DnsCheckResult(
@@ -24,36 +22,22 @@ data class DnsCheckResult(
  * Note: Does NOT modify Android system Private DNS settings.
  */
 class DohResolver(
-    private val adBlockEngine: AdBlockEngine,
-    private val maxCacheEntries: Int = 256
+    private val adBlockEngine: AdBlockEngine
 ) {
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(4, TimeUnit.SECONDS)
-        .readTimeout(4, TimeUnit.SECONDS)
-        .retryOnConnectionFailure(false)
-        .build()
-
-    private data class CacheEntry(
-        val ip: String,
-        val blocked: Boolean,
-        val expiresAtMs: Long,
-        val note: String
+    private val client = SharedHttpPool.client(
+        connectTimeoutSecs = 4L,
+        readTimeoutSecs = 4L,
+        retryOnFailure = false
     )
-
-    private val cache = object : LinkedHashMap<String, CacheEntry>(64, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CacheEntry>?): Boolean =
-            size > maxCacheEntries
-    }
 
     val totalQueries = AtomicLong(0L)
     val totalBlocked = AtomicLong(0L)
     val cacheHits = AtomicLong(0L)
 
-    fun cacheSize(): Int = synchronized(cache) { cache.size }
+    fun cacheSize(): Int = SharedHttpPool.dnsCacheSize()
 
     fun clearCache() {
-        synchronized(cache) { cache.clear() }
-        NativeBridge.dnsCacheClear()
+        SharedHttpPool.clearDnsCache()
     }
 
     suspend fun resolveHost(host: String, settings: BrowserSettings): DnsCheckResult =
@@ -68,6 +52,7 @@ class DohResolver(
             // Local malware/tracker block prior to outbound DNS query
             if (adBlockEngine.isKnownThreatDomain(clean)) {
                 totalBlocked.incrementAndGet()
+                NativeBridge.recordSecurityEvent("THREAT", "host=$clean")
                 return@withContext DnsCheckResult(
                     host = clean,
                     blocked = true,
@@ -109,39 +94,24 @@ class DohResolver(
                 )
             }
 
-            val cacheKey = "$endpoint|$clean"
+            val cacheKey = SharedHttpPool.dnsCacheKey(endpoint, clean)
             val now = System.currentTimeMillis()
-            NativeBridge.dnsCacheGet(cacheKey)?.let { rustCached ->
+            SharedHttpPool.getCachedDns(cacheKey, now)?.let { cached ->
                 cacheHits.incrementAndGet()
-                val note = if (rustCached.blocked) {
+                val note = if (cached.blocked) {
                     "Blocked by ${settings.dohProvider.label}"
                 } else {
-                    "Verified via DoH (${rustCached.ip})"
+                    cached.note.ifBlank { "Verified via DoH (${cached.ipString})" }
                 }
                 return@withContext DnsCheckResult(
                     host = clean,
-                    blocked = rustCached.blocked,
-                    resolvedIp = rustCached.ip,
+                    blocked = cached.blocked,
+                    resolvedIp = cached.ipString,
                     fromCache = true,
                     providerName = settings.dohProvider.label,
                     latencyMs = 0L,
                     statusNote = note
                 )
-            }
-            synchronized(cache) {
-                val cached = cache[cacheKey]
-                if (cached != null && cached.expiresAtMs > now) {
-                    cacheHits.incrementAndGet()
-                    return@withContext DnsCheckResult(
-                        host = clean,
-                        blocked = cached.blocked,
-                        resolvedIp = cached.ip,
-                        fromCache = true,
-                        providerName = settings.dohProvider.label,
-                        latencyMs = 0L,
-                        statusNote = cached.note
-                    )
-                }
             }
 
             val encodedHost = java.net.URLEncoder.encode(clean, "UTF-8")
@@ -161,6 +131,7 @@ class DohResolver(
                 client.newCall(request).execute().use { response ->
                     val latency = System.currentTimeMillis() - start
                     if (!response.isSuccessful) {
+                        NativeBridge.recordNetworkSample(latency, false, response.code, "DOH_HTTP_${response.code}")
                         return@withContext DnsCheckResult(
                             clean, false, "", false, settings.dohProvider.label, latency, "HTTP ${response.code}"
                         )
@@ -193,7 +164,10 @@ class DohResolver(
 
                     val isSinkhole = rustAnswer?.blocked
                         ?: (ip == "0.0.0.0" || ip == "::" || ip == "127.0.0.1")
-                    if (isSinkhole) totalBlocked.incrementAndGet()
+                    if (isSinkhole) {
+                        totalBlocked.incrementAndGet()
+                        NativeBridge.recordSecurityEvent("DNS", "sinkhole host=$clean")
+                    }
 
                     val note = when {
                         isSinkhole -> "Blocked by ${settings.dohProvider.label}"
@@ -202,21 +176,28 @@ class DohResolver(
                         else -> "Resolved (no A record)"
                     }
 
-                    NativeBridge.dnsCachePut(cacheKey, ip, isSinkhole, ttlSec)
-                    synchronized(cache) {
-                        cache[cacheKey] = CacheEntry(
-                            ip = ip,
+                    val addrs = if (!isSinkhole && ip.isNotBlank()) {
+                        listOfNotNull(runCatching { java.net.InetAddress.getByName(ip) }.getOrNull())
+                    } else {
+                        emptyList()
+                    }
+                    SharedHttpPool.putCachedDns(
+                        cacheKey = cacheKey,
+                        entry = SharedHttpPool.SharedDnsEntry(
+                            addresses = addrs,
+                            ipString = ip,
                             blocked = isSinkhole,
                             expiresAtMs = System.currentTimeMillis() + ttlSec * 1000L,
                             note = note
-                        )
-                    }
-
-                    val blockedByDns = isSinkhole
+                        ),
+                        persistNative = true,
+                        ttlSecs = ttlSec
+                    )
+                    NativeBridge.recordNetworkSample(latency, true, response.code, "")
 
                     DnsCheckResult(
                         host = clean,
-                        blocked = blockedByDns,
+                        blocked = isSinkhole,
                         resolvedIp = ip,
                         fromCache = false,
                         providerName = settings.dohProvider.label,
@@ -225,13 +206,15 @@ class DohResolver(
                     )
                 }
             } catch (e: Exception) {
+                val latency = System.currentTimeMillis() - start
+                NativeBridge.recordNetworkSample(latency, false, -2, e.message ?: "DOH_ERROR")
                 DnsCheckResult(
                     host = clean,
                     blocked = false,
                     resolvedIp = "",
                     fromCache = false,
                     providerName = settings.dohProvider.label,
-                    latencyMs = System.currentTimeMillis() - start,
+                    latencyMs = latency,
                     statusNote = e.message?.take(48) ?: "DoH unavailable"
                 )
             }

@@ -5,7 +5,10 @@ use once_cell::sync::Lazy;
 use std::sync::Mutex;
 
 use crate::adblock::{FilterEngine, FilterFlags};
+use crate::battery::BatteryTelemetry;
+use crate::cache_index::{parse_cache_entries_tsv, select_cache_entries_to_evict};
 use crate::data_saver::{estimate_data_saver_blocked_bytes, should_open_cross_site_in_new_tab};
+use crate::diagnostics::DiagnosticsMonitor;
 use crate::dns::{parse_doh_json_response, DnsCache};
 use crate::download::{
     build_mime_candidates, format_bytes, guess_file_name, is_apk_file, resolve_mime_for_file_name,
@@ -13,13 +16,33 @@ use crate::download::{
 };
 use crate::extension::{matches_any_pattern, parse_user_script};
 use crate::favicon::{extract_icon_candidates, parse_search_suggestions};
-use crate::memory::{parse_tab_snapshots_tsv, select_tabs_to_suspend, MemoryMode};
+use crate::idle_scheduler::plan_idle_maintenance;
+use crate::memory::{
+    compute_unified_memory_plan, parse_tab_snapshots_tsv, select_tabs_to_suspend, MemoryMode,
+};
+use crate::memory_pressure::{MemoryPressureEngine, MemoryTelemetryInput, PressureLevel};
+use crate::network_engine::NetworkEngine;
+use crate::performance::PerformanceEngine;
+use crate::permission_analyzer::{analyze_download_risk, evaluate_site_permission};
+use crate::redirect_analyzer::analyze_redirect;
 use crate::security::{build_privacy_headers, classify_url_risk};
+use crate::security_audit::SecurityAuditLog;
+use crate::task_scheduler::{evaluate_task_schedule, TaskPriority, TaskScheduleInput};
 use crate::tracker::{extract_host, is_same_site, UrlSanitizer};
 use crate::updater::{compare_semver, parse_github_latest_release, parse_tag_to_version_code};
 
 static ENGINE: Lazy<Mutex<FilterEngine>> = Lazy::new(|| Mutex::new(FilterEngine::new()));
 static DNS_CACHE: Lazy<Mutex<DnsCache>> = Lazy::new(|| Mutex::new(DnsCache::new(512)));
+static MEMORY_ENGINE: Lazy<Mutex<MemoryPressureEngine>> =
+    Lazy::new(|| Mutex::new(MemoryPressureEngine::new(24)));
+static DIAGNOSTICS: Lazy<Mutex<DiagnosticsMonitor>> =
+    Lazy::new(|| Mutex::new(DiagnosticsMonitor::new(128)));
+static PERFORMANCE: Lazy<Mutex<PerformanceEngine>> =
+    Lazy::new(|| Mutex::new(PerformanceEngine::new()));
+static NETWORK_ENGINE: Lazy<Mutex<NetworkEngine>> =
+    Lazy::new(|| Mutex::new(NetworkEngine::new(32)));
+static SECURITY_AUDIT: Lazy<Mutex<SecurityAuditLog>> =
+    Lazy::new(|| Mutex::new(SecurityAuditLog::new(96)));
 
 #[inline]
 fn jstring_to_string(env: &mut JNIEnv, input: &JString) -> String {
@@ -57,7 +80,7 @@ pub extern "system" fn Java_com_example_core_NativeBridge_nativeEngineVersion(
     env: JNIEnv,
     _class: JClass,
 ) -> jstring {
-    string_to_jstring(&env, "rustlight_core 1.4.3 (Rust JNI)")
+    string_to_jstring(&env, "rustlight_core 1.5.0-core (Rust JNI)")
 }
 
 #[no_mangle]
@@ -565,4 +588,444 @@ pub extern "system" fn Java_com_example_core_NativeBridge_nativeClassifyUrlRisk(
 ) -> jstring {
     let raw = jstring_to_string(&mut env, &url);
     string_to_jstring(&env, classify_url_risk(&raw).as_str())
+}
+
+// ---------- Batched Core Foundation Entrypoints (1.5.0) ----------
+
+/// Evaluates AdBlock/Anti-Tracker + DataSaver in ONE single JNI crossing for subresources.
+/// Returns empty string when request is allowed, avoiding allocation on fast-path allow.
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeEvaluateSubresourceBatch(
+    mut env: JNIEnv,
+    _class: JClass,
+    url: JString,
+    page_host: JString,
+    shields_enabled: jboolean,
+    flags_mask: jint,
+    data_saver_enabled: jboolean,
+    block_images: jboolean,
+) -> jstring {
+    let req_url = jstring_to_string(&mut env, &url);
+    let host = jstring_to_string(&mut env, &page_host);
+
+    if shields_enabled != JNI_FALSE {
+        let flags = FilterFlags::from_mask(flags_mask as u32);
+        let guard = match ENGINE.lock() {
+            Ok(g) => g,
+            Err(poisoned) => {
+                if let Ok(mut diag) = DIAGNOSTICS.lock() {
+                    diag.error_telemetry.record_mutex_recovery("filter_engine");
+                }
+                poisoned.into_inner()
+            }
+        };
+        let decision = guard.evaluate_with_flags(&req_url, &host, flags);
+        drop(guard);
+        if decision.blocked {
+            let payload = format!(
+                "AD|{}|{}|{}",
+                decision.category.code(),
+                decision.estimated_bytes_saved,
+                decision.matched_rule
+            );
+            return string_to_jstring(&env, payload);
+        }
+    }
+
+    if data_saver_enabled != JNI_FALSE {
+        let saved = estimate_data_saver_blocked_bytes(
+            &req_url,
+            false,
+            true,
+            block_images != JNI_FALSE,
+        );
+        if saved > 0 {
+            return string_to_jstring(&env, format!("DS|DATA_SAVER|{saved}|data_saver"));
+        }
+    }
+
+    string_to_jstring(&env, "")
+}
+
+/// Computes RAM pressure, dynamic memory budget, and exact tab IDs to suspend in ONE JNI call.
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeComputeMemoryPlan(
+    mut env: JNIEnv,
+    _class: JClass,
+    tabs_tsv: JString,
+    mode_code: JString,
+    now_epoch_secs: jlong,
+    total_ram_mb: jlong,
+    avail_ram_mb: jlong,
+    android_low_mem: jboolean,
+    heap_used_mb: jlong,
+    heap_max_mb: jlong,
+    trim_level: jint,
+    force_low_ram: jboolean,
+) -> jstring {
+    let tsv = jstring_to_string(&mut env, &tabs_tsv);
+    let mode_str = jstring_to_string(&mut env, &mode_code);
+    let tabs = parse_tab_snapshots_tsv(&tsv);
+    let live_count = tabs.iter().filter(|t| !t.is_suspended).count();
+    let input = MemoryTelemetryInput {
+        total_ram_mb: total_ram_mb.max(0) as u64,
+        available_ram_mb: avail_ram_mb.max(0) as u64,
+        android_low_memory: android_low_mem != JNI_FALSE,
+        heap_used_mb: heap_used_mb.max(0) as u64,
+        heap_max_mb: heap_max_mb.max(0) as u64,
+        trim_level,
+        live_tab_count: live_count,
+        force_low_ram: force_low_ram != JNI_FALSE,
+    };
+
+    let mut guard = match MEMORY_ENGINE.lock() {
+        Ok(g) => g,
+        Err(poisoned) => {
+            if let Ok(mut diag) = DIAGNOSTICS.lock() {
+                diag.error_telemetry.record_mutex_recovery("memory_engine");
+            }
+            poisoned.into_inner()
+        }
+    };
+    let plan = compute_unified_memory_plan(
+        &mut guard,
+        &tabs,
+        MemoryMode::from_code(&mode_str),
+        &input,
+        now_epoch_secs.max(0) as u64,
+    );
+    drop(guard);
+
+    let ids_csv: String = plan
+        .suspend_tab_ids
+        .iter()
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let out = format!(
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        plan.assessment.level.code(),
+        plan.budget.device_tier.code(),
+        plan.budget.max_live_tabs,
+        plan.budget.max_thumbnail_count,
+        plan.budget.max_favicon_count,
+        plan.budget.max_webview_cache_mb,
+        if plan.assessment.should_trim_caches { 1 } else { 0 },
+        if plan.assessment.should_pause_background_timers { 1 } else { 0 },
+        plan.assessment.heap_ratio_pct,
+        ids_csv,
+        plan.assessment.reason
+    );
+    string_to_jstring(&env, out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeRecordDiagnosticEvent(
+    mut env: JNIEnv,
+    _class: JClass,
+    timestamp_secs: jlong,
+    category: JString,
+    message: JString,
+) -> jstring {
+    let cat = jstring_to_string(&mut env, &category);
+    let msg = jstring_to_string(&mut env, &message);
+    let mut guard = DIAGNOSTICS.lock().unwrap_or_else(|e| e.into_inner());
+    let crash_class = guard.record(timestamp_secs.max(0) as u64, &cat, &msg);
+    string_to_jstring(&env, crash_class.code())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeGetNativeHealthSummary(
+    env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let guard = DIAGNOSTICS.lock().unwrap_or_else(|e| e.into_inner());
+    string_to_jstring(&env, guard.summary_line())
+}
+
+// ---------- Phase 3 Performance & Task Scheduling ----------
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeRecordStartupMetric(
+    env: JNIEnv,
+    _class: JClass,
+    elapsed_ms: jlong,
+    rules_load_ms: jlong,
+    is_cold: jboolean,
+) -> jstring {
+    let mut guard = match PERFORMANCE.lock() {
+        Ok(g) => g,
+        Err(poisoned) => {
+            if let Ok(mut diag) = DIAGNOSTICS.lock() {
+                diag.error_telemetry.record_mutex_recovery("performance_engine");
+            }
+            poisoned.into_inner()
+        }
+    };
+    let report = guard.record_startup(
+        elapsed_ms.max(0) as u64,
+        rules_load_ms.max(0) as u64,
+        is_cold != JNI_FALSE,
+    );
+    let payload = format!(
+        "{}|{}|{}|{}|{}",
+        report.grade.code(),
+        report.last_cold_start_ms,
+        report.last_rules_load_ms,
+        report.avg_warm_resume_ms,
+        report.warm_sample_count
+    );
+    string_to_jstring(&env, payload)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeEvaluateTaskSchedule(
+    mut env: JNIEnv,
+    _class: JClass,
+    task_id: JString,
+    priority: jint,
+    is_foreground: jboolean,
+    is_page_loading: jboolean,
+    pressure_level_code: JString,
+    now_epoch_secs: jlong,
+    last_run_epoch_secs: jlong,
+    min_interval_secs: jlong,
+) -> jstring {
+    let task = jstring_to_string(&mut env, &task_id);
+    let pressure_str = jstring_to_string(&mut env, &pressure_level_code);
+    let decision = evaluate_task_schedule(&TaskScheduleInput {
+        task_id: &task,
+        priority: TaskPriority::from_i32(priority),
+        is_foreground: is_foreground != JNI_FALSE,
+        is_page_loading: is_page_loading != JNI_FALSE,
+        pressure: PressureLevel::from_code(&pressure_str),
+        now_epoch_secs: now_epoch_secs.max(0) as u64,
+        last_run_epoch_secs: last_run_epoch_secs.max(0) as u64,
+        min_interval_secs: min_interval_secs.max(0) as u64,
+    });
+    let payload = format!(
+        "{}|{}|{}",
+        decision.action.code(),
+        decision.defer_ms,
+        decision.reason
+    );
+    string_to_jstring(&env, payload)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeGetPerformanceSnapshot(
+    mut env: JNIEnv,
+    _class: JClass,
+    is_foreground: jboolean,
+    active_loading_tabs: jint,
+    pressure_level_code: JString,
+) -> jstring {
+    let pressure_str = jstring_to_string(&mut env, &pressure_level_code);
+    let guard = PERFORMANCE.lock().unwrap_or_else(|e| e.into_inner());
+    let tuning = guard.evaluate_tuning(
+        is_foreground != JNI_FALSE,
+        active_loading_tabs.max(0) as u32,
+        PressureLevel::from_code(&pressure_str),
+    );
+    let payload = format!(
+        "{}|{}|{}|{}|{}|{}",
+        tuning.startup_grade.code(),
+        tuning.cold_start_ms,
+        tuning.avg_warm_resume_ms,
+        tuning.stats_flush_interval_ms,
+        if tuning.pause_inactive_webviews { 1 } else { 0 },
+        if tuning.defer_background_jobs { 1 } else { 0 }
+    );
+    string_to_jstring(&env, payload)
+}
+
+// ---------- Phase 4 Network Telemetry, Redirects, Permissions & Security Audit ----------
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeRecordNetworkSample(
+    mut env: JNIEnv,
+    _class: JClass,
+    latency_ms: jlong,
+    success: jboolean,
+    status_code: jint,
+    error_desc: JString,
+) -> jstring {
+    let err = jstring_to_string(&mut env, &error_desc);
+    let mut guard = match NETWORK_ENGINE.lock() {
+        Ok(g) => g,
+        Err(poisoned) => {
+            if let Ok(mut diag) = DIAGNOSTICS.lock() {
+                diag.error_telemetry.record_mutex_recovery("network_engine");
+            }
+            poisoned.into_inner()
+        }
+    };
+    let assessment = guard.record_sample(
+        latency_ms.max(0) as u64,
+        success != JNI_FALSE,
+        status_code,
+        &err,
+    );
+    let payload = format!(
+        "{}|{}|{}|{}",
+        assessment.error_class.code(),
+        assessment.avg_latency_ms,
+        assessment.failure_rate_pct,
+        if assessment.suggest_doh_tunnel { 1 } else { 0 }
+    );
+    string_to_jstring(&env, payload)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeAnalyzeRedirect(
+    mut env: JNIEnv,
+    _class: JClass,
+    from_url: JString,
+    to_url: JString,
+    hop_count: jint,
+) -> jstring {
+    let from = jstring_to_string(&mut env, &from_url);
+    let to = jstring_to_string(&mut env, &to_url);
+    let res = analyze_redirect(&from, &to, hop_count.max(0) as u32);
+    let payload = format!(
+        "{}|{}|{}",
+        res.verdict.code(),
+        res.target_risk.as_str(),
+        res.reason
+    );
+    string_to_jstring(&env, payload)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeAnalyzeDownloadRisk(
+    mut env: JNIEnv,
+    _class: JClass,
+    url: JString,
+    file_name: JString,
+    mime_type: JString,
+) -> jstring {
+    let u = jstring_to_string(&mut env, &url);
+    let f = jstring_to_string(&mut env, &file_name);
+    let m = jstring_to_string(&mut env, &mime_type);
+    let report = analyze_download_risk(&u, &f, &m);
+    let payload = format!(
+        "{}|{}|{}",
+        report.risk.code(),
+        if report.is_apk { 1 } else { 0 },
+        report.reason
+    );
+    string_to_jstring(&env, payload)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeEvaluateSitePermission(
+    mut env: JNIEnv,
+    _class: JClass,
+    origin_url: JString,
+    permission_code: JString,
+    is_private: jboolean,
+) -> jstring {
+    let origin = jstring_to_string(&mut env, &origin_url);
+    let perm = jstring_to_string(&mut env, &permission_code);
+    let decision = evaluate_site_permission(&origin, &perm, is_private != JNI_FALSE);
+    let payload = format!(
+        "{}|{}",
+        if decision.allowed { "ALLOW" } else { "DENY" },
+        decision.reason
+    );
+    string_to_jstring(&env, payload)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeRecordSecurityEvent(
+    mut env: JNIEnv,
+    _class: JClass,
+    timestamp_secs: jlong,
+    kind_code: JString,
+    detail: JString,
+) {
+    let kind = jstring_to_string(&mut env, &kind_code);
+    let msg = jstring_to_string(&mut env, &detail);
+    let mut guard = SECURITY_AUDIT.lock().unwrap_or_else(|e| e.into_inner());
+    guard.record(timestamp_secs.max(0) as u64, &kind, &msg);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeGetSecurityAuditSummary(
+    env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let guard = SECURITY_AUDIT.lock().unwrap_or_else(|e| e.into_inner());
+    string_to_jstring(&env, guard.summary_line())
+}
+
+// ---------- Phase 5 Storage Eviction & Battery Idle Maintenance ----------
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativePlanIdleMaintenance(
+    mut env: JNIEnv,
+    _class: JClass,
+    level_pct: jint,
+    is_charging: jboolean,
+    power_save: jboolean,
+    thermal_status: jint,
+    temp_tenths_c: jint,
+    pressure_code: JString,
+    cache_used_bytes: jlong,
+    favicon_dir_bytes: jlong,
+    budget_mb: jlong,
+    free_storage_mb: jlong,
+    is_foreground: jboolean,
+) -> jstring {
+    let pressure_str = jstring_to_string(&mut env, &pressure_code);
+    let plan = plan_idle_maintenance(
+        &BatteryTelemetry {
+            level_pct: level_pct.clamp(0, 100) as u8,
+            is_charging: is_charging != JNI_FALSE,
+            power_save_mode: power_save != JNI_FALSE,
+            thermal_status,
+            temp_tenths_c,
+        },
+        PressureLevel::from_code(&pressure_str),
+        cache_used_bytes.max(0) as u64,
+        favicon_dir_bytes.max(0) as u64,
+        budget_mb.max(16) as u64,
+        free_storage_mb.max(0) as u64,
+        is_foreground != JNI_FALSE,
+    );
+    let payload = format!(
+        "{}|{}|{}|{}|{}|{}|{}|{}",
+        plan.battery_profile.code(),
+        plan.storage_health.code(),
+        if plan.run_cache_eviction { 1 } else { 0 },
+        if plan.run_temp_cleanup { 1 } else { 0 },
+        if plan.run_filter_sync { 1 } else { 0 },
+        if plan.throttle_background_timers { 1 } else { 0 },
+        plan.favicon_target_bytes,
+        plan.tab_state_max_age_secs
+    );
+    string_to_jstring(&env, payload)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeSelectCacheEvictions(
+    mut env: JNIEnv,
+    _class: JClass,
+    entries_tsv: JString,
+    target_max_bytes: jlong,
+    max_files: jint,
+    max_age_secs: jlong,
+    now_epoch_secs: jlong,
+) -> jstring {
+    let raw = jstring_to_string(&mut env, &entries_tsv);
+    let parsed = parse_cache_entries_tsv(&raw);
+    let evict = select_cache_entries_to_evict(
+        &parsed,
+        target_max_bytes.max(0) as u64,
+        max_files.max(0) as usize,
+        max_age_secs.max(0) as u64,
+        now_epoch_secs.max(0) as u64,
+    );
+    string_to_jstring(&env, evict.join("\n"))
 }

@@ -1,9 +1,11 @@
 package com.example
 
 import android.app.Application
+import android.content.ComponentCallbacks2
 import androidx.room.Room
 import com.example.core.BrowserDatabase
 import com.example.core.BrowserRepository
+import com.example.core.VisualCache
 import java.io.File
 
 class RustLightApp : Application() {
@@ -24,6 +26,18 @@ class RustLightApp : Application() {
         ).fallbackToDestructiveMigration(true)
             .build()
         repository = BrowserRepository(applicationContext, database)
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN || level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            VisualCache.clearThumbnails()
+        }
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        VisualCache.clearThumbnails()
     }
 
     private fun cleanupIncompleteWebViewCodeCache() {

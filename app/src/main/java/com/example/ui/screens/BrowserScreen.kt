@@ -303,6 +303,11 @@ fun BrowserScreen(
                     )
 
                     else -> key(activeTab.id, activeTab.isSuspended) {
+                        androidx.compose.runtime.DisposableEffect(activeTab.id) {
+                            onDispose {
+                                webViewPool.detachHostContext(activeTab.id)
+                            }
+                        }
                         AndroidView(
                             modifier = Modifier.fillMaxSize(),
                             factory = { activityCtx ->

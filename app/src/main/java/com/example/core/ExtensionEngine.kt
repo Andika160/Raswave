@@ -3,11 +3,9 @@ package com.example.core
 import android.content.Context
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.util.UUID
-import java.util.concurrent.TimeUnit
 
 enum class ExtensionRunAt(val code: String) {
     DOCUMENT_START("document-start"),
@@ -42,11 +40,11 @@ object ExtensionEngine {
     private const val FIELD_SEP = "\n<<<RASWAVE_EXT_FLD>>>\n"
 
     private val httpClient by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(12, TimeUnit.SECONDS)
-            .followRedirects(true)
-            .build()
+        SharedHttpPool.client(
+            connectTimeoutSecs = 8L,
+            readTimeoutSecs = 12L,
+            followRedirects = true
+        )
     }
 
     val builtInExtensions: List<BrowserExtension> = listOf(

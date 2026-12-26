@@ -21,40 +21,52 @@ class AdBlockEngine {
     var loadedRuleCount: Int = 0
         private set
 
+    @Volatile
+    private var hasCustomRules: Boolean = false
+
     fun clearAllAndReload(baseRules: String, customRules: List<String>) {
         domainRules.clear()
         urlPatterns.clear()
         exceptionDomains.clear()
         customDomainRules.clear()
         customUrlPatterns.clear()
+        hasCustomRules = customRules.any { it.isNotBlank() }
+
+        if (NativeBridge.isRustNativeLoaded) {
+            val combined = buildString(baseRules.length + 256) {
+                append(baseRules)
+                append('\n')
+                customRules.forEach { append(it).append('\n') }
+            }
+            val nativeCount = NativeBridge.loadRules(combined)
+            if (nativeCount > 0) {
+                loadedRuleCount = nativeCount
+                return
+            }
+        }
 
         var count = parseRules(baseRules, isCustom = false)
         customRules.forEach { rule ->
             count += parseRules(rule, isCustom = true)
         }
         loadedRuleCount = count
-
-        if (NativeBridge.isRustNativeLoaded) {
-            val combined = buildString {
-                append(baseRules)
-                append('\n')
-                customRules.forEach { append(it).append('\n') }
-            }
-            NativeBridge.loadRules(combined)
-        }
     }
 
     fun addCustomRules(rules: List<String>): Int {
         customDomainRules.clear()
         customUrlPatterns.clear()
+        hasCustomRules = rules.any { it.isNotBlank() }
+        if (NativeBridge.isRustNativeLoaded) {
+            val addedNative = NativeBridge.replaceCustomRules(rules.joinToString("\n"))
+            if (addedNative >= 0) {
+                return addedNative
+            }
+        }
         var added = 0
         rules.forEach { line ->
             added += parseRules(line, isCustom = true)
         }
         loadedRuleCount = domainRules.size + urlPatterns.size + customDomainRules.size + customUrlPatterns.size
-        if (NativeBridge.isRustNativeLoaded) {
-            NativeBridge.replaceCustomRules(rules.joinToString("\n"))
-        }
         return added
     }
 
@@ -132,6 +144,7 @@ class AdBlockEngine {
             settings.antiTrackingEnabled ||
             settings.fingerprintProtectionEnabled ||
             settings.blockThirdPartyScripts ||
+            hasCustomRules ||
             customDomainRules.isNotEmpty() ||
             customUrlPatterns.isNotEmpty()
         if (!hasAnyActiveFilter) {

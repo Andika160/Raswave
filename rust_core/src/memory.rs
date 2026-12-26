@@ -1,3 +1,8 @@
+use crate::memory_budget::{compute_memory_budget, MemoryBudget};
+use crate::memory_pressure::{
+    MemoryPressureEngine, MemoryTelemetryInput, PressureAssessment,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryMode {
     Balanced,
@@ -50,6 +55,13 @@ pub struct TabSnapshot {
     pub is_suspended: bool,
     pub has_unsaved_form: bool,
     pub last_active_epoch_secs: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct MemoryPlan {
+    pub assessment: PressureAssessment,
+    pub budget: MemoryBudget,
+    pub suspend_tab_ids: Vec<u64>,
 }
 
 /// Parses compact TSV rows (`id\tactive\tpinned\tsuspended\tunsaved\tlastActiveSecs`) from JNI.
@@ -114,9 +126,44 @@ pub fn select_tabs_to_suspend(
     result
 }
 
+/// Unified single-call memory intelligence planner combining pressure assessment,
+/// device RAM tier budget, and safe background tab suspension ordering.
+pub fn compute_unified_memory_plan(
+    engine: &mut MemoryPressureEngine,
+    tabs: &[TabSnapshot],
+    mode: MemoryMode,
+    input: &MemoryTelemetryInput,
+    now_epoch_secs: u64,
+) -> MemoryPlan {
+    let assessment = engine.assess(input, now_epoch_secs);
+    let budget = compute_memory_budget(
+        input.total_ram_mb,
+        mode,
+        assessment.level,
+        input.force_low_ram,
+    );
+    let dynamic_policy = MemoryPolicy {
+        max_active_tabs: budget.max_live_tabs,
+        suspend_after_secs: budget.suspend_after_secs,
+        auto_clear_cache_mb: budget.max_webview_cache_mb,
+    };
+    let suspend_tab_ids = select_tabs_to_suspend(
+        tabs,
+        &dynamic_policy,
+        now_epoch_secs,
+        assessment.should_suspend_background_tabs && budget.max_live_tabs <= 1,
+    );
+    MemoryPlan {
+        assessment,
+        budget,
+        suspend_tab_ids,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory_pressure::PressureLevel;
 
     #[test]
     fn suspends_oldest_idle_tabs_while_protecting_active_pinned_dirty() {
@@ -130,5 +177,36 @@ mod tests {
         ];
         let policy = MemoryMode::UltraSaver.policy();
         assert_eq!(select_tabs_to_suspend(&tabs, &policy, now, true), vec![5, 4]);
+    }
+
+    #[test]
+    fn unified_memory_plan_respects_budget_and_pressure() {
+        let now = 2_000u64;
+        let tabs = vec![
+            TabSnapshot { id: 10, is_active: true, is_pinned: false, is_suspended: false, has_unsaved_form: false, last_active_epoch_secs: now },
+            TabSnapshot { id: 11, is_active: false, is_pinned: false, is_suspended: false, has_unsaved_form: false, last_active_epoch_secs: 1_900 },
+            TabSnapshot { id: 12, is_active: false, is_pinned: false, is_suspended: false, has_unsaved_form: false, last_active_epoch_secs: 1_800 },
+        ];
+        let mut engine = MemoryPressureEngine::default();
+        let plan = compute_unified_memory_plan(
+            &mut engine,
+            &tabs,
+            MemoryMode::Balanced,
+            &MemoryTelemetryInput {
+                total_ram_mb: 2048,
+                available_ram_mb: 170,
+                android_low_memory: true,
+                heap_used_mb: 90,
+                heap_max_mb: 128,
+                trim_level: 15,
+                live_tab_count: 3,
+                force_low_ram: false,
+            },
+            now,
+        );
+        assert_eq!(plan.assessment.level, PressureLevel::Critical);
+        assert!(plan.assessment.should_trim_caches);
+        assert_eq!(plan.budget.max_live_tabs, 1);
+        assert_eq!(plan.suspend_tab_ids, vec![12, 11]);
     }
 }

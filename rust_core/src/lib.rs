@@ -1,30 +1,72 @@
 pub mod adblock;
+pub mod battery;
+pub mod cache_index;
 pub mod data_saver;
+pub mod diagnostics;
 pub mod dns;
+pub mod dns_policy;
 pub mod download;
+pub mod error;
 pub mod extension;
 pub mod favicon;
+pub mod idle_scheduler;
 pub mod jni_bridge;
 pub mod memory;
+pub mod memory_budget;
+pub mod memory_pressure;
+pub mod network_engine;
+pub mod performance;
+pub mod permission_analyzer;
+pub mod redirect_analyzer;
 pub mod security;
+pub mod security_audit;
+pub mod startup_metrics;
+pub mod storage_policy;
+pub mod task_scheduler;
 pub mod tracker;
 pub mod updater;
 
 pub use adblock::{FilterCategory, FilterDecision, FilterEngine, FilterFlags};
+pub use battery::{evaluate_battery_policy, BatteryPolicy, BatteryProfile, BatteryTelemetry};
+pub use cache_index::{parse_cache_entries_tsv, select_cache_entries_to_evict, CacheEntryMeta};
 pub use data_saver::{estimate_data_saver_blocked_bytes, should_open_cross_site_in_new_tab};
+pub use diagnostics::{CrashClass, DiagnosticCategory, DiagnosticsMonitor};
 pub use dns::{is_sinkhole_ip, parse_doh_json_response, DnsCache, DohAnswer};
+pub use dns_policy::{
+    build_doh_failover_chain, unified_dns_cache_key, validate_doh_endpoint, DohEndpointValidity,
+};
 pub use download::{
     build_mime_candidates, format_bytes, guess_file_name, is_apk_file, resolve_mime_for_file_name,
     sha256_hex,
 };
+pub use error::{EngineError, EngineResult, ErrorTelemetry};
 pub use extension::{
     match_single_pattern, matches_any_pattern, parse_user_script, ParsedUserScript, RunAt,
 };
 pub use favicon::{extract_icon_candidates, parse_search_suggestions};
+pub use idle_scheduler::{plan_idle_maintenance, IdleMaintenancePlan};
 pub use memory::{
-    parse_tab_snapshots_tsv, select_tabs_to_suspend, MemoryMode, MemoryPolicy, TabSnapshot,
+    compute_unified_memory_plan, parse_tab_snapshots_tsv, select_tabs_to_suspend, MemoryMode,
+    MemoryPlan, MemoryPolicy, TabSnapshot,
 };
+pub use memory_budget::{compute_memory_budget, DeviceRamTier, MemoryBudget};
+pub use memory_pressure::{
+    MemoryPressureEngine, MemoryTelemetryInput, PressureAssessment, PressureLevel,
+};
+pub use network_engine::{classify_network_error, NetworkAssessment, NetworkEngine, NetworkErrorClass};
+pub use performance::{PerformanceEngine, PerformanceTuning};
+pub use permission_analyzer::{
+    analyze_download_risk, evaluate_site_permission, DownloadRiskReport, PermissionDecision,
+    RiskLevel,
+};
+pub use redirect_analyzer::{analyze_redirect, RedirectAnalysis, RedirectVerdict};
 pub use security::{build_privacy_headers, classify_url_risk, UrlRisk};
+pub use security_audit::{SecurityAuditLog, SecurityAuditRecord, SecurityEventKind};
+pub use startup_metrics::{classify_cold_start, StartupGrade, StartupMetricsTracker, StartupReport};
+pub use storage_policy::{evaluate_storage_policy, StorageHealth, StoragePolicyDecision};
+pub use task_scheduler::{
+    evaluate_task_schedule, ScheduleAction, ScheduleDecision, TaskPriority, TaskScheduleInput,
+};
 pub use tracker::{
     extract_host, is_private_or_local_host, is_same_site, normalize_host, percent_decode,
     percent_encode_query, registrable_domain, ProtectionLevel, UrlSanitizer,

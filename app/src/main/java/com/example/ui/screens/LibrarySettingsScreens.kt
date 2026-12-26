@@ -893,6 +893,14 @@ fun AboutScreen(
                         AboutRow("Native Rust .so Loaded", if (NativeBridge.isRustNativeLoaded) "Yes (ARM64 JNI)" else "Kotlin fallback (build rust_core with cargo-ndk)")
                         GroupedSeparator()
                         AboutRow("Cold Start", "${state.coldStartMs} ms")
+                        state.nativeHealthSummary?.let { h ->
+                            GroupedSeparator()
+                            AboutRow("Engine Health", "${h.status} (${h.rendererCrashes} crashes, ${h.oomWarnings} OOM)")
+                        }
+                        state.securityAuditSummary?.let { s ->
+                            GroupedSeparator()
+                            AboutRow("Security Posture", "${s.posture} (${s.totalEvents} events)")
+                        }
                         GroupedSeparator()
                         AboutRow("Local Database", "Room SQLite (device-only)")
                         GroupedSeparator()

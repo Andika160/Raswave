@@ -15,13 +15,11 @@ import android.webkit.WebView
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
 
 /**
  * Ultra-lightweight, memory-bounded LRU cache for real website favicons
@@ -70,11 +68,11 @@ object VisualCache {
     }
 
     private val httpClient by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(4, TimeUnit.SECONDS)
-            .readTimeout(5, TimeUnit.SECONDS)
-            .followRedirects(true)
-            .build()
+        SharedHttpPool.client(
+            connectTimeoutSecs = 4L,
+            readTimeoutSecs = 5L,
+            followRedirects = true
+        )
     }
     private val inFlightFavicons = ConcurrentHashMap.newKeySet<String>()
     private val failedFetchTimestamps = ConcurrentHashMap<String, Long>()
@@ -302,5 +300,107 @@ object VisualCache {
     fun clearThumbnails() {
         thumbMem.evictAll()
         _thumbnailVersion.value++
+    }
+
+    fun trimMemoryCaches(maxThumbnails: Int, maxFavicons: Int) {
+        runCatching {
+            thumbMem.trimToSize(maxThumbnails.coerceAtLeast(0))
+            faviconMem.trimToSize(maxFavicons.coerceAtLeast(0))
+            _thumbnailVersion.value++
+        }
+    }
+
+    fun faviconDiskBytes(context: Context): Long =
+        faviconDirBytes(File(context.cacheDir, "favicons"))
+
+    internal fun faviconDirBytes(dir: File): Long {
+        if (!dir.exists() || !dir.isDirectory) return 0L
+        var total = 0L
+        dir.listFiles()?.forEach { f ->
+            if (f.isFile) total += f.length()
+        }
+        return total
+    }
+
+    fun pruneFaviconDiskCache(
+        context: Context,
+        targetMaxBytes: Long = 12L * 1024L * 1024L,
+        maxFiles: Int = 250,
+        maxAgeSecs: Long = 30L * 24L * 3600L,
+        nowEpochSecs: Long = System.currentTimeMillis() / 1000L
+    ): Int = pruneFaviconDir(
+        dir = File(context.cacheDir, "favicons"),
+        targetMaxBytes = targetMaxBytes,
+        maxFiles = maxFiles,
+        maxAgeSecs = maxAgeSecs,
+        nowEpochSecs = nowEpochSecs
+    )
+
+    internal fun pruneFaviconDir(
+        dir: File,
+        targetMaxBytes: Long,
+        maxFiles: Int,
+        maxAgeSecs: Long,
+        nowEpochSecs: Long
+    ): Int {
+        if (!dir.exists() || !dir.isDirectory) return 0
+        val files = dir.listFiles()?.filter { it.isFile }.orEmpty()
+        if (files.isEmpty()) return 0
+
+        val evictNames = selectFaviconEvictions(
+            files = files,
+            targetMaxBytes = targetMaxBytes,
+            maxFiles = maxFiles,
+            maxAgeSecs = maxAgeSecs,
+            nowEpochSecs = nowEpochSecs
+        )
+        if (evictNames.isEmpty()) return 0
+
+        val byName = files.associateBy { it.name }
+        var deleted = 0
+        evictNames.forEach { name ->
+            if (byName[name]?.delete() == true) {
+                deleted++
+            }
+        }
+        return deleted
+    }
+
+    internal fun selectFaviconEvictions(
+        files: List<File>,
+        targetMaxBytes: Long,
+        maxFiles: Int,
+        maxAgeSecs: Long,
+        nowEpochSecs: Long
+    ): List<String> {
+        if (files.isEmpty()) return emptyList()
+        val tsv = files.joinToString("\n") { f ->
+            val modifiedSecs = (f.lastModified() / 1000L).coerceAtLeast(0L)
+            "${f.name}\t${f.length().coerceAtLeast(0L)}\t$modifiedSecs"
+        }
+        NativeBridge.selectCacheEvictions(
+            entriesTsv = tsv,
+            targetMaxBytes = targetMaxBytes,
+            maxFiles = maxFiles,
+            maxAgeSecs = maxAgeSecs,
+            nowEpochSecs = nowEpochSecs
+        )?.let { return it }
+
+        val ordered = files.sortedBy { it.lastModified() }
+        var totalBytes = ordered.sumOf { it.length().coerceAtLeast(0L) }
+        var totalCount = ordered.size
+        val toEvict = mutableListOf<String>()
+        for (f in ordered) {
+            val modSecs = (f.lastModified() / 1000L).coerceAtLeast(0L)
+            val expired = maxAgeSecs > 0L && nowEpochSecs > modSecs && (nowEpochSecs - modSecs) >= maxAgeSecs
+            val overBytes = totalBytes > targetMaxBytes
+            val overCount = maxFiles > 0 && totalCount > maxFiles
+            if (expired || overBytes || overCount) {
+                toEvict += f.name
+                totalBytes = (totalBytes - f.length().coerceAtLeast(0L)).coerceAtLeast(0L)
+                totalCount = (totalCount - 1).coerceAtLeast(0)
+            }
+        }
+        return toEvict
     }
 }
