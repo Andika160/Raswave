@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -1502,8 +1503,11 @@ fun GithubReleaseUpdateDialog(
                         )
                     }
                     Column(modifier = Modifier.weight(1f)) {
+                        val cleanTag = release?.tagName?.trim()?.removePrefix("v")?.removePrefix("V").orEmpty()
                         Text(
                             text = when {
+                                release != null && cleanTag.isNotBlank() ->
+                                    String.format(strings.versionAvailableFormat, cleanTag)
                                 release != null -> release.name.ifBlank { strings.updateAvailableTitle }
                                 else -> strings.appUpdatesTitle
                             },
@@ -1524,43 +1528,46 @@ fun GithubReleaseUpdateDialog(
                     }
                 }
 
-                if (release != null) {
+                val formattedChangelog = remember(release?.body) {
+                    release?.body.orEmpty()
+                        .replace("\r\n", "\n")
+                        .replace('\r', '\n')
+                        .trim()
+                }
+                AnimatedVisibility(
+                    visible = release != null && formattedChangelog.isNotBlank(),
+                    enter = fadeIn() + expandVertically(),
+                    exit = fadeOut() + shrinkVertically()
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 180.dp)
+                                .verticalScroll(rememberScrollState())
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = formattedChangelog,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                }
+
+                if (release != null && formattedChangelog.isBlank()) {
                     Text(
                         text = strings.updatePopupSubtitle,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                }
-
-                AnimatedVisibility(
-                    visible = release != null && release.body.isNotBlank(),
-                    enter = fadeIn() + expandVertically(),
-                    exit = fadeOut() + shrinkVertically()
-                ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            text = strings.changelogLabel,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-                            border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(
-                                text = release?.body.orEmpty(),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(160.dp)
-                                    .verticalScroll(rememberScrollState())
-                                    .padding(14.dp)
-                            )
-                        }
-                    }
                 }
 
                 AnimatedVisibility(
@@ -1575,9 +1582,9 @@ fun GithubReleaseUpdateDialog(
                                 modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(999.dp))
                             )
                             Text(
-                                text = "${updateState.downloadProgress}%",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary
+                                text = "${strings.downloadingUpdatesLabel} ${updateState.downloadProgress}%",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         } else {
                             LinearProgressIndicator(
@@ -1586,6 +1593,12 @@ fun GithubReleaseUpdateDialog(
                             if (updateState.checking) {
                                 Text(
                                     text = strings.checkingUpdatesLabel,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            } else if (updateState.downloading) {
+                                Text(
+                                    text = "${strings.downloadingUpdatesLabel} 0%",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )

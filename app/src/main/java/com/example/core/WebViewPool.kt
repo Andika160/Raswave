@@ -342,6 +342,8 @@ interface WebViewCallbacks {
     fun isTabPrivate(tabId: Long): Boolean
     fun onRenderProcessGone(tabId: Long, didCrash: Boolean)
     fun onOpenUrlInNewTab(sourceTabId: Long, url: String)
+    fun onCreatePopupTab(sourceTabId: Long): TabItem?
+    fun onClosePopupTab(tabId: Long)
     fun getEnabledExtensions(): List<BrowserExtension>
     fun onSwitchSearchEngineAndSearch(
         tabId: Long,
@@ -876,9 +878,16 @@ class WebViewPool(
                     return true
                 }
 
+                val isRedirect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    request?.isRedirect == true
+                } else {
+                    false
+                }
+                val bypassRewrite = shouldBypassUrlRewrite(rawUrl, isRedirect)
+
                 var finalUrl = rawUrl
                 var upgraded = false
-                if (settings.httpsFirst && finalUrl.startsWith("http://", true)) {
+                if (!bypassRewrite && settings.httpsFirst && finalUrl.startsWith("http://", true)) {
                     val up = UrlSanitizer.upgradeToHttps(finalUrl)
                     if (up != finalUrl) {
                         finalUrl = up
@@ -886,7 +895,7 @@ class WebViewPool(
                     }
                 }
 
-                if (settings.stripTrackingParams) {
+                if (!bypassRewrite && settings.stripTrackingParams) {
                     val nativeCleaned = NativeBridge.stripTrackingParams(finalUrl)
                     if (nativeCleaned != null && nativeCleaned != finalUrl) {
                         finalUrl = nativeCleaned
@@ -903,11 +912,6 @@ class WebViewPool(
                 val previousHost = currentPageHosts[tabId].orEmpty()
                     .ifBlank { UrlSanitizer.extractHost(view?.url.orEmpty()) }
                 val recentTouch = (System.currentTimeMillis() - (lastInteractionAt[tabId] ?: 0L)) in 0L..8_000L
-                val isRedirect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                    request?.isRedirect == true
-                } else {
-                    false
-                }
                 val hasUserTrigger = (request?.hasGesture() == true) || recentTouch
 
                 if (shouldOpenCrossSiteInNewTab(
@@ -942,7 +946,7 @@ class WebViewPool(
                 }
                 currentPageHosts[tabId] = UrlSanitizer.extractHost(finalUrl)
 
-                return if (finalUrl != rawUrl) {
+                return if (!bypassRewrite && finalUrl != rawUrl) {
                     val headers = buildPrivacyHeaders(settings)
                     view?.loadUrl(finalUrl, headers)
                     true
@@ -991,7 +995,8 @@ class WebViewPool(
                 val u = url.orEmpty()
                 val settings = callbacks.getCurrentSettings()
                 if (settings.javascriptEnabled && u.startsWith("http")) {
-                    if (settings.fingerprintProtectionEnabled) {
+                    val commitHost = UrlSanitizer.extractHost(u)
+                    if (settings.fingerprintProtectionEnabled && !isAuthHost(commitHost)) {
                         val strict = settings.protectionLevel == ProtectionLevel.STRICT
                         view?.evaluateJavascript(
                             FingerprintShield.buildMitigationScript(strict, settings.sendDoNotTrack),
@@ -1241,88 +1246,19 @@ class WebViewPool(
                     return false
                 }
 
-                val sourceHost = currentPageHosts[tabId].orEmpty()
-                    .ifBlank { UrlSanitizer.extractHost(parent.url.orEmpty()) }
-                val tempWebView = WebView(parent.context).apply {
-                    this.settings.javaScriptEnabled = true
-                }
-                var handled = false
-                fun cleanupTemp() {
-                    runCatching {
-                        tempWebView.stopLoading()
-                        tempWebView.destroy()
-                    }
-                }
-                fun handleTargetUrl(rawUrl: String): Boolean {
-                    if (handled) return true
-                    if (rawUrl.isBlank() || rawUrl == "about:blank") return false
-                    if (!UrlSanitizer.isSafeExternalScheme(rawUrl)) {
-                        handled = true
-                        tryLaunchExternalApp(parent.context, rawUrl, parent)
-                        tempWebView.post { cleanupTemp() }
-                        return true
-                    }
-                    handled = true
-                    var finalUrl = rawUrl
-                    if (settings.httpsFirst && finalUrl.startsWith("http://", true)) {
-                        finalUrl = UrlSanitizer.upgradeToHttps(finalUrl)
-                    }
-                    if (settings.stripTrackingParams) {
-                        val nativeCleaned = NativeBridge.stripTrackingParams(finalUrl)
-                        finalUrl = if (nativeCleaned != null && nativeCleaned != finalUrl) {
-                            nativeCleaned
-                        } else {
-                            UrlSanitizer.stripTrackingParams(finalUrl).first
-                        }
-                    }
-                    val targetHost = UrlSanitizer.extractHost(finalUrl)
-                    if (adBlockEngine.isKnownThreatDomain(targetHost)) {
-                        callbacks.onSecurityWarning(
-                            SecurityWarningState(
-                                url = finalUrl,
-                                host = targetHost,
-                                reason = "Domain matched Raswave Malvertising / Crypto-Miner blocklist.",
-                                isCertificateError = false
-                            )
-                        )
-                    } else {
-                        val decision = adBlockEngine.evaluate(finalUrl, sourceHost, settings)
-                        if (decision.blocked) {
-                            callbacks.onRequestBlocked(tabId, decision)
-                        } else {
-                            callbacks.onOpenUrlInNewTab(tabId, finalUrl)
-                        }
-                    }
-                    tempWebView.post { cleanupTemp() }
-                    return true
-                }
-
-                tempWebView.webViewClient = object : WebViewClient() {
-                    override fun shouldOverrideUrlLoading(
-                        wv: WebView?,
-                        req: WebResourceRequest?
-                    ): Boolean {
-                        val rawUrl = req?.url?.toString().orEmpty()
-                        return handleTargetUrl(rawUrl)
-                    }
-
-                    override fun onPageStarted(wv: WebView?, url: String?, favicon: Bitmap?) {
-                        val u = url.orEmpty()
-                        if (u.isNotBlank() && u != "about:blank") {
-                            handleTargetUrl(u)
-                        }
-                    }
-                }
-                tempWebView.postDelayed({
-                    if (!handled) {
-                        handled = true
-                        cleanupTemp()
-                    }
-                }, 5000L)
-
-                transport.webView = tempWebView
+                // Attach a real managed popup tab WebView directly via WebViewTransport
+                // so window.opener, OAuth postMessage(), and window.close() remain intact.
+                val popupTab = callbacks.onCreatePopupTab(tabId) ?: return false
+                val hostCtx = contextWrappers[tabId]?.baseContext ?: parent.context
+                val childWebView = getOrCreate(popupTab, hostCtx)
+                transport.webView = childWebView
                 resultMsg.sendToTarget()
                 return true
+            }
+
+            override fun onCloseWindow(window: WebView?) {
+                if (!pool.containsKey(tabId)) return
+                callbacks.onClosePopupTab(tabId)
             }
 
             override fun onShowFileChooser(
@@ -1605,14 +1541,30 @@ class WebViewPool(
             return 0L
         }
 
-        private val authPathHints = listOf("/oauth", "/authorize", "/login", "/signin", "/sso")
+        private val authPathHints = listOf("/oauth", "/authorize", "/login", "/signin", "/sso", "/gsi/")
         private val authHosts = setOf(
             "accounts.google.com",
+            "oauth2.googleapis.com",
             "appleid.apple.com",
             "login.microsoftonline.com",
             "login.live.com",
             "auth0.com"
         )
+
+        fun isAuthHost(host: String): Boolean {
+            val clean = UrlSanitizer.normalizeHost(host)
+            if (clean.isBlank()) return false
+            return clean in authHosts || clean.startsWith("sso.") || clean.startsWith("auth.") ||
+                clean.endsWith(".firebaseapp.com") || clean.endsWith(".auth0.com")
+        }
+
+        fun shouldBypassUrlRewrite(rawUrl: String, isRedirect: Boolean): Boolean {
+            if (isRedirect) return true
+            val host = UrlSanitizer.extractHost(rawUrl)
+            if (isAuthHost(host)) return true
+            val lowerUrl = rawUrl.lowercase()
+            return authPathHints.any { lowerUrl.contains(it) }
+        }
 
         fun shouldOpenCrossSiteInNewTab(
             sourceHost: String,

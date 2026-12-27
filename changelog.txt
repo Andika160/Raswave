@@ -1,0 +1,5 @@
+- Perbaikan layar hitam saat login Google (OAuth popup kini menjaga koneksi window.opener, menangani window.close(), dan melewati rewrite URL/fingerprint shield pada halaman autentikasi)
+- Optimasi memori wallpaper kustom: bitmap otomatis dilepas saat membuka halaman web, pindah layar, atau aplikasi di background
+- Menambahkan label versi (Stable)/(Beta) dan jalur update Beta di Pengaturan > Umum (default mati, tidak menurunkan versi)
+- Menambahkan dukungan changelog teks langsung di popup pembaruan dalam aplikasi beserta indikator progres unduhan
+- Menambahkan menu tekan-lama (link, gambar, gambar berlink), mode gelap halaman web (algorithmic darkening), dan shortcut ke layar utama

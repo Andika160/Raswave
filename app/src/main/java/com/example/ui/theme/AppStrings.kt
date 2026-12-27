@@ -196,7 +196,9 @@ data class AppStrings(
 
     // Release channel updates
     val betaUpdatesTitle: String,
-    val betaUpdatesSubtitle: String
+    val betaUpdatesSubtitle: String,
+    val versionAvailableFormat: String,
+    val downloadingUpdatesLabel: String
 )
 
 val EnglishStrings = AppStrings(
@@ -367,7 +369,9 @@ val EnglishStrings = AppStrings(
     shortcutUnsupported = "This launcher doesn't support Home screen shortcuts",
     shortcutFailed = "Couldn't create shortcut for this page",
     betaUpdatesTitle = "Include Beta updates",
-    betaUpdatesSubtitle = "Beta versions may be unstable. Turning this off does not downgrade your installed version."
+    betaUpdatesSubtitle = "Beta versions may be unstable. Turning this off does not downgrade your installed version.",
+    versionAvailableFormat = "Version %s is available",
+    downloadingUpdatesLabel = "Downloading..."
 )
 
 val IndonesianStrings = AppStrings(
@@ -538,7 +542,9 @@ val IndonesianStrings = AppStrings(
     shortcutUnsupported = "Launcher ini tidak mendukung shortcut layar utama",
     shortcutFailed = "Gagal membuat shortcut untuk halaman ini",
     betaUpdatesTitle = "Ikut update Beta",
-    betaUpdatesSubtitle = "Versi Beta mungkin belum stabil. Mematikan pilihan ini tidak menurunkan versi yang sudah terpasang."
+    betaUpdatesSubtitle = "Versi Beta mungkin belum stabil. Mematikan pilihan ini tidak menurunkan versi yang sudah terpasang.",
+    versionAvailableFormat = "Versi %s tersedia",
+    downloadingUpdatesLabel = "Mengunduh..."
 )
 
 fun appStringsFor(language: AppLanguage): AppStrings = when (language) {

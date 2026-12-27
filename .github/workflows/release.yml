@@ -58,11 +58,16 @@ jobs:
           keytool -changealias -keystore "$KEYSTORE_PATH" -alias app -destalias upload -storepass "$STORE_PASSWORD"
           gradle assembleRelease
           cp app/build/outputs/apk/release/*.apk app.apk
-          if [ "$CHANNEL" = "beta" ]; then
-            gh release create "v$VERSION_NAME" app.apk --title "$VERSION_NAME" --generate-notes --prerelease
+          RELEASE_ARGS=("v$VERSION_NAME" app.apk --title "$VERSION_NAME")
+          if [ -s changelog.txt ] && [ -n "$(tr -d '[:space:]' < changelog.txt)" ]; then
+            RELEASE_ARGS+=(--notes-file changelog.txt)
           else
-            gh release create "v$VERSION_NAME" app.apk --title "$VERSION_NAME" --generate-notes
+            RELEASE_ARGS+=(--generate-notes)
           fi
+          if [ "$CHANNEL" = "beta" ]; then
+            RELEASE_ARGS+=(--prerelease)
+          fi
+          gh release create "${RELEASE_ARGS[@]}"
         env:
           STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}

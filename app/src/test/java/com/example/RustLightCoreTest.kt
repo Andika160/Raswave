@@ -1245,4 +1245,18 @@ class RustLightCoreTest {
         assertTrue(picked.isPrerelease)
         assertEquals("https://example.com/1.10.0.apk", picked.apkDownloadUrl)
     }
+
+    @Test
+    fun `auth hosts and oauth redirects bypass url rewrite and fingerprint spoofing`() {
+        assertTrue(WebViewPool.isAuthHost("accounts.google.com"))
+        assertTrue(WebViewPool.isAuthHost("oauth2.googleapis.com"))
+        assertTrue(WebViewPool.isAuthHost("my-app.firebaseapp.com"))
+        assertTrue(WebViewPool.isAuthHost("auth.example.com"))
+        assertFalse(WebViewPool.isAuthHost("news.example.com"))
+
+        assertTrue(WebViewPool.shouldBypassUrlRewrite("https://accounts.google.com/o/oauth2/v2/auth?si=keep", isRedirect = false))
+        assertTrue(WebViewPool.shouldBypassUrlRewrite("https://example.com/gsi/transform", isRedirect = false))
+        assertTrue(WebViewPool.shouldBypassUrlRewrite("https://example.com/callback?code=123", isRedirect = true))
+        assertFalse(WebViewPool.shouldBypassUrlRewrite("https://news.example.com/article?utm_source=x", isRedirect = false))
+    }
 }

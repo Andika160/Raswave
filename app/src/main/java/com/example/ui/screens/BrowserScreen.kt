@@ -99,6 +99,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -138,7 +139,11 @@ import com.example.core.BrowserSettings
 import com.example.core.BrowserUiState
 import com.example.core.HistoryEntity
 import com.example.core.PageTranslator
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.core.PullAwareWebView
+import com.example.core.ScreenRoute
 import com.example.core.StartPageBackground
 import com.example.core.TabItem
 import com.example.core.TabTranslationState
@@ -336,20 +341,52 @@ fun BrowserScreen(
         ThemeMode.LIGHT -> false
     }
 
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var isAppStarted by remember(lifecycleOwner) {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+    }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> isAppStarted = true
+                Lifecycle.Event.ON_STOP -> isAppStarted = false
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val wallpaperMaxDim = remember(context) {
+        val dm = context.resources.displayMetrics
+        maxOf(dm.widthPixels, dm.heightPixels).coerceIn(512, WallpaperStore.DEFAULT_MAX_DIMENSION)
+    }
+    val shouldLoadWallpaper = activeTab.isHome &&
+        state.currentRoute == ScreenRoute.BROWSER &&
+        isAppStarted &&
+        state.settings.customWallpaperPath.isNotBlank()
+
     val wallpaperBitmap by produceState<Bitmap?>(
         initialValue = null,
         key1 = state.settings.customWallpaperPath,
-        key2 = activeTab.isHome
+        key2 = shouldLoadWallpaper
     ) {
-        value = if (activeTab.isHome && state.settings.customWallpaperPath.isNotBlank()) {
-            withContext(Dispatchers.IO) {
-                WallpaperStore.loadWallpaperBitmap(state.settings.customWallpaperPath)
-            }
+        if (!shouldLoadWallpaper) {
+            value = null
         } else {
-            null
+            val loaded = withContext(Dispatchers.IO) {
+                WallpaperStore.loadWallpaperBitmap(
+                    path = state.settings.customWallpaperPath,
+                    maxDimension = wallpaperMaxDim
+                )
+            }
+            value = loaded
+        }
+        awaitDispose {
+            value = null
         }
     }
-    val hasCustomWallpaper = activeTab.isHome && wallpaperBitmap != null && !wallpaperBitmap!!.isRecycled
+    val hasCustomWallpaper = shouldLoadWallpaper && wallpaperBitmap != null && !wallpaperBitmap!!.isRecycled
 
     LaunchedEffect(isEditing) {
         if (isEditing) {
@@ -502,7 +539,7 @@ fun BrowserScreen(
                                             reload()
                                         }
                                     }
-                                    if (wv.url.isNullOrBlank() && activeTab.url.isNotBlank()) {
+                                    if (wv.url.isNullOrBlank() && activeTab.url.isNotBlank() && activeTab.url != "about:blank") {
                                         webViewPool.restoreOrLoadTab(activeTab, activityCtx)
                                     }
                                     wv

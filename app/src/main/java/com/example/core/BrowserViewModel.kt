@@ -157,6 +157,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private var lastMaintenanceMs: Long = 0L
     @Volatile
     private var releaseChannelFetchedThisSession: Boolean = false
+    private val popupParents = java.util.concurrent.ConcurrentHashMap<Long, Long>()
 
     init {
         viewModelScope.launch {
@@ -646,13 +647,23 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             )
         }
 
+        val preferredParent = popupParents.remove(tabId)
+        popupParents.entries.removeIf { it.value == tabId }
         if (remaining.isEmpty()) {
             val replacement = TabItem(id = tabIdSeq.incrementAndGet(), title = "New Tab")
             _uiState.update {
                 it.copy(tabs = listOf(replacement), activeTabId = replacement.id, closedTabStack = newClosed)
             }
         } else {
-            val nextActive = if (state.activeTabId == tabId) remaining.last().id else state.activeTabId
+            val nextActive = if (state.activeTabId == tabId) {
+                if (preferredParent != null && remaining.any { it.id == preferredParent }) {
+                    preferredParent
+                } else {
+                    remaining.last().id
+                }
+            } else {
+                state.activeTabId
+            }
             _uiState.update {
                 it.copy(tabs = remaining, activeTabId = nextActive, closedTabStack = newClosed)
             }
@@ -1826,7 +1837,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             forceLowRam = forceLow,
             trimLevel = trimLevel
         )
-        val suspendSet = plan.suspendTabIds.toSet()
+        val protectedParentIds = popupParents.values.toSet()
+        val suspendSet = plan.suspendTabIds.filterNot { it in protectedParentIds }.toSet()
         suspendSet.forEach { tabId ->
             webViewPool.saveLiveTabState(tabId)
             webViewPool.suspendTab(tabId)
@@ -1886,7 +1898,13 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private fun persistNormalTabs() {
         val st = _uiState.value
         if (st.settings.restoreTabsOnStartup) {
-            sessionPersistScope.launch { repository.saveTabs(st.tabs, st.activeTabId) }
+            val persistable = st.tabs.filterNot { it.url == "about:blank" }
+            val fallbackActive = if (persistable.any { it.id == st.activeTabId }) {
+                st.activeTabId
+            } else {
+                persistable.lastOrNull()?.id ?: st.activeTabId
+            }
+            sessionPersistScope.launch { repository.saveTabs(persistable, fallbackActive) }
         }
     }
 
@@ -2294,6 +2312,51 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 groupName = group,
                 parentTabId = parentTab?.id
             )
+        }
+    }
+
+    override fun onCreatePopupTab(sourceTabId: Long): TabItem? {
+        val state = _uiState.value
+        val parentTab = state.tabs.firstOrNull { it.id == sourceTabId }
+        val isPriv = parentTab?.isPrivate ?: state.activeTab.isPrivate
+        val group = if (isPriv) "Private" else (parentTab?.groupName ?: "General")
+        if (parentTab != null && !parentTab.isHome && !parentTab.isSuspended) {
+            webViewPool.saveLiveTabState(parentTab.id)
+            webViewPool.captureThumbnail(parentTab.id)
+        }
+        val popupTab = TabItem(
+            id = tabIdSeq.incrementAndGet(),
+            url = "about:blank",
+            title = if (state.settings.language == AppLanguage.INDONESIAN) "Memuat..." else "Loading...",
+            isPrivate = isPriv,
+            groupName = group,
+            parentTabId = parentTab?.id,
+            isLoading = true,
+            loadProgress = 10,
+            lastActiveAt = System.currentTimeMillis()
+        )
+        if (parentTab != null) {
+            popupParents[popupTab.id] = parentTab.id
+        }
+        _uiState.update { st ->
+            st.copy(
+                tabs = st.tabs + popupTab,
+                activeTabId = popupTab.id,
+                currentRoute = ScreenRoute.BROWSER,
+                menuSheetVisible = false,
+                shieldSheetVisible = false
+            )
+        }
+        return popupTab
+    }
+
+    override fun onClosePopupTab(tabId: Long) {
+        viewModelScope.launch(Dispatchers.Main.immediate) {
+            if (_uiState.value.tabs.any { it.id == tabId }) {
+                closeTab(tabId)
+            } else {
+                popupParents.remove(tabId)
+            }
         }
     }
 
