@@ -408,9 +408,10 @@ fun AboutScreen(
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Row(
+                            modifier = Modifier.weight(1f),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
@@ -423,7 +424,9 @@ fun AboutScreen(
                             Text(
                                 text = strings.licenseCodeUsedTitle,
                                 style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.primary
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                         TextButton(
@@ -432,7 +435,10 @@ fun AboutScreen(
                                 cm?.setPrimaryClip(ClipData.newPlainText(lic.name, lic.codeSnippet))
                                 copiedLicenseId = lic.id
                             },
-                            modifier = Modifier.testTag("copy_license_code_${lic.id}")
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("copy_license_code_${lic.id}")
                         ) {
                             Icon(
                                 imageVector = Icons.Default.ContentCopy,
@@ -442,7 +448,9 @@ fun AboutScreen(
                             Spacer(Modifier.width(4.dp))
                             Text(
                                 text = if (copiedLicenseId == lic.id) strings.codeCopiedLabel else strings.copyCodeLabel,
-                                style = MaterialTheme.typography.labelSmall
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                maxLines = 1,
+                                softWrap = false
                             )
                         }
                     }
@@ -492,7 +500,11 @@ fun AboutScreen(
                     onClick = { selectedLicense = null },
                     modifier = Modifier.testTag("close_license_dialog")
                 ) {
-                    Text(strings.closeLabel)
+                    Text(
+                        text = strings.closeLabel,
+                        maxLines = 1,
+                        softWrap = false
+                    )
                 }
             }
         )

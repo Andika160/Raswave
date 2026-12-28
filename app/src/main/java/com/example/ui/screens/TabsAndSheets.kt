@@ -52,6 +52,7 @@ import androidx.compose.material.icons.filled.AcUnit
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AddToHomeScreen
 import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.BookmarkAdded
 import androidx.compose.material.icons.filled.Close
@@ -147,6 +148,7 @@ import com.example.ui.components.GroupedSeparator
 import com.example.ui.components.InsetGroupedSection
 import com.example.ui.components.StatusPill
 import com.example.ui.components.formatBytes
+import com.example.ui.components.raswaveSwitchColors
 import com.example.ui.theme.LocalAppStrings
 import com.example.ui.theme.PrivateAccentDark
 import com.example.ui.theme.ShieldGreenDark
@@ -1041,6 +1043,7 @@ fun ShieldsBottomSheet(
                         Switch(
                             checked = siteShieldsOn,
                             onCheckedChange = { onToggleSiteShields(host) },
+                            colors = raswaveSwitchColors(),
                             modifier = Modifier.testTag("site_shields_switch")
                         )
                     }
@@ -1056,7 +1059,11 @@ fun ShieldsBottomSheet(
                             Text("JavaScript", style = MaterialTheme.typography.bodyLarge)
                             Text("Disable for maximum speed & safety", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
-                        Switch(checked = siteJsOn, onCheckedChange = { onToggleSiteJs(host) })
+                        Switch(
+                            checked = siteJsOn,
+                            onCheckedChange = { onToggleSiteJs(host) },
+                            colors = raswaveSwitchColors()
+                        )
                     }
                 }
             }
@@ -1102,7 +1109,9 @@ fun BrowserMenuSheet(
     onDownloadPage: () -> Unit,
     onOpenWebsiteSettings: () -> Unit,
     onAddToHomeScreen: () -> Unit,
-    onSharePage: () -> Unit
+    onSharePage: () -> Unit,
+    onOpenAiMode: () -> Unit = {},
+    onAskAiThisPage: () -> Unit = {}
 ) {
     val tab = state.activeTab
     val strings = LocalAppStrings.current
@@ -1203,11 +1212,28 @@ fun BrowserMenuSheet(
                     ) { onDismiss(); onAddToHomeScreen() }
                     GroupedSeparator(startPadding = 52.dp)
                     MenuListRow(strings.websiteSettings, Icons.Default.Tune) { onDismiss(); onOpenWebsiteSettings() }
+                    if (!tab.isPrivate) {
+                        GroupedSeparator(startPadding = 52.dp)
+                        MenuListRow(
+                            title = strings.aiAskThisPage,
+                            icon = Icons.Default.AutoAwesome,
+                            testTag = "menu_ai_ask_page"
+                        ) { onDismiss(); onAskAiThisPage() }
+                    }
                 }
             }
 
             // Browser tools (canonical home for quick access; no duplicates with Settings)
             InsetGroupedSection {
+                GroupedNavRow(
+                    title = strings.aiModeTitle,
+                    icon = Icons.Default.AutoAwesome,
+                    iconTint = MaterialTheme.colorScheme.primary,
+                    valueText = "Gemini",
+                    onClick = { onDismiss(); onOpenAiMode() },
+                    testTag = "menu_ai_mode_row"
+                )
+                GroupedSeparator(startPadding = 58.dp)
                 GroupedNavRow(
                     title = strings.extensions,
                     icon = Icons.Default.Extension,
@@ -1285,6 +1311,7 @@ fun BrowserMenuSheet(
                     Switch(
                         checked = state.settings.dataSaverEnabled,
                         onCheckedChange = { onToggleDataSaver() },
+                        colors = raswaveSwitchColors(),
                         modifier = Modifier.testTag("menu_data_saver_toggle")
                     )
                 }

@@ -5,6 +5,12 @@ use once_cell::sync::Lazy;
 use std::sync::{Mutex, RwLock};
 
 use crate::adblock::{FilterEngine, FilterFlags};
+use crate::ai::{
+    dedupe_and_validate_sources, evaluate_request_policy, format_untrusted_page_block,
+    normalize_grounding_status, parse_followup_suggestions, sanitize_page_context,
+    strip_markdown_for_speech, validate_image_attachment, validate_source_url, AiPolicyInput,
+    RateLimiter,
+};
 use crate::battery::BatteryTelemetry;
 use crate::cache_index::{parse_cache_entries_tsv, select_cache_entries_to_evict};
 use crate::data_saver::{estimate_data_saver_blocked_bytes, should_open_cross_site_in_new_tab};
@@ -44,6 +50,8 @@ static NETWORK_ENGINE: Lazy<Mutex<NetworkEngine>> =
     Lazy::new(|| Mutex::new(NetworkEngine::new(32)));
 static SECURITY_AUDIT: Lazy<Mutex<SecurityAuditLog>> =
     Lazy::new(|| Mutex::new(SecurityAuditLog::new(96)));
+static AI_RATE_LIMITER: Lazy<Mutex<RateLimiter>> =
+    Lazy::new(|| Mutex::new(RateLimiter::new(1_500, 20)));
 
 #[inline]
 fn jstring_to_string(env: &mut JNIEnv, input: &JString) -> String {
@@ -81,7 +89,7 @@ pub extern "system" fn Java_com_example_core_NativeBridge_nativeEngineVersion(
     env: JNIEnv,
     _class: JClass,
 ) -> jstring {
-    string_to_jstring(&env, "rustlight_core 1.16.0-core (Rust JNI)")
+    string_to_jstring(&env, "rustlight_core 1.19.0-core (Rust JNI)")
 }
 
 #[no_mangle]
@@ -1117,3 +1125,188 @@ pub extern "system" fn Java_com_example_core_NativeBridge_nativeNormalizeTransla
     string_to_jstring(&env, normalize_lang_code(&raw))
 }
 
+// ---------- Raswave AI Mode Core (policy, sanitizer, response parser) ----------
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeAiEvaluateRequestPolicy(
+    mut env: JNIEnv,
+    _class: JClass,
+    prompt: JString,
+    mode_code: JString,
+    model_id: JString,
+    is_private_tab: jboolean,
+    includes_page_context: jboolean,
+    user_consented_page_send: jboolean,
+    now_ms: jlong,
+    last_request_ms: jlong,
+    max_prompt_chars: jint,
+    min_interval_ms: jlong,
+) -> jstring {
+    let prompt_s = jstring_to_string(&mut env, &prompt);
+    let mode_s = jstring_to_string(&mut env, &mode_code);
+    let model_s = jstring_to_string(&mut env, &model_id);
+
+    let decision = evaluate_request_policy(&AiPolicyInput {
+        prompt: &prompt_s,
+        mode_code: &mode_s,
+        model_id: &model_s,
+        is_private_tab: is_private_tab != JNI_FALSE,
+        includes_page_context: includes_page_context != JNI_FALSE,
+        user_consented_page_send: user_consented_page_send != JNI_FALSE,
+        now_ms: now_ms.max(0) as u64,
+        last_request_ms: last_request_ms.max(0) as u64,
+        max_prompt_chars: max_prompt_chars.max(0) as usize,
+        min_interval_ms: min_interval_ms.max(0) as u64,
+    });
+
+    let mut allowed = decision.allowed;
+    let mut error_code = decision.error_code;
+    let mut reason = decision.reason;
+    let mut retry_after = decision.retry_after_ms;
+
+    if allowed {
+        let mut limiter = AI_RATE_LIMITER.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(wait_ms) = limiter.try_acquire(now_ms.max(0) as u64) {
+            allowed = false;
+            error_code = "RATE_LIMITED";
+            reason = "Please wait a moment before sending another AI request.".to_string();
+            retry_after = wait_ms;
+        }
+    }
+
+    let out = format!(
+        "{}\x1f{}\x1f{}\x1f{}\x1f{}",
+        if allowed { 1 } else { 0 },
+        error_code,
+        retry_after,
+        reason,
+        decision.normalized_prompt
+    );
+    string_to_jstring(&env, out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeAiSanitizePageContext(
+    mut env: JNIEnv,
+    _class: JClass,
+    title: JString,
+    url: JString,
+    meta_description: JString,
+    content: JString,
+    selected_text: JString,
+    max_content_chars: jint,
+) -> jstring {
+    let title_s = jstring_to_string(&mut env, &title);
+    let url_s = jstring_to_string(&mut env, &url);
+    let meta_s = jstring_to_string(&mut env, &meta_description);
+    let content_s = jstring_to_string(&mut env, &content);
+    let selected_s = jstring_to_string(&mut env, &selected_text);
+
+    let sanitized = sanitize_page_context(
+        &title_s,
+        &url_s,
+        &meta_s,
+        &content_s,
+        &selected_s,
+        max_content_chars.max(0) as usize,
+    );
+    let block = format_untrusted_page_block(&sanitized);
+    let out = format!(
+        "{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}",
+        sanitized.title,
+        sanitized.url,
+        sanitized.meta_description,
+        sanitized.content,
+        sanitized.selected_text,
+        if sanitized.truncated { 1 } else { 0 },
+        sanitized.redactions_applied,
+        block
+    );
+    string_to_jstring(&env, out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeAiValidateAndDedupeSources(
+    mut env: JNIEnv,
+    _class: JClass,
+    raw_tsv: JString,
+    max_sources: jint,
+    grounding_requested: jboolean,
+) -> jstring {
+    let raw = jstring_to_string(&mut env, &raw_tsv);
+    let sources = dedupe_and_validate_sources(&raw, max_sources.max(1) as usize);
+    let status = normalize_grounding_status(grounding_requested != JNI_FALSE, sources.len());
+    let mut lines = Vec::with_capacity(sources.len() + 1);
+    lines.push(status.code().to_string());
+    for s in sources {
+        lines.push(format!("{}\t{}\t{}\t{}", s.title, s.url, s.host, s.snippet));
+    }
+    string_to_jstring(&env, lines.join("\n"))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeAiValidateSourceUrl(
+    mut env: JNIEnv,
+    _class: JClass,
+    raw_url: JString,
+) -> jstring {
+    let raw = jstring_to_string(&mut env, &raw_url);
+    match validate_source_url(&raw) {
+        Some((url, _host)) => string_to_jstring(&env, url),
+        None => string_to_jstring(&env, ""),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeAiParseFollowups(
+    mut env: JNIEnv,
+    _class: JClass,
+    raw_lines: JString,
+    max_items: jint,
+) -> jstring {
+    let raw = jstring_to_string(&mut env, &raw_lines);
+    let items = parse_followup_suggestions(&raw, max_items.max(1) as usize);
+    string_to_jstring(&env, items.join("\n"))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeAiGetLocalQuotaSnapshot(
+    env: JNIEnv,
+    _class: JClass,
+    now_ms: jlong,
+) -> jstring {
+    let guard = AI_RATE_LIMITER.lock().unwrap_or_else(|e| e.into_inner());
+    let snap = guard.snapshot(now_ms.max(0) as u64);
+    let out = format!(
+        "{}|{}|{}|{}|{}",
+        snap.used_rpm,
+        snap.max_rpm,
+        snap.remaining_rpm,
+        snap.cooldown_remaining_ms,
+        snap.window_reset_ms
+    );
+    string_to_jstring(&env, out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeAiValidateImageAttachment(
+    mut env: JNIEnv,
+    _class: JClass,
+    mime_type: JString,
+    size_bytes: jlong,
+) -> jstring {
+    let mime = jstring_to_string(&mut env, &mime_type);
+    let code = validate_image_attachment(&mime, size_bytes.max(0) as u64);
+    string_to_jstring(&env, code)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeAiStripMarkdownForSpeech(
+    mut env: JNIEnv,
+    _class: JClass,
+    raw_text: JString,
+) -> jstring {
+    let input = jstring_to_string(&mut env, &raw_text);
+    let out = strip_markdown_for_speech(&input);
+    string_to_jstring(&env, out)
+}

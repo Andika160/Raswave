@@ -64,6 +64,7 @@ import com.example.ui.components.StatusPill
 import com.example.ui.components.TopScreenHeader
 import com.example.ui.components.formatBytes
 import com.example.ui.components.formatTimeShort
+import com.example.ui.components.raswaveSwitchColors
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.ShieldGreenDark
 import com.example.ui.theme.ThreatRedDark
@@ -354,7 +355,11 @@ fun PrivacyDashboardScreen(
                                             style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily),
                                             modifier = Modifier.weight(1f)
                                         )
-                                        Switch(checked = rule.enabled, onCheckedChange = { onToggleCustomRule(rule.id, it) })
+                                        Switch(
+                                            checked = rule.enabled,
+                                            onCheckedChange = { onToggleCustomRule(rule.id, it) },
+                                            colors = raswaveSwitchColors()
+                                        )
                                         IconButton(onClick = { onDeleteCustomRule(rule.id) }) {
                                             Icon(Icons.Default.Delete, contentDescription = "Delete rule", modifier = Modifier.size(18.dp))
                                         }
@@ -386,7 +391,11 @@ fun PrivacyDashboardScreen(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
-                                Switch(checked = sub.enabled, onCheckedChange = { onToggleSubscription(sub) })
+                                Switch(
+                                    checked = sub.enabled,
+                                    onCheckedChange = { onToggleSubscription(sub) },
+                                    colors = raswaveSwitchColors()
+                                )
                             }
                             GroupedSeparator()
                         }

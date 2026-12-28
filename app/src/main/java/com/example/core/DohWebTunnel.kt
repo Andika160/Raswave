@@ -715,7 +715,7 @@ object DohWebTunnel {
         val queryPart = url.substring(qIdx + 1).substringBefore('#')
         if (queryPart.isBlank()) return null
         val pairs = queryPart.split('&')
-        val candidateKeys = listOf("q", "query", "p")
+        val candidateKeys = listOf("q", "query", "p", "text")
         for (targetKey in candidateKeys) {
             for (pair in pairs) {
                 val eq = pair.indexOf('=')

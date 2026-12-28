@@ -23,6 +23,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -31,15 +32,17 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -75,6 +78,7 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -259,7 +263,8 @@ fun BrowserScreen(
     onDismissTranslateBar: () -> Unit,
     onSelectReaderTheme: (ReaderTheme) -> Unit = {},
     onAdjustReaderFontSize: (Int) -> Unit = {},
-    onExitReaderMode: () -> Unit = {}
+    onExitReaderMode: () -> Unit = {},
+    onOpenAiMode: () -> Unit = {}
 ) {
     val strings = LocalAppStrings.current
     val context = LocalContext.current
@@ -421,14 +426,18 @@ fun BrowserScreen(
         }
 
         Column(modifier = Modifier.fillMaxSize()) {
-            // Subtle top status safe area
+            // Subtle top status & display cutout safe area
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(
-                        if (activeTab.isHome) Color.Transparent else MaterialTheme.colorScheme.surface
+                        when {
+                            isEditing -> MaterialTheme.colorScheme.background
+                            activeTab.isHome -> Color.Transparent
+                            else -> MaterialTheme.colorScheme.surface
+                        }
                     )
-                    .statusBarsPadding()
+                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
             )
 
             // Find on Page bar when active
@@ -618,134 +627,288 @@ fun BrowserScreen(
                     }
                 }
 
-                // Focused Search Interface Overlay docked directly above keyboard
+                // Focused Search Interface Overlay (100% opaque, clean context banner + suggestions/quick access)
                 androidx.compose.animation.AnimatedVisibility(
                     visible = isEditing,
                     enter = fadeIn(tween(animDuration)),
                     exit = fadeOut(tween(animDuration))
                 ) {
+                    val overlayInteraction = remember { MutableInteractionSource() }
+                    val quickAccessItems = remember(bookmarks) {
+                        val userItems = bookmarks
+                            .filterNot { it.folder.equals("Reading List", ignoreCase = true) }
+                            .map { FavoritePreset(it.title, it.url, bookmarkId = it.id) }
+                        (userItems + DefaultFavorites)
+                            .distinctBy { normalizeFavKey(it.url) }
+                            .take(4)
+                    }
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .background(MaterialTheme.colorScheme.background.copy(alpha = 0.96f))
-                            .clickable {
+                            .background(MaterialTheme.colorScheme.background)
+                            .then(
+                                if (activeTab.isPrivate) {
+                                    Modifier.background(
+                                        Brush.verticalGradient(
+                                            colors = listOf(
+                                                PrivateAccentDark.copy(alpha = if (isDark) 0.14f else 0.08f),
+                                                Color.Transparent
+                                            )
+                                        )
+                                    )
+                                } else {
+                                    Modifier
+                                }
+                            )
+                            .clickable(
+                                interactionSource = overlayInteraction,
+                                indication = null
+                            ) {
                                 isEditing = false
                                 focusManager.clearFocus()
                                 onClearSuggestions()
                             }
+                            .testTag("focused_search_overlay")
                     ) {
-                        LazyColumn(
+                        Column(
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .align(Alignment.BottomCenter)
-                                .padding(horizontal = 16.dp, vertical = 10.dp),
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
-                            reverseLayout = false
+                                .fillMaxSize()
+                                .padding(horizontal = 16.dp, vertical = 12.dp)
                         ) {
-                            val trimmedQuery = searchInput.trim()
-                            val bmMatches = if (trimmedQuery.length >= 2) {
-                                bookmarks.filter {
-                                    it.title.contains(trimmedQuery, true) || it.url.contains(trimmedQuery, true)
-                                }.take(3)
-                            } else emptyList()
-
-                            if (state.omniboxSuggestions.isNotEmpty()) {
-                                item {
-                                    Text(
-                                        "HISTORY",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
-                                    )
-                                }
-                                items(state.omniboxSuggestions.take(4), key = { "hi_${it.id}" }) { item ->
-                                    SuggestionRow(
-                                        icon = Icons.Outlined.History,
-                                        title = item.title,
-                                        subtitle = item.url,
-                                        onClick = {
-                                            isEditing = false
-                                            focusManager.clearFocus()
-                                            onClearSuggestions()
-                                            onSubmitUrl(item.url)
-                                        },
-                                        onFillQuery = {
-                                            searchInput = item.url
-                                            onOmniboxQueryChange(item.url)
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = if (activeTab.isPrivate) {
+                                    PrivateAccentDark.copy(alpha = if (isDark) 0.18f else 0.10f)
+                                } else {
+                                    MaterialTheme.colorScheme.surface
+                                },
+                                border = BorderStroke(
+                                    width = 0.5.dp,
+                                    color = if (activeTab.isPrivate) {
+                                        PrivateAccentDark.copy(alpha = 0.45f)
+                                    } else {
+                                        MaterialTheme.colorScheme.outlineVariant
+                                    }
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("focused_search_context_banner")
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(32.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(
+                                                if (activeTab.isPrivate) {
+                                                    PrivateAccentDark.copy(alpha = 0.22f)
+                                                } else {
+                                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+                                                }
+                                            ),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = if (activeTab.isPrivate) Icons.Default.VisibilityOff else Icons.Default.Search,
+                                            contentDescription = null,
+                                            tint = if (activeTab.isPrivate) PrivateAccentDark else MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = if (activeTab.isPrivate) {
+                                                strings.privateBrowsingTitle
+                                            } else {
+                                                String.format(strings.searchViaFormat, state.settings.searchEngine.label)
+                                            },
+                                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        val subtitleText = when {
+                                            activeTab.isPrivate -> strings.privateSearchBannerHint
+                                            !activeTab.isHome && activeTab.host.isNotBlank() -> activeTab.host
+                                            else -> strings.searchOrEnterWebsite
                                         }
-                                    )
+                                        Text(
+                                            text = subtitleText,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Surface(
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = if (activeTab.isPrivate) {
+                                            PrivateAccentDark.copy(alpha = 0.20f)
+                                        } else {
+                                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
+                                        }
+                                    ) {
+                                        Text(
+                                            text = state.settings.searchEngine.label,
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                            color = if (activeTab.isPrivate) PrivateAccentDark else MaterialTheme.colorScheme.primary,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                        )
+                                    }
                                 }
                             }
 
-                            if (bmMatches.isNotEmpty()) {
-                                item {
-                                    Text(
-                                        "BOOKMARKS",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
-                                    )
-                                }
-                                items(bmMatches, key = { "bm_${it.id}" }) { bm ->
-                                    SuggestionRow(
-                                        icon = Icons.Default.Bookmark,
-                                        title = bm.title,
-                                        subtitle = bm.url,
-                                        onClick = {
-                                            isEditing = false
-                                            focusManager.clearFocus()
-                                            onClearSuggestions()
-                                            onSubmitUrl(bm.url)
-                                        }
-                                    )
-                                }
-                            }
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth()
+                            ) {
+                                LazyColumn(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .align(Alignment.BottomCenter)
+                                        .padding(top = 10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    reverseLayout = false
+                                ) {
+                                    val trimmedQuery = searchInput.trim()
+                                    val bmMatches = if (trimmedQuery.length >= 2) {
+                                        bookmarks.filter {
+                                            it.title.contains(trimmedQuery, true) || it.url.contains(trimmedQuery, true)
+                                        }.take(3)
+                                    } else emptyList()
 
-                            if (state.searchHints.isNotEmpty()) {
-                                item {
-                                    Text(
-                                        "SUGGESTIONS",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
-                                    )
-                                }
-                                items(state.searchHints, key = { "hint_$it" }) { hint ->
-                                    SuggestionRow(
-                                        icon = Icons.Default.Search,
-                                        title = hint,
-                                        subtitle = null,
-                                        onClick = {
-                                            isEditing = false
-                                            focusManager.clearFocus()
-                                            onClearSuggestions()
-                                            onSubmitUrl(hint)
-                                        },
-                                        onFillQuery = {
-                                            searchInput = hint
-                                            onOmniboxQueryChange(hint)
+                                    if (trimmedQuery.isEmpty() && quickAccessItems.isNotEmpty()) {
+                                        item {
+                                            Text(
+                                                text = strings.quickAccessTitle.uppercase(),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                                            )
                                         }
-                                    )
-                                }
-                            }
+                                        items(quickAccessItems, key = { "qa_${it.url}" }) { fav ->
+                                            SuggestionRow(
+                                                icon = Icons.Default.Public,
+                                                title = fav.label,
+                                                subtitle = UrlSanitizer.extractHost(fav.url).ifBlank { fav.url },
+                                                onClick = {
+                                                    isEditing = false
+                                                    focusManager.clearFocus()
+                                                    onClearSuggestions()
+                                                    onSubmitUrl(fav.url)
+                                                }
+                                            )
+                                        }
+                                    }
 
-                            if (trimmedQuery.isNotEmpty()) {
-                                val isUrlLike = trimmedQuery.startsWith("http://", true) ||
-                                    trimmedQuery.startsWith("https://", true) ||
-                                    (!trimmedQuery.contains(' ') && trimmedQuery.contains('.'))
-                                item(key = "direct_query_hint") {
-                                    SuggestionRow(
-                                        icon = if (isUrlLike) Icons.Default.Public else Icons.Default.Search,
-                                        title = if (isUrlLike) "Go to $trimmedQuery" else "Search for \"$trimmedQuery\"",
-                                        subtitle = if (isUrlLike) "Open website" else state.settings.searchEngine.label,
-                                        highlight = true,
-                                        onClick = {
-                                            isEditing = false
-                                            focusManager.clearFocus()
-                                            onClearSuggestions()
-                                            onSubmitUrl(trimmedQuery)
+                                    if (state.omniboxSuggestions.isNotEmpty()) {
+                                        item {
+                                            Text(
+                                                "HISTORY",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                                            )
                                         }
-                                    )
+                                        items(state.omniboxSuggestions.take(4), key = { "hi_${it.id}" }) { item ->
+                                            SuggestionRow(
+                                                icon = Icons.Outlined.History,
+                                                title = item.title,
+                                                subtitle = item.url,
+                                                onClick = {
+                                                    isEditing = false
+                                                    focusManager.clearFocus()
+                                                    onClearSuggestions()
+                                                    onSubmitUrl(item.url)
+                                                },
+                                                onFillQuery = {
+                                                    searchInput = item.url
+                                                    onOmniboxQueryChange(item.url)
+                                                }
+                                            )
+                                        }
+                                    }
+
+                                    if (bmMatches.isNotEmpty()) {
+                                        item {
+                                            Text(
+                                                "BOOKMARKS",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                                            )
+                                        }
+                                        items(bmMatches, key = { "bm_${it.id}" }) { bm ->
+                                            SuggestionRow(
+                                                icon = Icons.Default.Bookmark,
+                                                title = bm.title,
+                                                subtitle = bm.url,
+                                                onClick = {
+                                                    isEditing = false
+                                                    focusManager.clearFocus()
+                                                    onClearSuggestions()
+                                                    onSubmitUrl(bm.url)
+                                                }
+                                            )
+                                        }
+                                    }
+
+                                    if (state.searchHints.isNotEmpty()) {
+                                        item {
+                                            Text(
+                                                "SUGGESTIONS",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                                            )
+                                        }
+                                        items(state.searchHints, key = { "hint_$it" }) { hint ->
+                                            SuggestionRow(
+                                                icon = Icons.Default.Search,
+                                                title = hint,
+                                                subtitle = null,
+                                                onClick = {
+                                                    isEditing = false
+                                                    focusManager.clearFocus()
+                                                    onClearSuggestions()
+                                                    onSubmitUrl(hint)
+                                                },
+                                                onFillQuery = {
+                                                    searchInput = hint
+                                                    onOmniboxQueryChange(hint)
+                                                }
+                                            )
+                                        }
+                                    }
+
+                                    if (trimmedQuery.isNotEmpty()) {
+                                        val isUrlLike = trimmedQuery.startsWith("http://", true) ||
+                                            trimmedQuery.startsWith("https://", true) ||
+                                            (!trimmedQuery.contains(' ') && trimmedQuery.contains('.'))
+                                        item(key = "direct_query_hint") {
+                                            SuggestionRow(
+                                                icon = if (isUrlLike) Icons.Default.Public else Icons.Default.Search,
+                                                title = if (isUrlLike) "Go to $trimmedQuery" else "Search for \"$trimmedQuery\"",
+                                                subtitle = if (isUrlLike) "Open website" else state.settings.searchEngine.label,
+                                                highlight = true,
+                                                onClick = {
+                                                    isEditing = false
+                                                    focusManager.clearFocus()
+                                                    onClearSuggestions()
+                                                    onSubmitUrl(trimmedQuery)
+                                                }
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -846,7 +1009,8 @@ fun BrowserScreen(
                                 ambientColor = Color.Black.copy(alpha = 0.08f),
                                 spotColor = Color.Black.copy(alpha = 0.10f)
                             )
-                            .clickable(enabled = !isEditing) { isEditing = true },
+                            .clickable(enabled = !isEditing) { isEditing = true }
+                            .testTag("omnibox_pill"),
                         shape = RoundedCornerShape(24.dp),
                         color = pillBg,
                         border = BorderStroke(
@@ -925,9 +1089,16 @@ fun BrowserScreen(
                                         isEditing = false
                                         focusManager.clearFocus()
                                         onClearSuggestions()
-                                    }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    modifier = Modifier.testTag("omnibox_cancel_button")
                                 ) {
-                                    Text(strings.cancel, style = MaterialTheme.typography.labelLarge)
+                                    Text(
+                                        text = strings.cancel,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
                                 }
                             }
                         } else {
@@ -1006,8 +1177,21 @@ fun BrowserScreen(
                                 }
 
                                 if (activeTab.isHome) {
-                                    // Keep balanced visual padding matching the left shield button
-                                    Spacer(Modifier.width(48.dp))
+                                    if (!activeTab.isPrivate) {
+                                        IconButton(
+                                            onClick = onOpenAiMode,
+                                            modifier = Modifier.testTag("omnibox_ai_button")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.AutoAwesome,
+                                                contentDescription = strings.aiModeTitle,
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(19.dp)
+                                            )
+                                        }
+                                    } else {
+                                        Spacer(Modifier.width(48.dp))
+                                    }
                                 } else {
                                     IconButton(
                                         onClick = onReloadOrStop,

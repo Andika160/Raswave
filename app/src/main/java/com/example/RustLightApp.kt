@@ -23,7 +23,7 @@ class RustLightApp : Application() {
             applicationContext,
             BrowserDatabase::class.java,
             "rustlight_browser.db"
-        ).addMigrations(BrowserDatabase.MIGRATION_1_2)
+        ).addMigrations(BrowserDatabase.MIGRATION_1_2, BrowserDatabase.MIGRATION_2_3)
             .build()
         repository = BrowserRepository(applicationContext, database)
     }

@@ -62,6 +62,7 @@ import com.example.ui.components.GroupedSeparator
 import com.example.ui.components.InsetGroupedSection
 import com.example.ui.components.StatusPill
 import com.example.ui.components.TopScreenHeader
+import com.example.ui.components.raswaveSwitchColors
 import com.example.ui.theme.LocalAppStrings
 import com.example.ui.theme.ShieldGreenDark
 import com.example.ui.theme.ThreatRedDark
@@ -419,6 +420,7 @@ private fun ExtensionRow(
             Switch(
                 checked = ext.enabled,
                 onCheckedChange = { onToggle() },
+                colors = raswaveSwitchColors(),
                 modifier = Modifier.testTag("ext_toggle_${ext.id}")
             )
         }

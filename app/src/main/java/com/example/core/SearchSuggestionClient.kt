@@ -56,6 +56,9 @@ object SearchSuggestionClient {
         SearchEngine.GOOGLE -> "https://suggestqueries.google.com/complete/search?client=firefox&q=$encodedQuery"
         SearchEngine.BRAVE -> "https://search.brave.com/api/suggest?q=$encodedQuery"
         SearchEngine.BING -> "https://api.bing.com/osjson.aspx?query=$encodedQuery"
+        SearchEngine.STARTPAGE -> "https://www.startpage.com/osuggestions?q=$encodedQuery"
+        SearchEngine.YAHOO -> "https://search.yahoo.com/sugg/ff?output=fxjson&command=$encodedQuery"
+        SearchEngine.YANDEX -> "https://suggest.yandex.com/suggest-ff.cgi?part=$encodedQuery"
     }
 
     /**

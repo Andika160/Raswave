@@ -1,14 +1,25 @@
 package com.example
 
 import android.content.Context
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.printToString
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.height
+import androidx.compose.ui.unit.width
 import androidx.test.core.app.ApplicationProvider
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -197,7 +208,10 @@ class ExampleRobolectricTest {
             context,
             com.example.core.BrowserDatabase::class.java,
             dbName
-        ).addMigrations(com.example.core.BrowserDatabase.MIGRATION_1_2)
+        ).addMigrations(
+            com.example.core.BrowserDatabase.MIGRATION_1_2,
+            com.example.core.BrowserDatabase.MIGRATION_2_3
+        )
             .allowMainThreadQueries()
             .build()
 
@@ -481,6 +495,331 @@ class ExampleRobolectricTest {
         composeRule.onNodeWithTag("license_code_block_rust_crates").assertIsDisplayed()
         composeRule.onNodeWithTag("copy_license_code_rust_crates").assertIsDisplayed()
         composeRule.onNodeWithTag("close_license_dialog").performClick()
+    }
+
+    @Test
+    @Config(sdk = [36], qualifiers = "w360dp-h780dp-xhdpi")
+    fun `narrow 360dp reader control bar keeps Keluar single-line without vertical wrap`() {
+        var exited = false
+        composeRule.setContent {
+            CompositionLocalProvider(
+                com.example.ui.theme.LocalAppStrings provides com.example.ui.theme.IndonesianStrings
+            ) {
+                Box(modifier = Modifier.width(360.dp)) {
+                    com.example.ui.screens.ReaderControlBar(
+                        currentTheme = com.example.core.ReaderTheme.SEPIA,
+                        fontSizeSp = 14,
+                        onSelectTheme = {},
+                        onAdjustFontSize = {},
+                        onExitReaderMode = { exited = true }
+                    )
+                }
+            }
+        }
+
+        val exitBounds = composeRule.onNodeWithTag("reader_exit_button")
+            .assertIsDisplayed()
+            .getUnclippedBoundsInRoot()
+        assert(exitBounds.width >= 56.dp) { "Expected single-line Keluar button width >= 56dp, got ${exitBounds.width}" }
+        assert(exitBounds.height <= 60.dp) { "Expected single-line Keluar button height <= 60dp, got ${exitBounds.height}" }
+        composeRule.onNodeWithTag("reader_theme_sepia").assertIsDisplayed()
+        composeRule.onNodeWithTag("reader_font_inc_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("reader_exit_button").performClick()
+        assertEquals(true, exited)
+    }
+
+    @Test
+    @Config(sdk = [36], qualifiers = "w360dp-h780dp-xhdpi")
+    fun `narrow 360dp about license dialog keeps Salin kode on single line`() {
+        composeRule.setContent {
+            CompositionLocalProvider(
+                com.example.ui.theme.LocalAppStrings provides com.example.ui.theme.IndonesianStrings
+            ) {
+                com.example.ui.screens.AboutScreen(
+                    state = com.example.core.BrowserUiState(
+                        settings = com.example.core.BrowserSettings(language = com.example.core.AppLanguage.INDONESIAN)
+                    ),
+                    onBack = {},
+                    onOpenUpdates = {}
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("about_list").performScrollToNode(hasTestTag("license_row_compose_m3"))
+        composeRule.onNodeWithTag("license_row_compose_m3").performClick()
+
+        val copyBtnBounds = composeRule.onNodeWithTag("copy_license_code_compose_m3")
+            .assertIsDisplayed()
+            .getUnclippedBoundsInRoot()
+        assert(copyBtnBounds.height <= 56.dp) {
+            "Expected single-line Salin kode height <= 56dp (no vertical wrap), got ${copyBtnBounds.height} x ${copyBtnBounds.width}"
+        }
+        assert(copyBtnBounds.width >= copyBtnBounds.height) {
+            "Expected horizontal Salin kode button (width >= height), got ${copyBtnBounds.width} x ${copyBtnBounds.height}"
+        }
+        composeRule.onNodeWithText("Salin kode").assertIsDisplayed()
+    }
+
+    @Test
+    @Config(sdk = [36], qualifiers = "w360dp-h780dp-xhdpi")
+    fun `narrow 360dp private mode focused search shows opaque context banner, quick access, and single-line Batal`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val pool = com.example.core.WebViewPool(
+            context = context,
+            adBlockEngine = com.example.core.AdBlockEngine(),
+            callbacks = object : com.example.core.WebViewCallbacks {
+                override fun onPageStarted(tabId: Long, url: String) {}
+                override fun onPageFinished(tabId: Long, url: String, title: String, canBack: Boolean, canForward: Boolean) {}
+                override fun onNavigationStateChanged(tabId: Long, url: String, title: String, canBack: Boolean, canForward: Boolean) {}
+                override fun onTitleChanged(tabId: Long, title: String) {}
+                override fun onProgressChanged(tabId: Long, progress: Int) {}
+                override fun onRequestBlocked(tabId: Long, decision: com.example.core.FilterDecision) {}
+                override fun onRequestFiltered(tabId: Long) {}
+                override fun onDataSaved(tabId: Long, estimatedBytes: Long) {}
+                override fun onParamsStripped(count: Int) {}
+                override fun onHttpsNavigation(upgraded: Boolean) {}
+                override fun onSecurityWarning(warning: com.example.core.SecurityWarningState) {}
+                override fun onDownloadRequested(
+                    url: String,
+                    contentDisposition: String?,
+                    mimeType: String?,
+                    contentLength: Long,
+                    userAgent: String?,
+                    referer: String?,
+                    isPrivate: Boolean
+                ) {}
+                override fun onShowFullscreen(view: android.view.View, callback: android.webkit.WebChromeClient.CustomViewCallback) {}
+                override fun onHideFullscreen() {}
+                override fun onRecordHistory(title: String, url: String) {}
+                override fun onSiteSettingsLookup(host: String): com.example.core.SiteSettingEntity? = null
+                override fun getCurrentSettings() = com.example.core.BrowserSettings(language = com.example.core.AppLanguage.INDONESIAN)
+                override fun isTabPrivate(tabId: Long) = true
+                override fun onRenderProcessGone(tabId: Long, didCrash: Boolean) {}
+                override fun onOpenUrlInNewTab(sourceTabId: Long, url: String) {}
+                override fun onCreatePopupTab(sourceTabId: Long): com.example.core.TabItem? = null
+                override fun onClosePopupTab(tabId: Long) {}
+                override fun getEnabledExtensions(): List<com.example.core.BrowserExtension> = emptyList()
+                override fun onSwitchSearchEngineAndSearch(
+                    tabId: Long,
+                    engine: com.example.core.SearchEngine,
+                    query: String,
+                    setAsDefault: Boolean
+                ) {}
+                override fun onShowFileChooser(request: com.example.core.WebFileChooserRequest) = false
+                override fun onWebContextMenu(request: com.example.core.WebContextMenuRequest) {}
+            }
+        )
+        val privateTab = com.example.core.TabItem(id = 99L, url = "", isPrivate = true)
+        composeRule.setContent {
+            CompositionLocalProvider(
+                com.example.ui.theme.LocalAppStrings provides com.example.ui.theme.IndonesianStrings
+            ) {
+                Box(modifier = Modifier.width(360.dp)) {
+                    com.example.ui.screens.BrowserScreen(
+                        state = com.example.core.BrowserUiState(
+                            tabs = listOf(privateTab),
+                            activeTabId = 99L,
+                            settings = com.example.core.BrowserSettings(
+                                language = com.example.core.AppLanguage.INDONESIAN,
+                                searchEngine = com.example.core.SearchEngine.STARTPAGE
+                            )
+                        ),
+                        webViewPool = pool,
+                        bookmarks = emptyList(),
+                        history = emptyList(),
+                        onSubmitUrl = {},
+                        onOmniboxQueryChange = {},
+                        onClearSuggestions = {},
+                        onBack = {},
+                        onForward = {},
+                        onHome = {},
+                        onReloadOrStop = {},
+                        onSharePage = {},
+                        onOpenTabs = {},
+                        onOpenMenu = {},
+                        onOpenShields = {},
+                        onOpenPrivacy = {},
+                        onFindQueryChange = {},
+                        onFindNext = {},
+                        onCloseFind = {},
+                        onContinueSuspendedTab = {},
+                        onReloadSuspendedTab = {},
+                        onExitPrivate = {},
+                        onAddFavorite = { _, _ -> },
+                        onDeleteFavorite = {},
+                        onUpdateSettings = {},
+                        onPickCustomWallpaper = {},
+                        onRemoveCustomWallpaper = {},
+                        onTranslatePage = {},
+                        onUndoTranslation = {},
+                        onDismissTranslateBar = {}
+                    )
+                }
+            }
+        }
+
+        composeRule.onNodeWithTag("omnibox_pill").performClick()
+        composeRule.onNodeWithTag("focused_search_overlay").assertIsDisplayed()
+        composeRule.onNodeWithTag("focused_search_context_banner", useUnmergedTree = true).assertIsDisplayed()
+        composeRule.onNodeWithText("Startpage", useUnmergedTree = true).assertIsDisplayed()
+        composeRule.onNodeWithText("AKSES CEPAT", useUnmergedTree = true).assertIsDisplayed()
+        composeRule.onNode(
+            hasText("Facebook") and hasAnyAncestor(hasTestTag("focused_search_overlay"))
+        ).assertIsDisplayed()
+        val cancelBounds = composeRule.onNodeWithTag("omnibox_cancel_button")
+            .assertIsDisplayed()
+            .getUnclippedBoundsInRoot()
+        assert(cancelBounds.height <= 56.dp) { "Expected single-line Batal button height <= 56dp, got ${cancelBounds.height}" }
+        composeRule.onNodeWithTag("omnibox_cancel_button").performClick()
+    }
+
+    @Test
+    fun `yahoo yandex and startpage search engines resolve urls, suggestions, and persist in repository`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        assertEquals(
+            "https://www.startpage.com/do/search?query=rust+browser",
+            com.example.core.UrlSanitizer.resolveUserInput("rust browser", com.example.core.SearchEngine.STARTPAGE, true)
+        )
+        assertEquals(
+            "https://search.yahoo.com/search?p=rust+browser",
+            com.example.core.UrlSanitizer.resolveUserInput("rust browser", com.example.core.SearchEngine.YAHOO, true)
+        )
+        assertEquals(
+            "https://yandex.com/search/?text=rust+browser",
+            com.example.core.UrlSanitizer.resolveUserInput("rust browser", com.example.core.SearchEngine.YANDEX, true)
+        )
+
+        assert(com.example.core.SearchSuggestionClient.endpointFor(com.example.core.SearchEngine.STARTPAGE, "rust").contains("startpage.com"))
+        assert(com.example.core.SearchSuggestionClient.endpointFor(com.example.core.SearchEngine.YAHOO, "rust").contains("search.yahoo.com"))
+        assert(com.example.core.SearchSuggestionClient.endpointFor(com.example.core.SearchEngine.YANDEX, "rust").contains("yandex.com"))
+        assertEquals("raswave browser", com.example.core.DohWebTunnel.extractSearchQuery("https://yandex.com/search/?text=raswave+browser"))
+
+        val db = androidx.room.Room.inMemoryDatabaseBuilder(
+            context,
+            com.example.core.BrowserDatabase::class.java
+        ).allowMainThreadQueries().build()
+        try {
+            val repo = com.example.core.BrowserRepository(context, db)
+            kotlinx.coroutines.runBlocking {
+                listOf(
+                    com.example.core.SearchEngine.STARTPAGE,
+                    com.example.core.SearchEngine.YAHOO,
+                    com.example.core.SearchEngine.YANDEX
+                ).forEach { engine ->
+                    repo.saveSettings(com.example.core.BrowserSettings(searchEngine = engine))
+                    assertEquals(engine, repo.loadSettings().searchEngine)
+                }
+            }
+        } finally {
+            db.close()
+        }
+
+        var selectedEngine = com.example.core.SearchEngine.DUCKDUCKGO
+        composeRule.setContent {
+            CompositionLocalProvider(
+                com.example.ui.theme.LocalAppStrings provides com.example.ui.theme.IndonesianStrings
+            ) {
+                com.example.ui.screens.SettingsScreen(
+                    state = com.example.core.BrowserUiState(
+                        settings = com.example.core.BrowserSettings(
+                            language = com.example.core.AppLanguage.INDONESIAN,
+                            searchEngine = com.example.core.SearchEngine.DUCKDUCKGO
+                        )
+                    ),
+                    onBack = {},
+                    onUpdateSettings = { transform -> selectedEngine = transform(com.example.core.BrowserSettings()).searchEngine },
+                    onOpenMemory = {},
+                    onOpenExtensions = {},
+                    onOpenDownloads = {},
+                    onOpenPrivacyReport = {},
+                    onOpenAbout = {},
+                    onClearAppCache = {},
+                    onClearAllData = {}
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("Pencarian").performClick()
+        composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("search_engine_startpage"))
+        composeRule.onNodeWithTag("search_engine_startpage").assertIsDisplayed()
+        composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("search_engine_yahoo"))
+        composeRule.onNodeWithTag("search_engine_yahoo").assertIsDisplayed()
+        composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("search_engine_yandex"))
+        composeRule.onNodeWithTag("search_engine_yandex").assertIsDisplayed().performClick()
+        assertEquals(com.example.core.SearchEngine.YANDEX, selectedEngine)
+    }
+
+    @Test
+    fun `unchecked switch has clear thumb and border contrast in both dark and light themes`() {
+        var darkThumbVsTrackContrast = 0.0
+        var lightThumbVsTrackContrast = 0.0
+        var darkBorderDistinct = false
+        var lightBorderDistinct = false
+
+        composeRule.setContent {
+            com.example.ui.theme.RustLightTheme(darkTheme = true, dynamicColor = false) {
+                val colors = com.example.ui.components.raswaveSwitchColors()
+                val scheme = androidx.compose.material3.MaterialTheme.colorScheme
+                darkBorderDistinct = scheme.outline != scheme.surfaceContainerHighest &&
+                    colors.uncheckedBorderColor != colors.uncheckedTrackColor
+                val thumbArgb = androidx.compose.ui.graphics.Color.let {
+                    val composite = androidx.core.graphics.ColorUtils.compositeColors(
+                        android.graphics.Color.argb(
+                            (colors.uncheckedThumbColor.alpha * 255).toInt(),
+                            (colors.uncheckedThumbColor.red * 255).toInt(),
+                            (colors.uncheckedThumbColor.green * 255).toInt(),
+                            (colors.uncheckedThumbColor.blue * 255).toInt()
+                        ),
+                        android.graphics.Color.argb(
+                            255,
+                            (colors.uncheckedTrackColor.red * 255).toInt(),
+                            (colors.uncheckedTrackColor.green * 255).toInt(),
+                            (colors.uncheckedTrackColor.blue * 255).toInt()
+                        )
+                    )
+                    composite
+                }
+                val trackArgb = android.graphics.Color.argb(
+                    255,
+                    (colors.uncheckedTrackColor.red * 255).toInt(),
+                    (colors.uncheckedTrackColor.green * 255).toInt(),
+                    (colors.uncheckedTrackColor.blue * 255).toInt()
+                )
+                darkThumbVsTrackContrast = androidx.core.graphics.ColorUtils.calculateContrast(thumbArgb, trackArgb)
+            }
+
+            com.example.ui.theme.RustLightTheme(darkTheme = false, dynamicColor = false) {
+                val colors = com.example.ui.components.raswaveSwitchColors()
+                val scheme = androidx.compose.material3.MaterialTheme.colorScheme
+                lightBorderDistinct = scheme.outline != scheme.surfaceContainerHighest &&
+                    colors.uncheckedBorderColor != colors.uncheckedTrackColor
+                val trackArgb = android.graphics.Color.argb(
+                    255,
+                    (colors.uncheckedTrackColor.red * 255).toInt(),
+                    (colors.uncheckedTrackColor.green * 255).toInt(),
+                    (colors.uncheckedTrackColor.blue * 255).toInt()
+                )
+                val thumbArgb = androidx.core.graphics.ColorUtils.compositeColors(
+                    android.graphics.Color.argb(
+                        (colors.uncheckedThumbColor.alpha * 255).toInt(),
+                        (colors.uncheckedThumbColor.red * 255).toInt(),
+                        (colors.uncheckedThumbColor.green * 255).toInt(),
+                        (colors.uncheckedThumbColor.blue * 255).toInt()
+                    ),
+                    trackArgb
+                )
+                lightThumbVsTrackContrast = androidx.core.graphics.ColorUtils.calculateContrast(thumbArgb, trackArgb)
+            }
+        }
+
+        assertEquals(true, darkBorderDistinct)
+        assertEquals(true, lightBorderDistinct)
+        assert(darkThumbVsTrackContrast >= 3.0) {
+            "Expected Dark OFF switch thumb vs track contrast >= 3.0, got $darkThumbVsTrackContrast"
+        }
+        assert(lightThumbVsTrackContrast >= 3.0) {
+            "Expected Light OFF switch thumb vs track contrast >= 3.0, got $lightThumbVsTrackContrast"
+        }
     }
 }
 

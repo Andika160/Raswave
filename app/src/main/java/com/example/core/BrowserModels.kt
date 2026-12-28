@@ -43,7 +43,10 @@ enum class SearchEngine(val label: String, val searchUrlTemplate: String, val ho
     DUCKDUCKGO("DuckDuckGo", "https://duckduckgo.com/?q=%s", "https://duckduckgo.com"),
     BRAVE("Brave Search", "https://search.brave.com/search?q=%s", "https://search.brave.com"),
     BING("Bing", "https://www.bing.com/search?q=%s", "https://www.bing.com"),
-    GOOGLE("Google", "https://www.google.com/search?q=%s", "https://www.google.com")
+    GOOGLE("Google", "https://www.google.com/search?q=%s", "https://www.google.com"),
+    STARTPAGE("Startpage", "https://www.startpage.com/do/search?query=%s", "https://www.startpage.com"),
+    YAHOO("Yahoo!", "https://search.yahoo.com/search?p=%s", "https://search.yahoo.com"),
+    YANDEX("Yandex", "https://yandex.com/search/?text=%s", "https://yandex.com")
 }
 
 enum class FilterCategory(val code: String, val label: String) {
@@ -82,6 +85,7 @@ enum class ScreenRoute {
     DOWNLOADS,
     MEMORY,
     EXTENSIONS,
+    AI_MODE,
     SETTINGS,
     ABOUT
 }
@@ -183,7 +187,10 @@ data class BrowserSettings(
     val webDarkModeEnabled: Boolean = false,
     val betaUpdatesEnabled: Boolean = false,
     val readerTheme: ReaderTheme = ReaderTheme.DARK,
-    val readerFontSizeSp: Int = 18
+    val readerFontSizeSp: Int = 18,
+    val aiModelId: String = "gemini-4-hydrogen",
+    val aiSearchGroundingEnabled: Boolean = true,
+    val aiSaveHistoryEnabled: Boolean = true
 )
 
 data class DownloadStorageOption(

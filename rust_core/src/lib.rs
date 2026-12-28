@@ -1,4 +1,5 @@
 pub mod adblock;
+pub mod ai;
 pub mod battery;
 pub mod cache_index;
 pub mod data_saver;
@@ -28,6 +29,13 @@ pub mod translator;
 pub mod updater;
 
 pub use adblock::{FilterCategory, FilterDecision, FilterEngine, FilterFlags};
+pub use ai::{
+    dedupe_and_validate_sources, evaluate_request_policy, format_untrusted_page_block,
+    is_allowed_model_id, normalize_grounding_status, parse_followup_suggestions,
+    sanitize_page_context, strip_markdown_for_speech, truncate_utf8_chars,
+    validate_image_attachment, validate_source_url, AiModeKind, AiPolicyDecision, AiPolicyInput,
+    GroundingStatus, NormalizedAiSource, RateLimiter, SanitizedPageContext,
+};
 pub use battery::{evaluate_battery_policy, BatteryPolicy, BatteryProfile, BatteryTelemetry};
 pub use cache_index::{parse_cache_entries_tsv, select_cache_entries_to_evict, CacheEntryMeta};
 pub use data_saver::{estimate_data_saver_blocked_bytes, should_open_cross_site_in_new_tab};

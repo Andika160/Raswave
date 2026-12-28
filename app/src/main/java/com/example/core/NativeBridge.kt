@@ -825,6 +825,182 @@ object NativeBridge {
             runCatching { nativeNormalizeTranslateLang(langCode) }.getOrNull()?.takeIf { it.isNotBlank() }
         } else null
 
+    // ---------- Raswave AI Mode Core (policy, sanitizer, response parser) ----------
+
+    data class NativeAiPolicyVerdict(
+        val allowed: Boolean,
+        val errorCode: String,
+        val retryAfterMs: Long,
+        val reason: String,
+        val normalizedPrompt: String
+    )
+
+    data class NativeSanitizedPageContext(
+        val title: String,
+        val url: String,
+        val metaDescription: String,
+        val content: String,
+        val selectedText: String,
+        val truncated: Boolean,
+        val redactionsApplied: Int,
+        val formattedBlock: String
+    )
+
+    data class NativeAiSource(
+        val title: String,
+        val url: String,
+        val host: String,
+        val snippet: String
+    )
+
+    data class NativeAiSourcesResult(
+        val groundingStatusCode: String,
+        val sources: List<NativeAiSource>
+    )
+
+    fun evaluateAiRequestPolicy(
+        prompt: String,
+        modeCode: String,
+        modelId: String,
+        isPrivateTab: Boolean,
+        includesPageContext: Boolean,
+        userConsentedPageSend: Boolean,
+        nowMs: Long,
+        lastRequestMs: Long,
+        maxPromptChars: Int = 4_000,
+        minIntervalMs: Long = 1_500L
+    ): NativeAiPolicyVerdict? {
+        if (!isRustNativeLoaded) return null
+        val raw = runCatching {
+            nativeAiEvaluateRequestPolicy(
+                prompt = prompt,
+                modeCode = modeCode,
+                modelId = modelId,
+                isPrivateTab = isPrivateTab,
+                includesPageContext = includesPageContext,
+                userConsentedPageSend = userConsentedPageSend,
+                nowMs = nowMs.coerceAtLeast(0L),
+                lastRequestMs = lastRequestMs.coerceAtLeast(0L),
+                maxPromptChars = maxPromptChars.coerceAtLeast(1),
+                minIntervalMs = minIntervalMs.coerceAtLeast(250L)
+            )
+        }.getOrNull() ?: return null
+        val parts = raw.split('\u001f', limit = 5)
+        if (parts.size < 5) return null
+        return NativeAiPolicyVerdict(
+            allowed = parts[0] == "1",
+            errorCode = parts[1],
+            retryAfterMs = parts[2].toLongOrNull() ?: 0L,
+            reason = parts[3],
+            normalizedPrompt = parts[4]
+        )
+    }
+
+    fun sanitizeAiPageContext(
+        title: String,
+        url: String,
+        metaDescription: String,
+        content: String,
+        selectedText: String,
+        maxContentChars: Int = 10_000
+    ): NativeSanitizedPageContext? {
+        if (!isRustNativeLoaded) return null
+        val raw = runCatching {
+            nativeAiSanitizePageContext(
+                title = title,
+                url = url,
+                metaDescription = metaDescription,
+                content = content,
+                selectedText = selectedText,
+                maxContentChars = maxContentChars.coerceAtLeast(200)
+            )
+        }.getOrNull() ?: return null
+        val parts = raw.split('\u001f', limit = 8)
+        if (parts.size < 8) return null
+        return NativeSanitizedPageContext(
+            title = parts[0],
+            url = parts[1],
+            metaDescription = parts[2],
+            content = parts[3],
+            selectedText = parts[4],
+            truncated = parts[5] == "1",
+            redactionsApplied = parts[6].toIntOrNull() ?: 0,
+            formattedBlock = parts[7]
+        )
+    }
+
+    fun validateAndDedupeAiSources(
+        rawTsv: String,
+        maxSources: Int = 8,
+        groundingRequested: Boolean = true
+    ): NativeAiSourcesResult? {
+        if (!isRustNativeLoaded) return null
+        val raw = runCatching {
+            nativeAiValidateAndDedupeSources(rawTsv, maxSources.coerceIn(1, 20), groundingRequested)
+        }.getOrNull() ?: return null
+        val lines = raw.lineSequence().toList()
+        if (lines.isEmpty()) return null
+        val statusCode = lines.first().trim()
+        val parsed = lines.drop(1).mapNotNull { line ->
+            val parts = line.split('\t', limit = 4)
+            if (parts.size < 4 || parts[1].isBlank()) null
+            else NativeAiSource(
+                title = parts[0],
+                url = parts[1],
+                host = parts[2],
+                snippet = parts[3]
+            )
+        }
+        return NativeAiSourcesResult(statusCode, parsed)
+    }
+
+    fun validateAiSourceUrl(rawUrl: String): String? {
+        if (!isRustNativeLoaded) return null
+        return runCatching { nativeAiValidateSourceUrl(rawUrl) }.getOrNull()?.takeIf { it.isNotBlank() }
+    }
+
+    fun parseAiFollowups(rawLines: String, maxItems: Int = 3): List<String>? {
+        if (!isRustNativeLoaded) return null
+        val raw = runCatching { nativeAiParseFollowups(rawLines, maxItems.coerceIn(1, 6)) }.getOrNull() ?: return null
+        return raw.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+    }
+
+    data class NativeAiQuotaSnapshot(
+        val usedRpm: Int,
+        val maxRpm: Int,
+        val remainingRpm: Int,
+        val cooldownRemainingMs: Long,
+        val windowResetMs: Long
+    )
+
+    fun getAiLocalQuotaSnapshot(nowMs: Long = System.currentTimeMillis()): NativeAiQuotaSnapshot? {
+        if (!isRustNativeLoaded) return null
+        val raw = runCatching { nativeAiGetLocalQuotaSnapshot(nowMs.coerceAtLeast(0L)) }.getOrNull() ?: return null
+        val parts = raw.split('|', limit = 5)
+        if (parts.size < 5) return null
+        return NativeAiQuotaSnapshot(
+            usedRpm = parts[0].toIntOrNull() ?: 0,
+            maxRpm = parts[1].toIntOrNull() ?: 20,
+            remainingRpm = parts[2].toIntOrNull() ?: 20,
+            cooldownRemainingMs = parts[3].toLongOrNull() ?: 0L,
+            windowResetMs = parts[4].toLongOrNull() ?: 0L
+        )
+    }
+
+    fun validateAiImageAttachment(mimeType: String, sizeBytes: Long): String? {
+        if (!isRustNativeLoaded) return null
+        return runCatching {
+            nativeAiValidateImageAttachment(mimeType, sizeBytes.coerceAtLeast(0L))
+        }.getOrNull()?.takeIf { it.isNotBlank() }
+    }
+
+    fun stripAiMarkdownForSpeech(rawText: String): String? {
+        if (!isRustNativeLoaded) return null
+        return runCatching {
+            nativeAiStripMarkdownForSpeech(rawText)
+        }.getOrNull()
+    }
+
     // ---------- External JNI Declarations ----------
 
     private external fun nativeEngineVersion(): String
@@ -957,4 +1133,34 @@ object NativeBridge {
     private external fun nativeTrimMemory(level: Int)
     private external fun nativeParseTranslateResponse(json: String): String
     private external fun nativeNormalizeTranslateLang(langCode: String): String
+    private external fun nativeAiEvaluateRequestPolicy(
+        prompt: String,
+        modeCode: String,
+        modelId: String,
+        isPrivateTab: Boolean,
+        includesPageContext: Boolean,
+        userConsentedPageSend: Boolean,
+        nowMs: Long,
+        lastRequestMs: Long,
+        maxPromptChars: Int,
+        minIntervalMs: Long
+    ): String
+    private external fun nativeAiSanitizePageContext(
+        title: String,
+        url: String,
+        metaDescription: String,
+        content: String,
+        selectedText: String,
+        maxContentChars: Int
+    ): String
+    private external fun nativeAiValidateAndDedupeSources(
+        rawTsv: String,
+        maxSources: Int,
+        groundingRequested: Boolean
+    ): String
+    private external fun nativeAiValidateSourceUrl(rawUrl: String): String
+    private external fun nativeAiParseFollowups(rawLines: String, maxItems: Int): String
+    private external fun nativeAiGetLocalQuotaSnapshot(nowMs: Long): String
+    private external fun nativeAiValidateImageAttachment(mimeType: String, sizeBytes: Long): String
+    private external fun nativeAiStripMarkdownForSpeech(rawText: String): String
 }

@@ -6,12 +6,15 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -239,24 +242,30 @@ internal fun ChromeTranslateBar(
                 TranslateStatus.TRANSLATED -> {
                     TextButton(
                         onClick = onUndo,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                         modifier = Modifier.testTag("translate_undo_button")
                     ) {
                         Text(
                             text = strings.undoLabel,
                             style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                            color = MaterialTheme.colorScheme.primary
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                 }
                 TranslateStatus.ERROR -> {
                     TextButton(
                         onClick = onRetry,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                         modifier = Modifier.testTag("translate_retry_button")
                     ) {
                         Text(
                             text = strings.retryLabel,
                             style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                            color = MaterialTheme.colorScheme.primary
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                 }
@@ -395,6 +404,16 @@ internal fun ReaderControlBar(
 ) {
     val strings = LocalAppStrings.current
     val clampedFont = fontSizeSp.coerceIn(14, 28)
+    val themeOptions = listOf(
+        Triple(ReaderTheme.LIGHT, Color(0xFFFBFBFD), strings.readerThemeLight),
+        Triple(ReaderTheme.SEPIA, Color(0xFFF4ECD8), strings.readerThemeSepia),
+        Triple(ReaderTheme.DARK, Color(0xFF171B22), strings.readerThemeDark)
+    )
+    val currentThemeLabel = when (currentTheme) {
+        ReaderTheme.LIGHT -> strings.readerThemeLight
+        ReaderTheme.SEPIA -> strings.readerThemeSepia
+        ReaderTheme.DARK -> strings.readerThemeDark
+    }
 
     Surface(
         modifier = Modifier
@@ -411,93 +430,154 @@ internal fun ReaderControlBar(
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant)
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            // Theme swatches with enforced 48dp interactive touch targets
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp)
-            ) {
-                val themeOptions = listOf(
-                    Triple(ReaderTheme.LIGHT, Color(0xFFFBFBFD), strings.readerThemeLight),
-                    Triple(ReaderTheme.SEPIA, Color(0xFFF4ECD8), strings.readerThemeSepia),
-                    Triple(ReaderTheme.DARK, Color(0xFF171B22), strings.readerThemeDark)
-                )
-                themeOptions.forEach { (theme, swatchColor, label) ->
-                    val selected = currentTheme == theme
-                    Box(
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .clip(CircleShape)
-                            .clickable { onSelectTheme(theme) }
-                            .semantics { contentDescription = label }
-                            .testTag("reader_theme_${theme.name.lowercase()}"),
-                        contentAlignment = Alignment.Center
-                    ) {
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val useTwoRows = maxWidth < 388.dp
+
+            val swatchesRow: @Composable () -> Unit = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    themeOptions.forEach { (theme, swatchColor, label) ->
+                        val selected = currentTheme == theme
                         Box(
                             modifier = Modifier
-                                .size(26.dp)
+                                .minimumInteractiveComponentSize()
                                 .clip(CircleShape)
-                                .background(swatchColor)
-                                .border(
-                                    width = if (selected) 2.5.dp else 1.dp,
-                                    color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
-                                    shape = CircleShape
-                                )
+                                .clickable { onSelectTheme(theme) }
+                                .semantics { contentDescription = label }
+                                .testTag("reader_theme_${theme.name.lowercase()}"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(26.dp)
+                                    .clip(CircleShape)
+                                    .background(swatchColor)
+                                    .border(
+                                        width = if (selected) 2.5.dp else 1.dp,
+                                        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+                                        shape = CircleShape
+                                    )
+                            )
+                        }
+                    }
+                }
+            }
+
+            val fontStepperRow: @Composable () -> Unit = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    IconButton(
+                        onClick = { onAdjustFontSize(-2) },
+                        enabled = clampedFont > 14,
+                        modifier = Modifier.testTag("reader_font_dec_button")
+                    ) {
+                        Text(
+                            text = "A-",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = if (clampedFont > 14) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)
+                    ) {
+                        Text(
+                            text = "${clampedFont}sp",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = { onAdjustFontSize(2) },
+                        enabled = clampedFont < 28,
+                        modifier = Modifier.testTag("reader_font_inc_button")
+                    ) {
+                        Text(
+                            text = "A+",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = if (clampedFont < 28) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                 }
             }
 
-            // Font size stepper (14..28sp)
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp)
-            ) {
-                IconButton(
-                    onClick = { onAdjustFontSize(-2) },
-                    enabled = clampedFont > 14,
-                    modifier = Modifier.testTag("reader_font_dec_button")
+            val exitButton: @Composable () -> Unit = {
+                TextButton(
+                    onClick = onExitReaderMode,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("reader_exit_button")
                 ) {
                     Text(
-                        text = "A-",
+                        text = strings.readerExitShort,
                         style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                        color = if (clampedFont > 14) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
-                    )
-                }
-                Text(
-                    text = "${clampedFont}sp",
-                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 2.dp)
-                )
-                IconButton(
-                    onClick = { onAdjustFontSize(2) },
-                    enabled = clampedFont < 28,
-                    modifier = Modifier.testTag("reader_font_inc_button")
-                ) {
-                    Text(
-                        text = "A+",
-                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                        color = if (clampedFont < 28) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        softWrap = false
                     )
                 }
             }
 
-            TextButton(
-                onClick = onExitReaderMode,
-                modifier = Modifier.testTag("reader_exit_button")
-            ) {
-                Text(
-                    text = strings.readerExitShort,
-                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                    color = MaterialTheme.colorScheme.primary
-                )
+            if (useTwoRows) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        swatchesRow()
+                        Spacer(Modifier.weight(1f))
+                        exitButton()
+                    }
+                    HorizontalDivider(
+                        thickness = 0.5.dp,
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
+                        modifier = Modifier.padding(horizontal = 6.dp)
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = currentThemeLabel,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                        fontStepperRow()
+                    }
+                }
+            } else {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    swatchesRow()
+                    fontStepperRow()
+                    exitButton()
+                }
             }
         }
     }
