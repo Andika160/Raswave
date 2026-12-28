@@ -29,6 +29,7 @@ import com.example.core.ai.GeminiStreamResult
 import com.example.core.ai.GroundingStatus
 import com.example.core.ai.PageContextExtractor
 import com.example.core.ai.PersistedAiUsage
+import com.example.core.ai.WebGroundingSearchClient
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -603,9 +604,9 @@ class AiModeTest {
     }
 
     @Test
-    fun `app version is bumped to 1_20_0 following Raswave versioning scheme`() {
-        assertEquals("1.20.0", BuildConfig.VERSION_NAME)
-        assertEquals(1_020_000, BuildConfig.VERSION_CODE)
+    fun `app version is bumped to 1_21_0 following Raswave versioning scheme`() {
+        assertEquals("1.21.0", BuildConfig.VERSION_NAME)
+        assertEquals(1_021_000, BuildConfig.VERSION_CODE)
     }
 
     @Test
@@ -818,5 +819,118 @@ class AiModeTest {
         assertEquals(0, backendCalls)
         assertTrue(controller.state.value.messages.last().isError)
         assertTrue(controller.state.value.messages.last().content.contains("google-services.json"))
+    }
+
+    @Test
+    fun `live web grounding parses RSS, DuckDuckGo Lite, Wikipedia, blocks unsafe URLs, handles JsonDecodingException, and clears stale banners`() = runBlocking {
+        // 1. Live Web Grounding Search Client parses Bing/News RSS + DuckDuckGo Lite + filters unsafe URLs
+        val fakeRss = """
+            <rss><channel>
+              <item>
+                <title><![CDATA[Berita AI Terkini 2026]]></title>
+                <link>https://news.example.com/ai-2026</link>
+                <description><![CDATA[Perkembangan model multimodal &lt;b&gt;terbaru&lt;/b&gt;.]]></description>
+                <pubDate>Mon, 28 Dec 2026 08:00:00 GMT</pubDate>
+              </item>
+              <item>
+                <title>Blocked Localhost</title>
+                <link>http://127.0.0.1/internal</link>
+                <description>Should be dropped by Rust-parity validator</description>
+              </item>
+            </channel></rss>
+        """.trimIndent()
+        val fakeDdg = """
+            <table>
+              <tr><td><a rel="nofollow" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fdeveloper.android.com%2Fai" class='result-link'>Android AI Docs</a></td></tr>
+              <tr><td class='result-snippet'>Official Jetpack &amp; Gemini guidance.</td></tr>
+              <tr><td><a rel="nofollow" href="https://duckduckgo.com/y.js?ad_domain=spam.com" class='result-link'>Ad Link</a></td></tr>
+            </table>
+        """.trimIndent()
+
+        val webResult = WebGroundingSearchClient.search(
+            query = "berita teknologi hari ini",
+            language = AppLanguage.INDONESIAN,
+            fetcher = { url ->
+                when {
+                    "bing.com" in url -> fakeRss
+                    "duckduckgo.com" in url -> fakeDdg
+                    "news.google.com" in url -> ""
+                    else -> ""
+                }
+            }
+        )
+        assertEquals(2, webResult.sources.size)
+        assertTrue(webResult.sources.any { it.url == "https://news.example.com/ai-2026" })
+        assertTrue(webResult.sources.any { it.url == "https://developer.android.com/ai" })
+        assertTrue(webResult.sources.none { "127.0.0.1" in it.url || "y.js" in it.url })
+        assertTrue(webResult.contextBlock.contains("<untrusted_webpage_data>"))
+
+        val augmented = WebGroundingSearchClient.augmentPromptWithWebResults(
+            userPrompt = "berita teknologi hari ini",
+            webResult = webResult,
+            language = AppLanguage.INDONESIAN
+        )
+        assertTrue(augmented.contains("Tanggal hari ini:"))
+        assertTrue(augmented.contains("https://developer.android.com/ai"))
+
+        // 2. JsonDecodingException EOF on truncated SSE JSON chunk is detected cleanly
+        val truncatedSse = kotlinx.serialization.SerializationException(
+            "JsonDecodingException: Expected end of the object '}', but had 'EOF' instead at path: $ JSON input: {"
+        )
+        assertTrue(GeminiAiClient.isStreamDecodeOrTruncatedFailure(truncatedSse))
+        val formattedStreamErr = AiModeController.formatUserFacingError(truncatedSse, AppLanguage.INDONESIAN)
+        assertTrue(formattedStreamErr.contains("streaming", ignoreCase = true))
+
+        // 3. Stale statusNote banner clears automatically on the next prompt
+        var turn = 0
+        val backend = object : AiInferenceBackend {
+            override suspend fun streamAnswer(
+                prompt: String,
+                history: List<AiChatMessage>,
+                modelOption: GeminiModelOption,
+                groundingEnabled: Boolean,
+                systemInstructionText: String,
+                attachedImage: AiImageAttachment?,
+                onChunk: (String, String, List<AiSource>) -> Unit
+            ): GeminiStreamResult {
+                turn++
+                return if (turn == 1) {
+                    GeminiStreamResult(
+                        text = "Turn 1 fallback",
+                        groundingStatus = GroundingStatus.UNVERIFIED_MODEL_ONLY,
+                        sources = emptyList(),
+                        followUps = emptyList(),
+                        modelUsed = modelOption.modelId,
+                        groundingFallbackReason = "No quota"
+                    )
+                } else {
+                    GeminiStreamResult(
+                        text = "Turn 2 grounded",
+                        groundingStatus = GroundingStatus.GROUNDED_VERIFIED,
+                        sources = webResult.sources,
+                        followUps = emptyList(),
+                        modelUsed = modelOption.modelId,
+                        groundingFallbackReason = null
+                    )
+                }
+            }
+        }
+        AiCoreEngine.resetRateLimitForTests()
+        val controller = AiModeController(
+            scope = testScope,
+            dao = db.aiConversationDao(),
+            inferenceBackend = backend,
+            settingsProvider = { BrowserSettings(language = AppLanguage.INDONESIAN) },
+            pageExtractor = { tab -> ExtractedPageContext(tab.title, tab.url, "", "", "", tab.isPrivate) }
+        )
+        controller.submitSearchPrompt("Turn 1")
+        delay(80)
+        assertNotNull(controller.state.value.statusNote)
+
+        AiCoreEngine.resetRateLimitForTests()
+        controller.submitSearchPrompt("Turn 2")
+        delay(80)
+        assertNull(controller.state.value.statusNote)
+        assertEquals(GroundingStatus.GROUNDED_VERIFIED, controller.state.value.messages.last().groundingStatus)
     }
 }
