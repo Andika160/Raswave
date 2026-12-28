@@ -431,9 +431,7 @@ class BrowserRepository(
             usageDate = map["ai_usage_date"].orEmpty(),
             requestsToday = map["ai_usage_today_count"]?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
             groundedRequestsToday = map["ai_usage_today_grounded_count"]?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
-            onDeviceRequestsToday = map["ai_usage_ondevice_today_count"]?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
             totalRequestsAllTime = map["ai_usage_total_count"]?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L,
-            onDeviceTotalAllTime = map["ai_usage_ondevice_total_count"]?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L,
             lastServerStatus = com.example.core.ai.AiServerQuotaStatus.fromCode(map["ai_usage_last_status"]),
             lastServerDetail = map["ai_usage_last_detail"].orEmpty(),
             lastServerEventMs = map["ai_usage_last_event_ms"]?.toLongOrNull() ?: 0L
@@ -446,9 +444,7 @@ class BrowserRepository(
             "ai_usage_date" to usage.usageDate,
             "ai_usage_today_count" to usage.requestsToday.coerceAtLeast(0).toString(),
             "ai_usage_today_grounded_count" to usage.groundedRequestsToday.coerceAtLeast(0).toString(),
-            "ai_usage_ondevice_today_count" to usage.onDeviceRequestsToday.coerceAtLeast(0).toString(),
             "ai_usage_total_count" to usage.totalRequestsAllTime.coerceAtLeast(0L).toString(),
-            "ai_usage_ondevice_total_count" to usage.onDeviceTotalAllTime.coerceAtLeast(0L).toString(),
             "ai_usage_last_status" to usage.lastServerStatus.code,
             "ai_usage_last_detail" to usage.lastServerDetail.take(160),
             "ai_usage_last_event_ms" to usage.lastServerEventMs.coerceAtLeast(0L).toString()

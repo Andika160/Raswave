@@ -22,17 +22,8 @@ enum class GeminiModelOption(
     val labelEn: String,
     val labelId: String,
     val summaryEn: String,
-    val summaryId: String,
-    val isOnDevice: Boolean = false
+    val summaryId: String
 ) {
-    GEMINI_NANO(
-        modelId = "gemini-nano-ondevice",
-        labelEn = "Gemini Nano (On-Device)",
-        labelId = "Gemini Nano (Di Perangkat)",
-        summaryEn = "Runs offline via Android AICore with zero cloud quota. Falls back to Flash-Lite if unavailable on your device.",
-        summaryId = "Berjalan offline via Android AICore (0 kuota server). Otomatis beralih ke Flash-Lite jika perangkat belum mendukung.",
-        isOnDevice = true
-    ),
     HYDROGEN(
         modelId = "gemini-4-hydrogen",
         labelEn = "Gemini Hydrogen (Balanced)",
@@ -56,27 +47,12 @@ enum class GeminiModelOption(
     );
 
     companion object {
-        fun fromModelId(id: String?): GeminiModelOption =
-            entries.firstOrNull { it.modelId == id?.trim() } ?: HYDROGEN
+        fun fromModelId(id: String?): GeminiModelOption = when (id?.trim()) {
+            "gemini-nano-ondevice" -> FLASH_LITE
+            else -> entries.firstOrNull { it.modelId == id?.trim() } ?: HYDROGEN
+        }
     }
 }
-
-enum class OnDeviceNanoStatus {
-    UNKNOWN,
-    UNSUPPORTED_OS,
-    UNAVAILABLE,
-    DOWNLOADABLE,
-    DOWNLOADING,
-    AVAILABLE,
-    ERROR
-}
-
-data class OnDeviceNanoState(
-    val status: OnDeviceNanoStatus = OnDeviceNanoStatus.UNKNOWN,
-    val downloadedBytes: Long = 0L,
-    val totalBytes: Long = 0L,
-    val message: String = ""
-)
 
 enum class GroundingStatus(val code: String) {
     GROUNDED_VERIFIED("GROUNDED_VERIFIED"),
@@ -113,8 +89,23 @@ data class AiImageAttachment(
     val mimeType: String,
     val sizeBytes: Long,
     val label: String,
-    val bitmap: Bitmap
-)
+    val bitmap: Bitmap,
+    val jpegBytes: ByteArray = ByteArray(0)
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is AiImageAttachment) return false
+        return id == other.id && mimeType == other.mimeType && sizeBytes == other.sizeBytes && label == other.label
+    }
+
+    override fun hashCode(): Int {
+        var result = id.hashCode()
+        result = 31 * result + mimeType.hashCode()
+        result = 31 * result + sizeBytes.hashCode()
+        result = 31 * result + label.hashCode()
+        return result
+    }
+}
 
 data class AiChatMessage(
     val id: Long = 0L,
@@ -154,7 +145,6 @@ sealed interface AiGenerationStatus {
 
 enum class AiServerQuotaStatus(val code: String) {
     NORMAL("NORMAL"),
-    ON_DEVICE_LOCAL("ON_DEVICE_LOCAL"),
     GROUNDING_QUOTA_FALLBACK("GROUNDING_QUOTA_FALLBACK"),
     RATE_LIMITED_429("RATE_LIMITED_429"),
     ERROR("ERROR");
@@ -177,9 +167,7 @@ data class AiQuotaSnapshot(
     val windowResetMs: Long = 0L,
     val requestsToday: Int = 0,
     val groundedRequestsToday: Int = 0,
-    val onDeviceRequestsToday: Int = 0,
     val totalRequestsAllTime: Long = 0L,
-    val onDeviceTotalAllTime: Long = 0L,
     val usageDate: String = "",
     val lastServerStatus: AiServerQuotaStatus = AiServerQuotaStatus.NORMAL,
     val lastServerDetail: String = "",
@@ -201,7 +189,6 @@ data class AiModeUiState(
     val attachmentSheetVisible: Boolean = false,
     val attachedImage: AiImageAttachment? = null,
     val quotaSnapshot: AiQuotaSnapshot = AiQuotaSnapshot(),
-    val nanoState: OnDeviceNanoState = OnDeviceNanoState(),
     val isUsingRustCore: Boolean = false
 ) {
     val isBusy: Boolean

@@ -546,7 +546,6 @@ class MainActivity : ComponentActivity() {
                                 val aiState by viewModel.aiController.state.collectAsStateWithLifecycle()
                                 LaunchedEffect(Unit) {
                                     viewModel.aiController.refreshQuotaSnapshot()
-                                    viewModel.aiController.refreshNanoStatus()
                                 }
                                 SettingsScreen(
                                     state = state,
@@ -561,10 +560,7 @@ class MainActivity : ComponentActivity() {
                                     onClearAllData = viewModel::clearBrowsingData,
                                     onClearAiHistory = viewModel::clearAiHistory,
                                     aiQuotaSnapshot = aiState.quotaSnapshot,
-                                    onResetAiUsage = viewModel.aiController::resetLocalUsageStats,
-                                    aiNanoState = aiState.nanoState,
-                                    onRefreshNanoStatus = viewModel.aiController::refreshNanoStatus,
-                                    onDownloadGeminiNano = viewModel.aiController::downloadGeminiNano
+                                    onResetAiUsage = viewModel.aiController::resetLocalUsageStats
                                 )
                             }
 

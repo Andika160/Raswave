@@ -27,14 +27,8 @@ import com.example.core.ai.GeminiAiClient
 import com.example.core.ai.GeminiModelOption
 import com.example.core.ai.GeminiStreamResult
 import com.example.core.ai.GroundingStatus
-import com.example.core.ai.MlKitGeminiNanoClient
-import com.example.core.ai.OnDeviceNanoEngine
-import com.example.core.ai.OnDeviceNanoState
-import com.example.core.ai.OnDeviceNanoStatus
 import com.example.core.ai.PageContextExtractor
 import com.example.core.ai.PersistedAiUsage
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -609,114 +603,45 @@ class AiModeTest {
     }
 
     @Test
-    fun `app version is bumped to 1_19_2 following Raswave versioning scheme`() {
-        assertEquals("1.19.2", BuildConfig.VERSION_NAME)
-        assertEquals(1_019_002, BuildConfig.VERSION_CODE)
+    fun `app version is bumped to 1_20_0 following Raswave versioning scheme`() {
+        assertEquals("1.20.0", BuildConfig.VERSION_NAME)
+        assertEquals(1_020_000, BuildConfig.VERSION_CODE)
     }
 
     @Test
-    fun `gemini nano runs on-device with zero cloud quota when available and falls back to flash-lite when unavailable`() = runBlocking {
-        assertTrue(AiCoreEngine.isAllowedModel("gemini-nano-ondevice"))
-        assertTrue(GeminiModelOption.GEMINI_NANO.isOnDevice)
+    fun `gemini nano is removed, persisted id migrates safely, history drops failed turns, and nested network causes unwrap cleanly`() {
+        // 1. Gemini Nano is completely removed from model catalog and policy allowlist
+        assertFalse(AiCoreEngine.isAllowedModel("gemini-nano-ondevice"))
+        assertTrue(GeminiModelOption.entries.none { it.modelId.contains("nano", ignoreCase = true) })
+        assertEquals(GeminiModelOption.FLASH_LITE, GeminiModelOption.fromModelId("gemini-nano-ondevice"))
 
-        val compact = MlKitGeminiNanoClient.buildCompactPrompt(
-            prompt = "A".repeat(8_000),
-            history = (1..8).map { AiChatMessage(id = it.toLong(), role = "user", content = "Turn $it") },
-            systemInstructionText = "Be concise."
+        // 2. Paired chat history drops unpaired user prompts whose model reply errored out
+        val historyWithError = listOf(
+            AiChatMessage(id = 1L, role = "user", content = "Turn 1"),
+            AiChatMessage(id = 2L, role = "model", content = "Answer 1", isError = false),
+            AiChatMessage(id = 3L, role = "user", content = "Failed photo prompt"),
+            AiChatMessage(id = 4L, role = "model", content = "Something unexpected happened.", isError = true),
+            AiChatMessage(id = 5L, role = "user", content = "Follow-up question"),
+            AiChatMessage(id = 6L, role = "model", content = "Streaming...", isStreaming = true)
         )
-        assertTrue(compact.length <= 5_200)
-        assertFalse(compact.contains("Turn 1"))
-        assertTrue(compact.contains("Turn 8"))
+        val paired = GeminiAiClient.buildPairedHistoryMessages(historyWithError)
+        assertEquals(2, paired.size)
+        assertEquals("user", paired[0].role)
+        assertEquals("Turn 1", paired[0].content)
+        assertEquals("model", paired[1].role)
+        assertEquals("Answer 1", paired[1].content)
 
-        var nanoAvailable = true
-        var cloudCalls = 0
-        var lastCloudModel: GeminiModelOption? = null
-        var stored = PersistedAiUsage()
-        val fakeStore = object : AiUsageStore {
-            override suspend fun loadUsage(): PersistedAiUsage = stored
-            override suspend fun saveUsage(usage: PersistedAiUsage) { stored = usage }
-            override suspend fun resetUsage() { stored = PersistedAiUsage() }
-        }
-        val fakeNano = object : OnDeviceNanoEngine {
-            override suspend fun checkStatus(): OnDeviceNanoState =
-                OnDeviceNanoState(
-                    status = if (nanoAvailable) OnDeviceNanoStatus.AVAILABLE else OnDeviceNanoStatus.UNAVAILABLE
-                )
-            override fun downloadModel(): Flow<OnDeviceNanoState> = flowOf(OnDeviceNanoState(status = OnDeviceNanoStatus.AVAILABLE))
-            override suspend fun streamAnswer(
-                prompt: String,
-                history: List<AiChatMessage>,
-                systemInstructionText: String,
-                onChunk: (String, String, List<AiSource>) -> Unit
-            ): GeminiStreamResult {
-                onChunk("Offline answer", GeminiModelOption.GEMINI_NANO.modelId, emptyList())
-                return GeminiStreamResult(
-                    text = "Offline answer",
-                    groundingStatus = GroundingStatus.GROUNDING_UNAVAILABLE,
-                    sources = emptyList(),
-                    followUps = emptyList(),
-                    modelUsed = GeminiModelOption.GEMINI_NANO.modelId,
-                    isOnDevice = true
-                )
-            }
-        }
-        val fakeCloud = object : AiInferenceBackend {
-            override suspend fun streamAnswer(
-                prompt: String,
-                history: List<AiChatMessage>,
-                modelOption: GeminiModelOption,
-                groundingEnabled: Boolean,
-                systemInstructionText: String,
-                attachedImage: AiImageAttachment?,
-                onChunk: (String, String, List<AiSource>) -> Unit
-            ): GeminiStreamResult {
-                cloudCalls++
-                lastCloudModel = modelOption
-                return GeminiStreamResult(
-                    text = "Cloud fallback answer",
-                    groundingStatus = GroundingStatus.UNVERIFIED_MODEL_ONLY,
-                    sources = emptyList(),
-                    followUps = emptyList(),
-                    modelUsed = modelOption.modelId
-                )
-            }
-        }
-
-        val controller = AiModeController(
-            scope = testScope,
-            dao = db.aiConversationDao(),
-            inferenceBackend = fakeCloud,
-            settingsProvider = {
-                BrowserSettings(
-                    language = AppLanguage.INDONESIAN,
-                    aiModelId = GeminiModelOption.GEMINI_NANO.modelId,
-                    aiSearchGroundingEnabled = true
-                )
-            },
-            pageExtractor = { tab -> ExtractedPageContext(tab.title, tab.url, "", "", "", tab.isPrivate) },
-            usageStore = fakeStore,
-            nanoEngine = fakeNano
+        // 3. Nested UnknownHostException inside "Something unexpected happened." unwraps cleanly
+        val wrappedNetworkError = RuntimeException(
+            "Something unexpected happened.",
+            java.net.UnknownHostException("Unable to resolve host \"firebasevertexai.googleapis.com\": No address associated with hostname")
         )
-        delay(30)
-        controller.submitSearchPrompt("Ringkas artikel ini secara offline")
-        delay(80)
-        assertEquals(0, cloudCalls)
-        assertEquals(0, stored.requestsToday)
-        assertEquals(1, stored.onDeviceRequestsToday)
-        assertEquals(1L, stored.onDeviceTotalAllTime)
-        assertEquals(AiServerQuotaStatus.ON_DEVICE_LOCAL, controller.state.value.quotaSnapshot.lastServerStatus)
-        assertEquals("Offline answer", controller.state.value.messages.last().content)
+        val idMessage = AiModeController.formatUserFacingError(wrappedNetworkError, AppLanguage.INDONESIAN)
+        assertFalse(idMessage.contains("Something unexpected happened.", ignoreCase = true))
+        assertTrue(idMessage.contains("Koneksi internet", ignoreCase = true))
 
-        // Now mark Nano unavailable -> should transparently fall back to FLASH_LITE cloud
-        AiCoreEngine.resetRateLimitForTests()
-        nanoAvailable = false
-        controller.submitSearchPrompt("Coba saat Nano tidak tersedia")
-        delay(80)
-        assertEquals(1, cloudCalls)
-        assertEquals(GeminiModelOption.FLASH_LITE, lastCloudModel)
-        assertEquals(1, stored.requestsToday)
-        assertEquals("Cloud fallback answer", controller.state.value.messages.last().content)
-        assertTrue(controller.state.value.statusNote.orEmpty().contains("Gemini Nano"))
+        val enMessage = AiModeController.formatUserFacingError(wrappedNetworkError, AppLanguage.ENGLISH)
+        assertTrue(enMessage.contains("No internet connection", ignoreCase = true))
     }
 
     @Test
@@ -733,9 +658,10 @@ class AiModeTest {
         val rawMarkdown = "## **Halo Raswave**\n- Buka [Panduan](https://example.com)\n- Jalankan `uji`\n<<<FOLLOWUPS>>>\n- Pertanyaan lanjutan?"
         assertEquals("Halo Raswave. Buka Panduan. Jalankan uji", AiMediaHelper.stripMarkdownForSpeech(rawMarkdown))
 
-        // 3. Photo-only prompt with Gemini Nano selected routes to cloud FLASH_LITE and clears composer image
+        // 3. Photo-only prompt preserves jpegBytes, disables grounding, and clears composer image
         var capturedImage: AiImageAttachment? = null
         var capturedModel: GeminiModelOption? = null
+        var capturedGrounding = true
         var capturedPrompt = ""
         val fakeCloud = object : AiInferenceBackend {
             override suspend fun streamAnswer(
@@ -749,6 +675,7 @@ class AiModeTest {
             ): GeminiStreamResult {
                 capturedImage = attachedImage
                 capturedModel = modelOption
+                capturedGrounding = groundingEnabled
                 capturedPrompt = prompt
                 return GeminiStreamResult(
                     text = "Ini adalah foto uji.",
@@ -766,18 +693,21 @@ class AiModeTest {
             settingsProvider = {
                 BrowserSettings(
                     language = AppLanguage.INDONESIAN,
-                    aiModelId = GeminiModelOption.GEMINI_NANO.modelId
+                    aiModelId = GeminiModelOption.FLASH_LITE.modelId,
+                    aiSearchGroundingEnabled = true
                 )
             },
             pageExtractor = { tab -> ExtractedPageContext(tab.title, tab.url, "", "", "", tab.isPrivate) }
         )
 
         val testBitmap = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
+        val jpegPayload = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte())
         val photo = AiImageAttachment(
             mimeType = "image/jpeg",
-            sizeBytes = 1024L,
+            sizeBytes = jpegPayload.size.toLong(),
             label = "sample.jpg",
-            bitmap = testBitmap
+            bitmap = testBitmap,
+            jpegBytes = jpegPayload
         )
         controller.setAttachmentSheetVisible(true)
         assertTrue(controller.state.value.attachmentSheetVisible)
@@ -791,11 +721,12 @@ class AiModeTest {
 
         assertNull(controller.state.value.attachedImage)
         assertNotNull(capturedImage)
+        assertEquals(jpegPayload.size, capturedImage!!.jpegBytes.size)
+        assertFalse(capturedGrounding)
         assertEquals(GeminiModelOption.FLASH_LITE, capturedModel)
         assertTrue(capturedPrompt.isNotBlank())
         assertEquals("sample.jpg", controller.state.value.messages.first().attachmentLabel)
         assertEquals("Ini adalah foto uji.", controller.state.value.messages.last().content)
-        assertTrue(controller.state.value.statusNote.orEmpty().contains("Vision"))
     }
 
     @Test

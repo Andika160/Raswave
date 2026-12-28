@@ -9,6 +9,7 @@ import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.media.ExifInterface
+import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
@@ -364,7 +365,8 @@ object AiMediaHelper {
                 mimeType = "image/jpeg",
                 sizeBytes = jpegBytes.size.toLong(),
                 label = label.take(40),
-                bitmap = resultBitmap
+                bitmap = resultBitmap,
+                jpegBytes = jpegBytes
             )
         )
     }
@@ -447,4 +449,82 @@ object AiMediaHelper {
             if (c.moveToFirst()) c.getString(0)?.takeIf { it.isNotBlank() } else null
         }
     }.getOrNull()
+}
+
+/**
+ * Lightweight 16kHz mono AAC/M4A voice recorder stored in app cache for Gemini Audio transcription
+ * when OEM devices lack system Google Speech Recognition services.
+ */
+class AiVoiceRecorderHelper {
+    private var recorder: MediaRecorder? = null
+    private var outputFile: File? = null
+
+    fun startRecording(context: Context): Boolean {
+        cancelAndCleanup()
+        val appCtx = context.applicationContext ?: context
+        val dir = File(appCtx.cacheDir, "voice_uploads").apply { mkdirs() }
+        val file = File(dir, "ai_voice_${System.currentTimeMillis()}.m4a")
+        return runCatching {
+            val mr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                MediaRecorder(appCtx)
+            } else {
+                @Suppress("DEPRECATION")
+                MediaRecorder()
+            }
+            mr.setAudioSource(MediaRecorder.AudioSource.MIC)
+            mr.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+            mr.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+            mr.setAudioSamplingRate(16_000)
+            mr.setAudioEncodingBitRate(32_000)
+            mr.setAudioChannels(1)
+            mr.setMaxDuration(45_000)
+            mr.setMaxFileSize(2L * 1024L * 1024L)
+            mr.setOutputFile(file.absolutePath)
+            mr.prepare()
+            mr.start()
+            recorder = mr
+            outputFile = file
+            true
+        }.getOrElse { err ->
+            Log.e(TAG, "Failed to start audio recording", err)
+            runCatching { file.delete() }
+            recorder = null
+            outputFile = null
+            false
+        }
+    }
+
+    fun stopAndReadBytes(): ByteArray? {
+        val mr = recorder
+        val file = outputFile
+        recorder = null
+        outputFile = null
+        if (mr != null) {
+            runCatching { mr.stop() }
+            runCatching { mr.reset() }
+            runCatching { mr.release() }
+        }
+        if (file == null || !file.exists() || file.length() <= 0L) {
+            runCatching { file?.delete() }
+            return null
+        }
+        return runCatching {
+            file.readBytes().takeIf { it.isNotEmpty() && it.size <= 2 * 1024 * 1024 }
+        }.getOrNull().also {
+            runCatching { file.delete() }
+        }
+    }
+
+    fun cancelAndCleanup() {
+        val mr = recorder
+        val file = outputFile
+        recorder = null
+        outputFile = null
+        if (mr != null) {
+            runCatching { mr.stop() }
+            runCatching { mr.reset() }
+            runCatching { mr.release() }
+        }
+        runCatching { file?.delete() }
+    }
 }

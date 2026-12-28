@@ -89,8 +89,6 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import com.example.core.AppDownloadManager
 import com.example.core.ai.AiQuotaSnapshot
-import com.example.core.ai.OnDeviceNanoState
-import com.example.core.ai.OnDeviceNanoStatus
 import com.example.core.AppLanguage
 import com.example.core.BookmarkEntity
 import com.example.core.BrowserSettings
@@ -593,10 +591,7 @@ fun SettingsScreen(
     onClearAllData: () -> Unit,
     onClearAiHistory: () -> Unit = {},
     aiQuotaSnapshot: AiQuotaSnapshot = AiQuotaSnapshot(),
-    onResetAiUsage: () -> Unit = {},
-    aiNanoState: OnDeviceNanoState = OnDeviceNanoState(),
-    onRefreshNanoStatus: () -> Unit = {},
-    onDownloadGeminiNano: () -> Unit = {}
+    onResetAiUsage: () -> Unit = {}
 ) {
     val strings = LocalAppStrings.current
     var category by remember { mutableStateOf(SettingsCategory.ROOT) }
@@ -1066,84 +1061,6 @@ fun SettingsScreen(
                                     onCheckedChange = { v -> onUpdateSettings { it.copy(aiSaveHistoryEnabled = v) } },
                                     testTag = "set_ai_save_history"
                                 )
-                            }
-                        }
-                        item {
-                            InsetGroupedSection(
-                                header = strings.aiNanoSectionHeader,
-                                footer = strings.aiNanoOfflineHint
-                            ) {
-                                val nanoStatusColor = when (aiNanoState.status) {
-                                    OnDeviceNanoStatus.AVAILABLE -> ShieldGreenDark
-                                    OnDeviceNanoStatus.DOWNLOADABLE, OnDeviceNanoStatus.DOWNLOADING -> MaterialTheme.colorScheme.primary
-                                    OnDeviceNanoStatus.ERROR -> ThreatRedDark
-                                    else -> WarnAmberDark
-                                }
-                                val nanoStatusText = when (aiNanoState.status) {
-                                    OnDeviceNanoStatus.UNKNOWN -> strings.aiNanoStatusChecking
-                                    OnDeviceNanoStatus.AVAILABLE -> strings.aiNanoStatusAvailable
-                                    OnDeviceNanoStatus.DOWNLOADABLE -> strings.aiNanoStatusDownloadable
-                                    OnDeviceNanoStatus.DOWNLOADING -> strings.aiNanoStatusDownloading
-                                    OnDeviceNanoStatus.UNAVAILABLE -> strings.aiNanoStatusUnavailable
-                                    OnDeviceNanoStatus.UNSUPPORTED_OS -> strings.aiNanoStatusUnsupportedOs
-                                    OnDeviceNanoStatus.ERROR -> strings.aiNanoStatusError
-                                }
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(14.dp)
-                                        .testTag("settings_gemini_nano_card"),
-                                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                                ) {
-                                    Text(
-                                        text = nanoStatusText,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = nanoStatusColor
-                                    )
-                                    if (aiNanoState.message.isNotBlank() && aiNanoState.status != OnDeviceNanoStatus.AVAILABLE) {
-                                        Text(
-                                            text = aiNanoState.message,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                    if (aiNanoState.status == OnDeviceNanoStatus.DOWNLOADING) {
-                                        if (aiNanoState.totalBytes > 0L) {
-                                            val frac = (aiNanoState.downloadedBytes.toFloat() / aiNanoState.totalBytes.toFloat()).coerceIn(0f, 1f)
-                                            LinearProgressIndicator(
-                                                progress = { frac },
-                                                modifier = Modifier.fillMaxWidth()
-                                            )
-                                        } else {
-                                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                                        }
-                                    }
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        OutlinedButton(
-                                            onClick = onRefreshNanoStatus,
-                                            shape = RoundedCornerShape(12.dp),
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .testTag("nano_check_status_button")
-                                        ) {
-                                            Text(strings.aiNanoRefreshButton)
-                                        }
-                                        if (aiNanoState.status == OnDeviceNanoStatus.DOWNLOADABLE || aiNanoState.status == OnDeviceNanoStatus.ERROR) {
-                                            Button(
-                                                onClick = onDownloadGeminiNano,
-                                                shape = RoundedCornerShape(12.dp),
-                                                modifier = Modifier
-                                                    .weight(1f)
-                                                    .testTag("nano_download_button")
-                                            ) {
-                                                Text(strings.aiNanoDownloadButton, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                            }
-                                        }
-                                    }
-                                }
                             }
                         }
                         item {

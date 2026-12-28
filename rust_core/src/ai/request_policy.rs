@@ -102,14 +102,11 @@ impl AiPolicyDecision {
 
 pub const DEFAULT_MAX_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Checks whether a Gemini model ID is in the supported Firebase AI Logic / on-device allowlist.
+/// Checks whether a Gemini model ID is in the supported Firebase AI Logic allowlist.
 pub fn is_allowed_model_id(model_id: &str) -> bool {
     matches!(
         model_id.trim(),
-        "gemini-4-hydrogen"
-            | "gemini-3.5-flash-lite"
-            | "gemini-3.8-flash"
-            | "gemini-nano-ondevice"
+        "gemini-4-hydrogen" | "gemini-3.5-flash-lite" | "gemini-3.8-flash"
     )
 }
 

@@ -353,19 +353,6 @@ interface AppStrings {
     val aiQuotaResetButton: String
     val aiQuotaSourceRust: String
     val aiQuotaSourceKotlin: String
-    val aiQuotaStatusOnDevice: String
-    val aiQuotaOnDeviceTodayFormat: String
-    val aiNanoSectionHeader: String
-    val aiNanoStatusChecking: String
-    val aiNanoStatusAvailable: String
-    val aiNanoStatusDownloadable: String
-    val aiNanoStatusDownloading: String
-    val aiNanoStatusUnavailable: String
-    val aiNanoStatusUnsupportedOs: String
-    val aiNanoStatusError: String
-    val aiNanoDownloadButton: String
-    val aiNanoRefreshButton: String
-    val aiNanoOfflineHint: String
     val aiAttachTitle: String
     val aiAttachImages: String
     val aiAttachCamera: String
@@ -382,6 +369,13 @@ interface AppStrings {
     val aiTtsNotAvailable: String
     val aiPhotoAttachedLabel: String
     val aiPreparingImage: String
+    val aiRecordingVoiceLabel: String
+    val aiTranscribingVoiceLabel: String
+    val aiVoiceRecordFailed: String
+    val aiVoiceNoSpeechDetected: String
+    val aiVoiceStopDesc: String
+    val aiVoiceCancelDesc: String
+    val aiTtsSynthesizingDesc: String
 }
 
 object EnglishStrings : AppStrings {
@@ -699,25 +693,12 @@ object EnglishStrings : AppStrings {
     override val aiQuotaResetButton = "Reset Local Counter"
     override val aiQuotaSourceRust = "Counter: Rust Core"
     override val aiQuotaSourceKotlin = "Counter: Kotlin Core"
-    override val aiQuotaStatusOnDevice = "On-Device (0 server quota)"
-    override val aiQuotaOnDeviceTodayFormat = "On-Device offline today: %d (all-time: %d)"
-    override val aiNanoSectionHeader = "Gemini Nano (On-Device)"
-    override val aiNanoStatusChecking = "Checking device support..."
-    override val aiNanoStatusAvailable = "Ready offline on this device (0 server quota)"
-    override val aiNanoStatusDownloadable = "Supported on this device — ready to download"
-    override val aiNanoStatusDownloading = "Downloading Gemini Nano..."
-    override val aiNanoStatusUnavailable = "Not available on this hardware (auto-routes to Flash-Lite)"
-    override val aiNanoStatusUnsupportedOs = "Requires Android 8.0+ (auto-routes to Flash-Lite)"
-    override val aiNanoStatusError = "Unable to prepare Gemini Nano"
-    override val aiNanoDownloadButton = "Download Gemini Nano"
-    override val aiNanoRefreshButton = "Check Status"
-    override val aiNanoOfflineHint = "When ready, Gemini Nano processes prompts locally via Android AICore without using cloud quota or web search."
     override val aiAttachTitle = "Add Attachment"
     override val aiAttachImages = "Images"
     override val aiAttachCamera = "Camera"
     override val aiRemoveImageDesc = "Remove attached photo"
     override val aiVoiceInputDesc = "Voice input"
-    override val aiVoiceNotAvailable = "Speech recognition is not available on this device."
+    override val aiVoiceNotAvailable = "Voice transcription unavailable. Check your internet connection."
     override val aiMicPermissionDenied = "Microphone permission is required for voice input."
     override val aiCameraPermissionDenied = "Camera permission is required to take a photo."
     override val aiImageLoadFailed = "Could not load selected image."
@@ -725,9 +706,16 @@ object EnglishStrings : AppStrings {
     override val aiImageUnsupported = "Unsupported image format. Choose JPG, PNG, or WebP."
     override val aiReadAloudDesc = "Read answer aloud"
     override val aiStopSpeakingDesc = "Stop speaking"
-    override val aiTtsNotAvailable = "Text-to-speech engine is not available on this device."
+    override val aiTtsNotAvailable = "Unable to play speech. Check internet connection for Gemini AI voice."
     override val aiPhotoAttachedLabel = "Photo attached"
     override val aiPreparingImage = "Preparing photo..."
+    override val aiRecordingVoiceLabel = "Listening..."
+    override val aiTranscribingVoiceLabel = "Transcribing speech..."
+    override val aiVoiceRecordFailed = "Could not start microphone recording."
+    override val aiVoiceNoSpeechDetected = "No clear speech detected. Please try again."
+    override val aiVoiceStopDesc = "Finish recording"
+    override val aiVoiceCancelDesc = "Cancel recording"
+    override val aiTtsSynthesizingDesc = "Preparing AI voice..."
 }
 
 object IndonesianStrings : AppStrings {
@@ -1045,25 +1033,12 @@ object IndonesianStrings : AppStrings {
     override val aiQuotaResetButton = "Reset Hitungan Lokal"
     override val aiQuotaSourceRust = "Penghitung: Rust Core"
     override val aiQuotaSourceKotlin = "Penghitung: Kotlin Core"
-    override val aiQuotaStatusOnDevice = "Di Perangkat (0 kuota server)"
-    override val aiQuotaOnDeviceTodayFormat = "Offline di perangkat hari ini: %d (total: %d)"
-    override val aiNanoSectionHeader = "Gemini Nano (Di Perangkat)"
-    override val aiNanoStatusChecking = "Memeriksa dukungan perangkat..."
-    override val aiNanoStatusAvailable = "Siap offline di perangkat ini (0 kuota server)"
-    override val aiNanoStatusDownloadable = "Didukung perangkat ini — siap diunduh"
-    override val aiNanoStatusDownloading = "Mengunduh Gemini Nano..."
-    override val aiNanoStatusUnavailable = "Belum tersedia di perangkat ini (otomatis ke Flash-Lite)"
-    override val aiNanoStatusUnsupportedOs = "Butuh Android 8.0+ (otomatis ke Flash-Lite)"
-    override val aiNanoStatusError = "Gagal menyiapkan Gemini Nano"
-    override val aiNanoDownloadButton = "Unduh Gemini Nano"
-    override val aiNanoRefreshButton = "Cek Status"
-    override val aiNanoOfflineHint = "Saat siap, Gemini Nano memproses permintaan lokal lewat Android AICore tanpa kuota cloud maupun pencarian web."
     override val aiAttachTitle = "Tambah Lampiran"
     override val aiAttachImages = "Gambar"
     override val aiAttachCamera = "Kamera"
     override val aiRemoveImageDesc = "Hapus foto terlampir"
     override val aiVoiceInputDesc = "Input suara"
-    override val aiVoiceNotAvailable = "Pengenalan suara tidak tersedia di perangkat ini."
+    override val aiVoiceNotAvailable = "Transkripsi suara gagal. Periksa koneksi internet Anda."
     override val aiMicPermissionDenied = "Izin mikrofon diperlukan untuk input suara."
     override val aiCameraPermissionDenied = "Izin kamera diperlukan untuk mengambil foto."
     override val aiImageLoadFailed = "Gagal memuat gambar yang dipilih."
@@ -1071,9 +1046,16 @@ object IndonesianStrings : AppStrings {
     override val aiImageUnsupported = "Format gambar tidak didukung. Pilih JPG, PNG, atau WebP."
     override val aiReadAloudDesc = "Bacakan jawaban"
     override val aiStopSpeakingDesc = "Hentikan suara"
-    override val aiTtsNotAvailable = "Mesin Text-to-Speech tidak tersedia di perangkat ini."
+    override val aiTtsNotAvailable = "Gagal memutar suara. Periksa koneksi internet untuk suara Gemini AI."
     override val aiPhotoAttachedLabel = "Foto terlampir"
     override val aiPreparingImage = "Menyiapkan foto..."
+    override val aiRecordingVoiceLabel = "Mendengarkan..."
+    override val aiTranscribingVoiceLabel = "Mengubah suara ke teks..."
+    override val aiVoiceRecordFailed = "Gagal mengakses mikrofon perangkat."
+    override val aiVoiceNoSpeechDetected = "Suara tidak terdengar jelas. Silakan coba lagi."
+    override val aiVoiceStopDesc = "Selesai rekam"
+    override val aiVoiceCancelDesc = "Batal rekam"
+    override val aiTtsSynthesizingDesc = "Menyiapkan suara AI..."
 }
 
 fun appStringsFor(language: AppLanguage): AppStrings = when (language) {

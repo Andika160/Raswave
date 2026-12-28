@@ -32,7 +32,6 @@ class AiModeController(
     private val settingsProvider: () -> BrowserSettings,
     private val pageExtractor: suspend (TabItem) -> ExtractedPageContext,
     private val usageStore: AiUsageStore? = null,
-    private val nanoEngine: OnDeviceNanoEngine = MlKitGeminiNanoClient(),
     private val ensureCloudReady: () -> Boolean = { true }
 ) {
     private val _state = MutableStateFlow(
@@ -46,7 +45,6 @@ class AiModeController(
     val conversations = dao.observeConversations()
 
     private var generationJob: Job? = null
-    private var nanoDownloadJob: Job? = null
     private var lastContextIsPrivate: Boolean = false
     private var cachedUsage: PersistedAiUsage = PersistedAiUsage()
 
@@ -57,35 +55,10 @@ class AiModeController(
                 refreshQuotaSnapshot()
             }
         }
-        refreshNanoStatus()
-    }
-
-    fun refreshNanoStatus() {
-        scope.launch {
-            val status = runCatching { nanoEngine.checkStatus() }
-                .getOrElse {
-                    OnDeviceNanoState(
-                        status = OnDeviceNanoStatus.UNAVAILABLE,
-                        message = it.localizedMessage?.take(120).orEmpty()
-                    )
-                }
-            _state.update { it.copy(nanoState = status) }
-        }
-    }
-
-    fun downloadGeminiNano() {
-        if (nanoDownloadJob?.isActive == true) return
-        nanoDownloadJob = scope.launch {
-            nanoEngine.downloadModel().collect { progress ->
-                _state.update { it.copy(nanoState = progress) }
-            }
-        }
     }
 
     fun release() {
         generationJob?.cancel()
-        nanoDownloadJob?.cancel()
-        nanoEngine.close()
     }
 
     fun newConversation() {
@@ -95,8 +68,7 @@ class AiModeController(
             AiModeUiState(
                 activeMode = AiMode.SEARCH,
                 isUsingRustCore = AiCoreEngine.isNativeRustActive,
-                quotaSnapshot = mergeQuotaSnapshot(),
-                nanoState = it.nanoState
+                quotaSnapshot = mergeQuotaSnapshot()
             )
         }
     }
@@ -166,9 +138,7 @@ class AiModeController(
         return local.copy(
             requestsToday = today.requestsToday,
             groundedRequestsToday = today.groundedRequestsToday,
-            onDeviceRequestsToday = today.onDeviceRequestsToday,
             totalRequestsAllTime = today.totalRequestsAllTime,
-            onDeviceTotalAllTime = today.onDeviceTotalAllTime,
             usageDate = today.usageDate,
             lastServerStatus = today.lastServerStatus,
             lastServerDetail = today.lastServerDetail,
@@ -176,21 +146,14 @@ class AiModeController(
         )
     }
 
-    private suspend fun recordRequestAttempt(groundingUsed: Boolean, onDevice: Boolean = false) {
+    private suspend fun recordRequestAttempt(groundingUsed: Boolean) {
         val now = System.currentTimeMillis()
         val updated = cachedUsage.normalizedForToday(PersistedAiUsage.todayKey(now)).let {
-            if (onDevice) {
-                it.copy(
-                    onDeviceRequestsToday = it.onDeviceRequestsToday + 1,
-                    onDeviceTotalAllTime = it.onDeviceTotalAllTime + 1L
-                )
-            } else {
-                it.copy(
-                    requestsToday = it.requestsToday + 1,
-                    groundedRequestsToday = it.groundedRequestsToday + if (groundingUsed) 1 else 0,
-                    totalRequestsAllTime = it.totalRequestsAllTime + 1L
-                )
-            }
+            it.copy(
+                requestsToday = it.requestsToday + 1,
+                groundedRequestsToday = it.groundedRequestsToday + if (groundingUsed) 1 else 0,
+                totalRequestsAllTime = it.totalRequestsAllTime + 1L
+            )
         }
         cachedUsage = updated
         runCatching { usageStore?.saveUsage(updated) }
@@ -498,7 +461,10 @@ class AiModeController(
         val userDisplayText = policy.normalizedPrompt
         val effectivePrompt = buildEffectivePrompt(userDisplayText, mode, pageContexts)
         val historySnapshot = _state.value.messages
-        val groundingEnabled = settings.aiSearchGroundingEnabled && (mode == AiMode.SEARCH || mode == AiMode.FOLLOW_UP)
+        // Disable Google Search Grounding when analyzing a user-attached image to keep Vision requests clean and avoid tool conflicts.
+        val groundingEnabled = settings.aiSearchGroundingEnabled &&
+            attachedImage == null &&
+            (mode == AiMode.SEARCH || mode == AiMode.FOLLOW_UP)
         val sysInstruction = buildSystemInstruction(lang, groundingEnabled, includesPage)
 
         val userMessage = AiChatMessage(
@@ -512,11 +478,7 @@ class AiModeController(
             role = "model",
             content = "",
             isStreaming = true,
-            modelUsed = if (modelOption.isOnDevice && attachedImage != null) {
-                GeminiModelOption.FLASH_LITE.modelId
-            } else {
-                modelOption.modelId
-            }
+            modelUsed = modelOption.modelId
         )
 
         val attachedLabel = pageContexts.joinToString(" • ") { it.title.ifBlank { it.url } }.ifBlank { null }
@@ -560,208 +522,40 @@ class AiModeController(
             }
 
             try {
-                var nanoFallbackNote: String? = null
-                val result = if (modelOption.isOnDevice && attachedImage != null) {
-                    nanoFallbackNote = if (lang == AppLanguage.INDONESIAN) {
-                        "Analisis foto memerlukan cloud Vision; dialihkan otomatis ke Gemini 3.5 Flash-Lite."
-                    } else {
-                        "Image analysis requires cloud Vision; automatically routed to Gemini 3.5 Flash-Lite."
-                    }
-                    if (!ensureCloudReady()) {
-                        throw IllegalStateException("Default FirebaseApp is not initialized")
-                    }
-                    recordRequestAttempt(groundingUsed = groundingEnabled, onDevice = false)
-                    inferenceBackend.streamAnswer(
-                        prompt = effectivePrompt,
-                        history = historySnapshot,
-                        modelOption = GeminiModelOption.FLASH_LITE,
-                        groundingEnabled = groundingEnabled,
-                        systemInstructionText = sysInstruction,
-                        attachedImage = attachedImage,
-                        onChunk = { accumulated, activeModelId, partialSources ->
-                            val cleanPreview = accumulated.substringBefore(GeminiAiClient.FOLLOWUPS_MARKER).trimEnd()
-                            _state.update { st ->
-                                st.copy(
-                                    generationStatus = AiGenerationStatus.Streaming(activeModelId),
-                                    messages = st.messages.map { msg ->
-                                        if (msg.id == placeholderModelMsg.id) {
-                                            msg.copy(
-                                                content = cleanPreview,
-                                                sources = partialSources,
-                                                groundingStatus = if (partialSources.isNotEmpty()) {
-                                                    GroundingStatus.GROUNDED_VERIFIED
-                                                } else {
-                                                    msg.groundingStatus
-                                                },
-                                                modelUsed = activeModelId
-                                            )
-                                        } else msg
-                                    }
-                                )
-                            }
-                        }
-                    )
-                } else if (modelOption.isOnDevice) {
-                    val nanoStatus = runCatching { nanoEngine.checkStatus() }
-                        .getOrElse {
-                            OnDeviceNanoState(
-                                status = OnDeviceNanoStatus.UNAVAILABLE,
-                                message = it.localizedMessage?.take(120).orEmpty()
-                            )
-                        }
-                    _state.update { it.copy(nanoState = nanoStatus) }
-
-                    if (nanoStatus.status == OnDeviceNanoStatus.AVAILABLE) {
-                        try {
-                            recordRequestAttempt(groundingUsed = false, onDevice = true)
-                            if (groundingEnabled) {
-                                nanoFallbackNote = if (lang == AppLanguage.INDONESIAN) {
-                                    "Gemini Nano berjalan offline di perangkat (0 kuota server), tanpa Google Search Grounding."
-                                } else {
-                                    "Gemini Nano ran offline on-device (0 server quota), without Google Search Grounding."
-                                }
-                            }
-                            nanoEngine.streamAnswer(
-                                prompt = effectivePrompt,
-                                history = historySnapshot,
-                                systemInstructionText = sysInstruction,
-                                onChunk = { accumulated, activeModelId, partialSources ->
-                                    val cleanPreview = accumulated.substringBefore(GeminiAiClient.FOLLOWUPS_MARKER).trimEnd()
-                                    _state.update { st ->
-                                        st.copy(
-                                            generationStatus = AiGenerationStatus.Streaming(activeModelId),
-                                            messages = st.messages.map { msg ->
-                                                if (msg.id == placeholderModelMsg.id) {
-                                                    msg.copy(
-                                                        content = cleanPreview,
-                                                        sources = partialSources,
-                                                        modelUsed = activeModelId
-                                                    )
-                                                } else msg
-                                            }
-                                        )
-                                    }
-                                }
-                            )
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            Log.w(TAG, "Gemini Nano failed at runtime; falling back to cloud Flash-Lite", e)
-                            nanoFallbackNote = if (lang == AppLanguage.INDONESIAN) {
-                                "Gemini Nano gagal dijalankan di perangkat; dialihkan otomatis ke Gemini 3.5 Flash-Lite (cloud)."
-                            } else {
-                                "Gemini Nano failed on-device; automatically routed to Gemini 3.5 Flash-Lite (cloud)."
-                            }
-                            if (!ensureCloudReady()) {
-                                throw IllegalStateException("Default FirebaseApp is not initialized")
-                            }
-                            recordRequestAttempt(groundingUsed = groundingEnabled, onDevice = false)
-                            inferenceBackend.streamAnswer(
-                                prompt = effectivePrompt,
-                                history = historySnapshot,
-                                modelOption = GeminiModelOption.FLASH_LITE,
-                                groundingEnabled = groundingEnabled,
-                                systemInstructionText = sysInstruction,
-                                onChunk = { accumulated, activeModelId, partialSources ->
-                                    val cleanPreview = accumulated.substringBefore(GeminiAiClient.FOLLOWUPS_MARKER).trimEnd()
-                                    _state.update { st ->
-                                        st.copy(
-                                            generationStatus = AiGenerationStatus.Streaming(activeModelId),
-                                            messages = st.messages.map { msg ->
-                                                if (msg.id == placeholderModelMsg.id) {
-                                                    msg.copy(
-                                                        content = cleanPreview,
-                                                        sources = partialSources,
-                                                        groundingStatus = if (partialSources.isNotEmpty()) {
-                                                            GroundingStatus.GROUNDED_VERIFIED
-                                                        } else {
-                                                            msg.groundingStatus
-                                                        },
-                                                        modelUsed = activeModelId
-                                                    )
-                                                } else msg
-                                            }
-                                        )
-                                    }
-                                }
-                            )
-                        }
-                    } else {
-                        nanoFallbackNote = if (lang == AppLanguage.INDONESIAN) {
-                            "Gemini Nano belum tersedia di perangkat ini; dialihkan otomatis ke Gemini 3.5 Flash-Lite (cloud)."
-                        } else {
-                            "Gemini Nano is unavailable on this device; automatically routed to Gemini 3.5 Flash-Lite (cloud)."
-                        }
-                        if (!ensureCloudReady()) {
-                            throw IllegalStateException("Default FirebaseApp is not initialized")
-                        }
-                        recordRequestAttempt(groundingUsed = groundingEnabled, onDevice = false)
-                        inferenceBackend.streamAnswer(
-                            prompt = effectivePrompt,
-                            history = historySnapshot,
-                            modelOption = GeminiModelOption.FLASH_LITE,
-                            groundingEnabled = groundingEnabled,
-                            systemInstructionText = sysInstruction,
-                            onChunk = { accumulated, activeModelId, partialSources ->
-                                val cleanPreview = accumulated.substringBefore(GeminiAiClient.FOLLOWUPS_MARKER).trimEnd()
-                                _state.update { st ->
-                                    st.copy(
-                                        generationStatus = AiGenerationStatus.Streaming(activeModelId),
-                                        messages = st.messages.map { msg ->
-                                            if (msg.id == placeholderModelMsg.id) {
-                                                msg.copy(
-                                                    content = cleanPreview,
-                                                    sources = partialSources,
-                                                    groundingStatus = if (partialSources.isNotEmpty()) {
-                                                        GroundingStatus.GROUNDED_VERIFIED
-                                                    } else {
-                                                        msg.groundingStatus
-                                                    },
-                                                    modelUsed = activeModelId
-                                                )
-                                            } else msg
-                                        }
-                                    )
-                                }
-                            }
-                        )
-                    }
-                } else {
-                    if (!ensureCloudReady()) {
-                        throw IllegalStateException("Default FirebaseApp is not initialized")
-                    }
-                    recordRequestAttempt(groundingUsed = groundingEnabled, onDevice = false)
-                    inferenceBackend.streamAnswer(
-                        prompt = effectivePrompt,
-                        history = historySnapshot,
-                        modelOption = modelOption,
-                        groundingEnabled = groundingEnabled,
-                        systemInstructionText = sysInstruction,
-                        attachedImage = attachedImage,
-                        onChunk = { accumulated, activeModelId, partialSources ->
-                            val cleanPreview = accumulated.substringBefore(GeminiAiClient.FOLLOWUPS_MARKER).trimEnd()
-                            _state.update { st ->
-                                st.copy(
-                                    generationStatus = AiGenerationStatus.Streaming(activeModelId),
-                                    messages = st.messages.map { msg ->
-                                        if (msg.id == placeholderModelMsg.id) {
-                                            msg.copy(
-                                                content = cleanPreview,
-                                                sources = partialSources,
-                                                groundingStatus = if (partialSources.isNotEmpty()) {
-                                                    GroundingStatus.GROUNDED_VERIFIED
-                                                } else {
-                                                    msg.groundingStatus
-                                                },
-                                                modelUsed = activeModelId
-                                            )
-                                        } else msg
-                                    }
-                                )
-                            }
-                        }
-                    )
+                if (!ensureCloudReady()) {
+                    throw IllegalStateException("Default FirebaseApp is not initialized")
                 }
+                recordRequestAttempt(groundingUsed = groundingEnabled)
+                val result = inferenceBackend.streamAnswer(
+                    prompt = effectivePrompt,
+                    history = historySnapshot,
+                    modelOption = modelOption,
+                    groundingEnabled = groundingEnabled,
+                    systemInstructionText = sysInstruction,
+                    attachedImage = attachedImage,
+                    onChunk = { accumulated, activeModelId, partialSources ->
+                        val cleanPreview = accumulated.substringBefore(GeminiAiClient.FOLLOWUPS_MARKER).trimEnd()
+                        _state.update { st ->
+                            st.copy(
+                                generationStatus = AiGenerationStatus.Streaming(activeModelId),
+                                messages = st.messages.map { msg ->
+                                    if (msg.id == placeholderModelMsg.id) {
+                                        msg.copy(
+                                            content = cleanPreview,
+                                            sources = partialSources,
+                                            groundingStatus = if (partialSources.isNotEmpty()) {
+                                                GroundingStatus.GROUNDED_VERIFIED
+                                            } else {
+                                                msg.groundingStatus
+                                            },
+                                            modelUsed = activeModelId
+                                        )
+                                    } else msg
+                                }
+                            )
+                        }
+                    }
+                )
 
                 if (result.text.isBlank()) {
                     val emptyMsg = if (lang == AppLanguage.INDONESIAN) {
@@ -781,14 +575,14 @@ class AiModeController(
                     isStreaming = false,
                     modelUsed = result.modelUsed
                 )
-                val fallbackNote = when {
-                    !result.groundingFallbackReason.isNullOrBlank() -> if (lang == AppLanguage.INDONESIAN) {
+                val fallbackNote = if (!result.groundingFallbackReason.isNullOrBlank()) {
+                    if (lang == AppLanguage.INDONESIAN) {
                         "Kuota Google Search Grounding tidak tersedia pada paket saat ini; jawaban dibuat dari pengetahuan model tanpa sumber web."
                     } else {
                         "Google Search Grounding quota is unavailable on this plan; answered using model knowledge without web sources."
                     }
-                    !nanoFallbackNote.isNullOrBlank() -> nanoFallbackNote
-                    else -> null
+                } else {
+                    null
                 }
                 _state.update { st ->
                     st.copy(
@@ -798,16 +592,10 @@ class AiModeController(
                     )
                 }
 
-                when {
-                    result.isOnDevice -> recordServerOutcome(
-                        AiServerQuotaStatus.ON_DEVICE_LOCAL,
-                        if (lang == AppLanguage.INDONESIAN) "Diproses lokal di perangkat (0 kuota server)" else "Processed on-device (0 server quota)"
-                    )
-                    !result.groundingFallbackReason.isNullOrBlank() -> recordServerOutcome(
-                        AiServerQuotaStatus.GROUNDING_QUOTA_FALLBACK,
-                        result.groundingFallbackReason
-                    )
-                    else -> recordServerOutcome(AiServerQuotaStatus.NORMAL, "")
+                if (!result.groundingFallbackReason.isNullOrBlank()) {
+                    recordServerOutcome(AiServerQuotaStatus.GROUNDING_QUOTA_FALLBACK, result.groundingFallbackReason)
+                } else {
+                    recordServerOutcome(AiServerQuotaStatus.NORMAL, "")
                 }
 
                 if (shouldPersist && convId != null) {
@@ -836,15 +624,20 @@ class AiModeController(
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "AI generation failed", e)
-                val rawLower = e.localizedMessage.orEmpty().lowercase()
+                val chain = GeminiAiClient.collectCauseChain(e)
+                val combinedLower = GeminiAiClient.combinedCauseMessages(chain).lowercase()
+                val detail = GeminiAiClient.extractBestErrorDetail(e)
                 val outcomeStatus = if (
-                    "429" in rawLower || "quota" in rawLower || "rate limit" in rawLower || "resource_exhausted" in rawLower
+                    "429" in combinedLower ||
+                    "quota" in combinedLower ||
+                    "rate limit" in combinedLower ||
+                    "resource_exhausted" in combinedLower
                 ) {
                     AiServerQuotaStatus.RATE_LIMITED_429
                 } else {
                     AiServerQuotaStatus.ERROR
                 }
-                recordServerOutcome(outcomeStatus, e.localizedMessage.orEmpty())
+                recordServerOutcome(outcomeStatus, detail)
                 val msg = formatUserFacingError(e, lang)
                 markStreamError(placeholderModelMsg.id, msg)
             } finally {
@@ -983,35 +776,45 @@ class AiModeController(
         else -> ""
     }
 
-    private fun formatUserFacingError(e: Exception, lang: AppLanguage): String {
-        val raw = e.localizedMessage.orEmpty()
-        val lower = raw.lowercase()
-        return when {
-            "firebaseapp is not initialized" in lower || "default firebaseapp" in lower -> if (lang == AppLanguage.INDONESIAN) {
-                "Firebase belum terinisialisasi di APK ini. Pastikan file app/google-services.json ikut terpaket pada build (bukan terhapus oleh R8/CI) lalu instal ulang pembaruan."
-            } else {
-                "Firebase is not initialized in this build. Make sure app/google-services.json is bundled and not stripped by R8/CI, then reinstall the updated build."
+    companion object {
+        internal fun formatUserFacingError(e: Throwable, lang: AppLanguage): String {
+            val chain = GeminiAiClient.collectCauseChain(e)
+            val combinedLower = GeminiAiClient.combinedCauseMessages(chain).lowercase()
+            val detail = GeminiAiClient.extractBestErrorDetail(e).take(180)
+            return when {
+                "firebaseapp is not initialized" in combinedLower || "default firebaseapp" in combinedLower ->
+                    if (lang == AppLanguage.INDONESIAN) {
+                        "Firebase belum terinisialisasi di APK ini. Pastikan file app/google-services.json ikut terpaket pada build lalu instal ulang pembaruan."
+                    } else {
+                        "Firebase is not initialized in this build. Make sure app/google-services.json is bundled, then reinstall the updated build."
+                    }
+                GeminiAiClient.isNetworkFailure(e) ->
+                    if (lang == AppLanguage.INDONESIAN) {
+                        "Koneksi internet tidak tersedia atau terputus. Periksa Wi-Fi, Data Seluler, atau Mode Pesawat Anda lalu coba lagi."
+                    } else {
+                        "No internet connection. Please check your Wi-Fi, mobile data, or Airplane Mode and try again."
+                    }
+                "403" in combinedLower || "app check" in combinedLower || "recaptcha" in combinedLower ->
+                    if (lang == AppLanguage.INDONESIAN) {
+                        "Verifikasi App Check gagal (HTTP 403). Pastikan layanan Firebase AI Logic & App Check aktif.\nDetail: $detail"
+                    } else {
+                        "App Check attestation failed (HTTP 403). Verify Firebase AI Logic & App Check setup.\nDetail: $detail"
+                    }
+                "429" in combinedLower || "quota" in combinedLower || "rate limit" in combinedLower || "resource_exhausted" in combinedLower ->
+                    if (lang == AppLanguage.INDONESIAN) {
+                        "Batas kuota Gemini tercapai. Matikan Google Search Grounding di Pengaturan → Raswave AI Mode jika menggunakan paket gratis, lalu coba lagi.\nDetail: $detail"
+                    } else {
+                        "Gemini rate limit or quota reached. If using the free plan, try turning off Google Search Grounding in Settings → Raswave AI Mode.\nDetail: $detail"
+                    }
+                detail.isNotBlank() && !detail.endsWith("Something unexpected happened.", ignoreCase = true) ->
+                    detail
+                else ->
+                    if (lang == AppLanguage.INDONESIAN) {
+                        "Gagal menghubungi Gemini AI. Periksa koneksi internet dan coba lagi. ($detail)"
+                    } else {
+                        "Failed to contact Gemini AI. Check your internet connection and try again. ($detail)"
+                    }
             }
-            "403" in lower || "app check" in lower -> if (lang == AppLanguage.INDONESIAN) {
-                "Verifikasi App Check gagal (HTTP 403). Pastikan penyiapan Firebase AI Logic aktif."
-            } else {
-                "App Check attestation failed (HTTP 403). Please verify Firebase AI Logic setup."
-            }
-            "429" in lower || "quota" in lower || "rate limit" in lower || "resource_exhausted" in lower -> {
-                val detail = raw.replace(Regex("\\s+"), " ").take(160)
-                if (lang == AppLanguage.INDONESIAN) {
-                    "Batas kuota Gemini tercapai. Matikan Google Search Grounding di Pengaturan → Raswave AI Mode jika menggunakan paket gratis, lalu coba lagi.\nDetail: $detail"
-                } else {
-                    "Gemini rate limit or quota reached. If using the free plan, try turning off Google Search Grounding in Settings → Raswave AI Mode.\nDetail: $detail"
-                }
-            }
-            "network" in lower || "unable to resolve host" in lower || "connect" in lower -> if (lang == AppLanguage.INDONESIAN) {
-                "Koneksi jaringan tidak tersedia. Periksa internet Anda."
-            } else {
-                "Network unavailable. Please check your internet connection."
-            }
-            raw.isNotBlank() -> raw
-            else -> if (lang == AppLanguage.INDONESIAN) "Terjadi kesalahan saat menghubungi Gemini AI." else "Failed to contact Gemini AI."
         }
     }
 }

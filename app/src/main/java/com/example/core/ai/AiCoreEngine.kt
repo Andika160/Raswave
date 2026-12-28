@@ -21,8 +21,7 @@ object AiCoreEngine {
     private val ALLOWED_MODELS = setOf(
         "gemini-4-hydrogen",
         "gemini-3.5-flash-lite",
-        "gemini-3.8-flash",
-        "gemini-nano-ondevice"
+        "gemini-3.8-flash"
     )
 
     private val rateLock = Any()

@@ -63,6 +63,8 @@ import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AddComment
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CompareArrows
 import androidx.compose.material.icons.filled.DataUsage
 import androidx.compose.material.icons.filled.Delete
@@ -104,8 +106,10 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -141,11 +145,16 @@ import com.example.core.ai.AiModeUiState
 import com.example.core.ai.AiQuotaSnapshot
 import com.example.core.ai.AiServerQuotaStatus
 import com.example.core.ai.AiSource
+import com.example.core.ai.AiVoiceRecorderHelper
+import com.example.core.ai.GeminiAiClient
 import com.example.core.ai.GeminiModelOption
 import com.example.core.ai.GroundingStatus
 import com.example.core.ai.PendingAiPageConsent
+import com.example.core.ai.ensureFirebaseInitialized
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.ceil
 import com.example.ui.components.formatTimeShort
 import com.example.ui.theme.LocalAppStrings
@@ -195,12 +204,19 @@ fun AiModeScreen(
     var promptInput by remember { mutableStateOf("") }
     var showClearHistoryConfirm by remember { mutableStateOf(false) }
     var isPreparingImage by remember { mutableStateOf(false) }
+    var isRecordingVoice by remember { mutableStateOf(false) }
+    var isTranscribingVoice by remember { mutableStateOf(false) }
+    var recordingSeconds by remember { mutableIntStateOf(0) }
     var pendingCameraUriString by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingCameraFilePath by rememberSaveable { mutableStateOf<String?>(null) }
     val listState = rememberLazyListState()
-    val (speechController, speakingMessageId) = rememberAiSpeechController(
-        onSpeechError = { onShowStatusNote(strings.aiTtsNotAvailable) }
+    val voiceRecorder = remember { AiVoiceRecorderHelper() }
+    val (speechController, speechUiState) = rememberAiSpeechController(
+        onSpeechError = { detail -> onShowStatusNote(detail ?: strings.aiTtsNotAvailable) }
     )
+    DisposableEffect(voiceRecorder) {
+        onDispose { voiceRecorder.cancelAndCleanup() }
+    }
 
     val isIndonesian = settings.language == AppLanguage.INDONESIAN
     val selectedModel = remember(settings.aiModelId) {
@@ -328,6 +344,70 @@ fun AiModeScreen(
         }
     }
 
+    val cancelVoiceRecording: () -> Unit = {
+        voiceRecorder.cancelAndCleanup()
+        isRecordingVoice = false
+        recordingSeconds = 0
+    }
+
+    val finishAndTranscribeVoice: () -> Unit = {
+        if (isRecordingVoice) {
+            isRecordingVoice = false
+            recordingSeconds = 0
+            isTranscribingVoice = true
+            uiScope.launch {
+                try {
+                    val audioBytes = withContext(Dispatchers.IO) {
+                        voiceRecorder.stopAndReadBytes()
+                    }
+                    if (audioBytes == null || audioBytes.isEmpty()) {
+                        onShowStatusNote(strings.aiVoiceNoSpeechDetected)
+                    } else if (!ensureFirebaseInitialized(context)) {
+                        onShowStatusNote(strings.aiVoiceNotAvailable)
+                    } else {
+                        val transcribed = GeminiAiClient.transcribeAudio(
+                            audioBytes = audioBytes,
+                            mimeType = "audio/mp4",
+                            language = settings.language
+                        ).trim()
+                        if (transcribed.isNotEmpty()) {
+                            promptInput = if (promptInput.isBlank()) {
+                                transcribed
+                            } else {
+                                "${promptInput.trimEnd()} $transcribed"
+                            }
+                        } else {
+                            onShowStatusNote(strings.aiVoiceNoSpeechDetected)
+                        }
+                    }
+                } catch (e: Exception) {
+                    val note = if (GeminiAiClient.isNetworkFailure(e)) {
+                        strings.aiVoiceNotAvailable
+                    } else {
+                        val detail = GeminiAiClient.extractBestErrorDetail(e).take(120)
+                        if (detail.isNotBlank()) "${strings.aiVoiceNotAvailable} ($detail)" else strings.aiVoiceNotAvailable
+                    }
+                    onShowStatusNote(note)
+                } finally {
+                    isTranscribingVoice = false
+                }
+            }
+        }
+    }
+
+    val startAiVoiceRecording: () -> Unit = {
+        speechController.stop()
+        if (!isBusyOrVoiceActive(aiState.isBusy, isRecordingVoice, isTranscribingVoice)) {
+            val started = voiceRecorder.startRecording(context)
+            if (started) {
+                recordingSeconds = 0
+                isRecordingVoice = true
+            } else {
+                onShowStatusNote(strings.aiVoiceRecordFailed)
+            }
+        }
+    }
+
     val voiceRecognizerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -345,15 +425,34 @@ fun AiModeScreen(
 
     val startVoiceInput: () -> Unit = {
         speechController.stop()
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, if (isIndonesian) "id-ID" else "en-US")
-            putExtra(RecognizerIntent.EXTRA_PROMPT, strings.aiPromptPlaceholder)
-        }
-        runCatching {
-            voiceRecognizerLauncher.launch(intent)
-        }.onFailure {
-            onShowStatusNote(strings.aiVoiceNotAvailable)
+        // Prefer built-in AI Voice Recorder + Gemini Audio STT when system speech recognizer is missing
+        // or if system launch fails on OEM ROMs (Xiaomi HyperOS / Huawei / custom AOSP).
+        val probe = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+        val hasSystemRecognizer = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.packageManager.resolveActivity(
+                    probe,
+                    PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong())
+                ) != null
+            } else {
+                @Suppress("DEPRECATION")
+                context.packageManager.resolveActivity(probe, PackageManager.MATCH_DEFAULT_ONLY) != null
+            }
+        }.getOrDefault(false)
+
+        if (!hasSystemRecognizer) {
+            startAiVoiceRecording()
+        } else {
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, if (isIndonesian) "id-ID" else "en-US")
+                putExtra(RecognizerIntent.EXTRA_PROMPT, strings.aiPromptPlaceholder)
+            }
+            runCatching {
+                voiceRecognizerLauncher.launch(intent)
+            }.onFailure {
+                startAiVoiceRecording()
+            }
         }
     }
 
@@ -368,19 +467,37 @@ fun AiModeScreen(
     }
 
     val launchVoiceWithPermission: () -> Unit = {
-        val granted = ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.RECORD_AUDIO
-        ) == PackageManager.PERMISSION_GRANTED
-        if (granted) {
-            startVoiceInput()
-        } else {
-            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        if (isRecordingVoice) {
+            finishAndTranscribeVoice()
+        } else if (!isTranscribingVoice) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            if (granted) {
+                startVoiceInput()
+            } else {
+                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
+        }
+    }
+
+    LaunchedEffect(isRecordingVoice) {
+        while (isRecordingVoice) {
+            delay(1000L)
+            if (isRecordingVoice) {
+                recordingSeconds += 1
+                if (recordingSeconds >= 45) {
+                    finishAndTranscribeVoice()
+                    break
+                }
+            }
         }
     }
 
     BackHandler {
         when {
+            isRecordingVoice -> cancelVoiceRecording()
             aiState.pendingConsent != null -> onDismissConsent()
             aiState.attachmentSheetVisible -> onDismissAttachmentSheet()
             aiState.quotaSheetVisible -> onDismissQuotaSheet()
@@ -405,7 +522,12 @@ fun AiModeScreen(
 
     val sendCurrentPrompt: () -> Unit = {
         val text = promptInput.trim()
-        if ((text.isNotEmpty() || aiState.attachedImage != null) && !aiState.isBusy && !isPreparingImage) {
+        if ((text.isNotEmpty() || aiState.attachedImage != null) &&
+            !aiState.isBusy &&
+            !isPreparingImage &&
+            !isRecordingVoice &&
+            !isTranscribingVoice
+        ) {
             speechController.stop()
             promptInput = ""
             onSubmitPrompt(text)
@@ -555,7 +677,8 @@ fun AiModeScreen(
                             AiAnswerCard(
                                 message = message,
                                 groundingEnabledSetting = settings.aiSearchGroundingEnabled,
-                                isSpeaking = speakingMessageId == message.id,
+                                isSpeaking = speechUiState.speakingMessageId == message.id,
+                                isLoadingSpeech = speechUiState.loadingMessageId == message.id,
                                 onToggleSpeak = {
                                     speechController.toggleSpeak(message.id, message.content, settings.language)
                                 },
@@ -596,17 +719,22 @@ fun AiModeScreen(
                 }
             }
 
-            // 4. Bottom Prompt Input Bar (+ / Camera / Mic / Send / Stop) matching reference UI
+            // 4. Bottom Prompt Input Bar (+ / Camera / Mic / Voice Recorder / Send / Stop)
             AiPromptInputBar(
                 value = promptInput,
                 onValueChange = { promptInput = it },
                 isBusy = aiState.isBusy,
                 isPreparingImage = isPreparingImage,
+                isRecordingVoice = isRecordingVoice,
+                isTranscribingVoice = isTranscribingVoice,
+                recordingSeconds = recordingSeconds,
                 attachedImage = aiState.attachedImage,
                 placeholder = strings.aiPromptPlaceholder,
                 onOpenAttachments = onOpenAttachmentSheet,
                 onOpenCamera = launchCameraWithPermission,
                 onStartVoice = launchVoiceWithPermission,
+                onCancelVoice = cancelVoiceRecording,
+                onFinishVoice = finishAndTranscribeVoice,
                 onRemoveImage = onClearAttachedImage,
                 onSend = sendCurrentPrompt,
                 onStop = onStopGeneration
@@ -980,14 +1108,12 @@ fun AiQuotaSummaryCard(
     }
     val statusColor = when (quota.lastServerStatus) {
         AiServerQuotaStatus.NORMAL -> ShieldGreenDark
-        AiServerQuotaStatus.ON_DEVICE_LOCAL -> ShieldGreenDark
         AiServerQuotaStatus.GROUNDING_QUOTA_FALLBACK -> WarnAmberDark
         AiServerQuotaStatus.RATE_LIMITED_429 -> ThreatRedDark
         AiServerQuotaStatus.ERROR -> ThreatRedDark
     }
     val statusLabel = when (quota.lastServerStatus) {
         AiServerQuotaStatus.NORMAL -> strings.aiQuotaStatusNormal
-        AiServerQuotaStatus.ON_DEVICE_LOCAL -> strings.aiQuotaStatusOnDevice
         AiServerQuotaStatus.GROUNDING_QUOTA_FALLBACK -> strings.aiQuotaStatusFallback
         AiServerQuotaStatus.RATE_LIMITED_429 -> strings.aiQuotaStatusRateLimited
         AiServerQuotaStatus.ERROR -> strings.aiQuotaStatusError
@@ -1110,16 +1236,6 @@ fun AiQuotaSummaryCard(
                         label = strings.aiQuotaAllTimeLabel,
                         value = quota.totalRequestsAllTime.toString(),
                         modifier = Modifier.weight(1f)
-                    )
-                }
-                if (quota.onDeviceRequestsToday > 0 || quota.onDeviceTotalAllTime > 0L) {
-                    Text(
-                        text = strings.aiQuotaOnDeviceTodayFormat.format(
-                            quota.onDeviceRequestsToday,
-                            quota.onDeviceTotalAllTime
-                        ),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = ShieldGreenDark
                     )
                 }
             }
@@ -1676,6 +1792,7 @@ private fun AiAnswerCard(
     message: AiChatMessage,
     groundingEnabledSetting: Boolean,
     isSpeaking: Boolean,
+    isLoadingSpeech: Boolean,
     onToggleSpeak: () -> Unit,
     onOpenSourceUrl: (String) -> Unit,
     onSelectFollowUp: (String) -> Unit
@@ -1760,12 +1877,20 @@ private fun AiAnswerCard(
                         onClick = onToggleSpeak,
                         modifier = Modifier.testTag("ai_tts_button")
                     ) {
-                        Icon(
-                            imageVector = if (isSpeaking) Icons.Default.StopCircle else Icons.AutoMirrored.Filled.VolumeUp,
-                            contentDescription = if (isSpeaking) strings.aiStopSpeakingDesc else strings.aiReadAloudDesc,
-                            tint = if (isSpeaking) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(20.dp)
-                        )
+                        if (isLoadingSpeech) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        } else {
+                            Icon(
+                                imageVector = if (isSpeaking) Icons.Default.StopCircle else Icons.AutoMirrored.Filled.VolumeUp,
+                                contentDescription = if (isSpeaking) strings.aiStopSpeakingDesc else strings.aiReadAloudDesc,
+                                tint = if (isSpeaking) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -1915,17 +2040,25 @@ private fun AiSourceCard(
     }
 }
 
+private fun isBusyOrVoiceActive(isBusy: Boolean, isRecording: Boolean, isTranscribing: Boolean): Boolean =
+    isBusy || isRecording || isTranscribing
+
 @Composable
 private fun AiPromptInputBar(
     value: String,
     onValueChange: (String) -> Unit,
     isBusy: Boolean,
     isPreparingImage: Boolean,
+    isRecordingVoice: Boolean,
+    isTranscribingVoice: Boolean,
+    recordingSeconds: Int,
     attachedImage: AiImageAttachment?,
     placeholder: String,
     onOpenAttachments: () -> Unit,
     onOpenCamera: () -> Unit,
     onStartVoice: () -> Unit,
+    onCancelVoice: () -> Unit,
+    onFinishVoice: () -> Unit,
     onRemoveImage: () -> Unit,
     onSend: () -> Unit,
     onStop: () -> Unit
@@ -1955,6 +2088,21 @@ private fun AiPromptInputBar(
             }
         }
 
+        if (isTranscribingVoice) {
+            Row(
+                modifier = Modifier.padding(start = 8.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                Text(
+                    text = strings.aiTranscribingVoiceLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+        }
+
         if (attachedImage != null) {
             AiAttachedImagePreview(
                 attachment = attachedImage,
@@ -1964,112 +2112,183 @@ private fun AiPromptInputBar(
 
         Surface(
             shape = RoundedCornerShape(28.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+            color = if (isRecordingVoice) {
+                MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.42f)
+            } else {
+                MaterialTheme.colorScheme.surfaceContainerHigh
+            },
+            border = BorderStroke(
+                0.5.dp,
+                if (isRecordingVoice) ThreatRedDark.copy(alpha = 0.5f) else MaterialTheme.colorScheme.outlineVariant
+            ),
             modifier = Modifier.fillMaxWidth()
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 4.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                IconButton(
-                    onClick = onOpenAttachments,
-                    enabled = !isBusy,
-                    modifier = Modifier.testTag("ai_attach_button")
+            if (isRecordingVoice) {
+                val mins = recordingSeconds / 60
+                val secs = recordingSeconds % 60
+                val timerText = String.format(java.util.Locale.US, "%02d:%02d", mins, secs)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 6.dp)
+                        .testTag("ai_voice_recording_bar"),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.Add,
-                        contentDescription = strings.aiAttachTitle,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-
-                Box(modifier = Modifier.weight(1f).padding(vertical = 8.dp)) {
-                    if (value.isEmpty()) {
-                        Text(
-                            text = placeholder,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    BasicTextField(
-                        value = value,
-                        onValueChange = onValueChange,
-                        textStyle = MaterialTheme.typography.bodyMedium.copy(
-                            color = MaterialTheme.colorScheme.onSurface
-                        ),
-                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                        maxLines = 4,
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                        keyboardActions = KeyboardActions(onSend = { if (!isBusy && !isPreparingImage && hasContentOrImage) onSend() }),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("ai_prompt_input")
-                    )
-                }
-
-                if (isBusy) {
                     IconButton(
-                        onClick = onStop,
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(ThreatRedDark.copy(alpha = 0.14f))
-                            .testTag("ai_stop_button")
+                        onClick = onCancelVoice,
+                        modifier = Modifier.testTag("ai_voice_cancel_button")
                     ) {
                         Icon(
-                            imageVector = Icons.Default.Stop,
-                            contentDescription = strings.aiStopGeneration,
-                            tint = ThreatRedDark
-                        )
-                    }
-                } else if (hasContentOrImage) {
-                    IconButton(
-                        onClick = onStartVoice,
-                        modifier = Modifier.testTag("ai_voice_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Mic,
-                            contentDescription = strings.aiVoiceInputDesc,
+                            imageVector = Icons.Default.Close,
+                            contentDescription = strings.aiVoiceCancelDesc,
                             tint = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(10.dp)
+                                .clip(CircleShape)
+                                .background(ThreatRedDark)
+                        )
+                        Text(
+                            text = "${strings.aiRecordingVoiceLabel}  $timerText",
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
                     IconButton(
-                        onClick = onSend,
+                        onClick = onFinishVoice,
                         modifier = Modifier
                             .clip(CircleShape)
                             .background(MaterialTheme.colorScheme.primary)
-                            .testTag("ai_send_button")
+                            .testTag("ai_voice_finish_button")
                     ) {
                         Icon(
-                            imageVector = Icons.AutoMirrored.Filled.Send,
-                            contentDescription = strings.aiSendPrompt,
+                            imageVector = Icons.Default.Check,
+                            contentDescription = strings.aiVoiceStopDesc,
                             tint = MaterialTheme.colorScheme.onPrimary
                         )
                     }
-                } else {
+                }
+            } else {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 4.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     IconButton(
-                        onClick = onOpenCamera,
-                        modifier = Modifier.testTag("ai_camera_button")
+                        onClick = onOpenAttachments,
+                        enabled = !isBusy && !isTranscribingVoice,
+                        modifier = Modifier.testTag("ai_attach_button")
                     ) {
                         Icon(
-                            imageVector = Icons.Default.PhotoCamera,
-                            contentDescription = strings.aiAttachCamera,
+                            imageVector = Icons.Default.Add,
+                            contentDescription = strings.aiAttachTitle,
                             tint = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    IconButton(
-                        onClick = onStartVoice,
-                        modifier = Modifier.testTag("ai_voice_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Mic,
-                            contentDescription = strings.aiVoiceInputDesc,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+
+                    Box(modifier = Modifier.weight(1f).padding(vertical = 8.dp)) {
+                        if (value.isEmpty()) {
+                            Text(
+                                text = placeholder,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        BasicTextField(
+                            value = value,
+                            onValueChange = onValueChange,
+                            textStyle = MaterialTheme.typography.bodyMedium.copy(
+                                color = MaterialTheme.colorScheme.onSurface
+                            ),
+                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                            maxLines = 4,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                            keyboardActions = KeyboardActions(
+                                onSend = {
+                                    if (!isBusy && !isPreparingImage && !isTranscribingVoice && hasContentOrImage) {
+                                        onSend()
+                                    }
+                                }
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("ai_prompt_input")
                         )
+                    }
+
+                    if (isBusy) {
+                        IconButton(
+                            onClick = onStop,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(ThreatRedDark.copy(alpha = 0.14f))
+                                .testTag("ai_stop_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Stop,
+                                contentDescription = strings.aiStopGeneration,
+                                tint = ThreatRedDark
+                            )
+                        }
+                    } else if (hasContentOrImage) {
+                        IconButton(
+                            onClick = onStartVoice,
+                            enabled = !isTranscribingVoice,
+                            modifier = Modifier.testTag("ai_voice_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Mic,
+                                contentDescription = strings.aiVoiceInputDesc,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        IconButton(
+                            onClick = onSend,
+                            enabled = !isTranscribingVoice && !isPreparingImage,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.primary)
+                                .testTag("ai_send_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.Send,
+                                contentDescription = strings.aiSendPrompt,
+                                tint = MaterialTheme.colorScheme.onPrimary
+                            )
+                        }
+                    } else {
+                        IconButton(
+                            onClick = onOpenCamera,
+                            enabled = !isTranscribingVoice,
+                            modifier = Modifier.testTag("ai_camera_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.PhotoCamera,
+                                contentDescription = strings.aiAttachCamera,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        IconButton(
+                            onClick = onStartVoice,
+                            enabled = !isTranscribingVoice,
+                            modifier = Modifier.testTag("ai_voice_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Mic,
+                                contentDescription = strings.aiVoiceInputDesc,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                 }
             }
