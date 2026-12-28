@@ -1,6 +1,6 @@
 [package]
 name = "rustlight_core"
-version = "1.21.0"
+version = "1.21.1"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Ultra-lightweight Rust core engine for RustLight Browser Pro (AdBlock, Anti-Tracking, DoH LRU Cache, Memory Saver, JNI)"

@@ -341,18 +341,49 @@ class GeminiAiClient(
             unavailableReason?.ifBlank { "Search grounding quota unavailable" }
                 ?: "Live web grounding unavailable"
         }
-        return executeStreaming(
-            modelOption = modelOption,
-            prompt = finalPrompt,
-            history = history,
-            groundingEnabled = false,
-            groundingWasRequested = true,
-            groundingFallbackReason = fallbackNoteReason,
-            systemInstructionText = systemInstructionText,
-            attachedImage = attachedImage,
-            extraVerifiedSources = webResult.sources,
-            onChunk = onChunk
-        )
+
+        try {
+            return withTimeout(PRIMARY_TIMEOUT_MS) {
+                executeStreaming(
+                    modelOption = modelOption,
+                    prompt = finalPrompt,
+                    history = history,
+                    groundingEnabled = false,
+                    groundingWasRequested = true,
+                    groundingFallbackReason = fallbackNoteReason,
+                    systemInstructionText = systemInstructionText,
+                    attachedImage = attachedImage,
+                    extraVerifiedSources = webResult.sources,
+                    onChunk = onChunk
+                )
+            }
+        } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            if (modelOption == GeminiModelOption.FLASH_LITE) throw e
+            Log.w(TAG, "Web-grounded fallback on ${modelOption.modelId} timed out; failing over to Flash-Lite", e)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (!isTransientFailure(e) || modelOption == GeminiModelOption.FLASH_LITE) {
+                throw e
+            }
+            Log.w(TAG, "Web-grounded fallback on ${modelOption.modelId} hit transient/quota error; failing over to Flash-Lite", e)
+        }
+
+        return withTimeout(FALLBACK_TIMEOUT_MS) {
+            executeStreaming(
+                modelOption = GeminiModelOption.FLASH_LITE,
+                prompt = finalPrompt,
+                history = history,
+                groundingEnabled = false,
+                groundingWasRequested = true,
+                groundingFallbackReason = fallbackNoteReason,
+                systemInstructionText = systemInstructionText,
+                attachedImage = attachedImage,
+                extraVerifiedSources = webResult.sources,
+                onChunk = onChunk
+            )
+        }
     }
 
     override suspend fun streamAnswer(
@@ -372,46 +403,18 @@ class GeminiAiClient(
         }
 
         // If Google Search tool already hit Spark/quota unavailability this session, skip the
-        // doomed server round-trip and go straight to Raswave Live Web Grounding.
+        // doomed server round-trip and go straight to Raswave Live Web Grounding (with Flash-Lite failover).
         if (groundingEnabled && attachedImage == null && googleSearchQuotaUnavailable) {
-            try {
-                return withTimeout(PRIMARY_TIMEOUT_MS) {
-                    executeWithWebGroundingFallback(
-                        modelOption = modelOption,
-                        rawPrompt = prompt,
-                        history = chatHistory,
-                        systemInstructionText = systemInstructionText,
-                        attachedImage = null,
-                        language = lang,
-                        unavailableReason = "Google Search grounding quota unavailable",
-                        onChunk = onChunk
-                    )
-                }
-            } catch (e: TimeoutCancellationException) {
-                currentCoroutineContext().ensureActive()
-                if (modelOption == GeminiModelOption.FLASH_LITE) throw e
-                Log.w(TAG, "Primary web-grounded call timed out on ${modelOption.modelId}; failing over to Flash-Lite", e)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (!isTransientFailure(e) || modelOption == GeminiModelOption.FLASH_LITE) {
-                    throw e
-                }
-                Log.w(TAG, "Primary web-grounded call failed transiently on ${modelOption.modelId}; failing over to Flash-Lite", e)
-            }
-
-            return withTimeout(FALLBACK_TIMEOUT_MS) {
-                executeWithWebGroundingFallback(
-                    modelOption = GeminiModelOption.FLASH_LITE,
-                    rawPrompt = prompt,
-                    history = chatHistory,
-                    systemInstructionText = systemInstructionText,
-                    attachedImage = null,
-                    language = lang,
-                    unavailableReason = "Google Search grounding quota unavailable",
-                    onChunk = onChunk
-                )
-            }
+            return executeWithWebGroundingFallback(
+                modelOption = modelOption,
+                rawPrompt = prompt,
+                history = chatHistory,
+                systemInstructionText = systemInstructionText,
+                attachedImage = null,
+                language = lang,
+                unavailableReason = "Google Search grounding quota unavailable",
+                onChunk = onChunk
+            )
         }
 
         try {
@@ -436,23 +439,22 @@ class GeminiAiClient(
             throw e
         } catch (e: Exception) {
             // If Google Search Grounding itself hits quota / free-tier limits, remember it for the
-            // session and seamlessly ground via Raswave Live Web Search instead.
+            // session and seamlessly ground via Raswave Live Web Search (failing over to Flash-Lite
+            // if the primary model itself also hit quota limits).
             if (groundingEnabled && isGroundingQuotaOrUnsupportedFailure(e)) {
                 googleSearchQuotaUnavailable = true
                 Log.w(TAG, "Grounded request on ${modelOption.modelId} hit quota/grounding limit; switching to Raswave Live Web Grounding", e)
                 val safeReason = extractBestErrorDetail(e).take(140)
-                return withTimeout(FALLBACK_TIMEOUT_MS) {
-                    executeWithWebGroundingFallback(
-                        modelOption = modelOption,
-                        rawPrompt = prompt,
-                        history = chatHistory,
-                        systemInstructionText = systemInstructionText,
-                        attachedImage = attachedImage,
-                        language = lang,
-                        unavailableReason = safeReason,
-                        onChunk = onChunk
-                    )
-                }
+                return executeWithWebGroundingFallback(
+                    modelOption = modelOption,
+                    rawPrompt = prompt,
+                    history = chatHistory,
+                    systemInstructionText = systemInstructionText,
+                    attachedImage = attachedImage,
+                    language = lang,
+                    unavailableReason = safeReason,
+                    onChunk = onChunk
+                )
             }
             if (!isTransientFailure(e) || modelOption == GeminiModelOption.FLASH_LITE) {
                 throw e
@@ -460,21 +462,19 @@ class GeminiAiClient(
             Log.w(TAG, "Primary model ${modelOption.modelId} hit transient error; failing over to Flash-Lite", e)
         }
 
-        return withTimeout(FALLBACK_TIMEOUT_MS) {
-            if (groundingEnabled && attachedImage == null) {
-                // On failover after a primary timeout/error, prefer fast Raswave Web Grounding over
-                // risking another slow Tool.googleSearch() timeout on FLASH_LITE.
-                executeWithWebGroundingFallback(
-                    modelOption = GeminiModelOption.FLASH_LITE,
-                    rawPrompt = prompt,
-                    history = chatHistory,
-                    systemInstructionText = systemInstructionText,
-                    attachedImage = null,
-                    language = lang,
-                    unavailableReason = null,
-                    onChunk = onChunk
-                )
-            } else {
+        return if (groundingEnabled && attachedImage == null) {
+            executeWithWebGroundingFallback(
+                modelOption = GeminiModelOption.FLASH_LITE,
+                rawPrompt = prompt,
+                history = chatHistory,
+                systemInstructionText = systemInstructionText,
+                attachedImage = null,
+                language = lang,
+                unavailableReason = null,
+                onChunk = onChunk
+            )
+        } else {
+            withTimeout(FALLBACK_TIMEOUT_MS) {
                 executeStreaming(
                     modelOption = GeminiModelOption.FLASH_LITE,
                     prompt = prompt,

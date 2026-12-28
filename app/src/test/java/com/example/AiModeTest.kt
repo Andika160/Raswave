@@ -604,9 +604,9 @@ class AiModeTest {
     }
 
     @Test
-    fun `app version is bumped to 1_21_0 following Raswave versioning scheme`() {
-        assertEquals("1.21.0", BuildConfig.VERSION_NAME)
-        assertEquals(1_021_000, BuildConfig.VERSION_CODE)
+    fun `app version is bumped to 1_21_1 following Raswave versioning scheme`() {
+        assertEquals("1.21.1", BuildConfig.VERSION_NAME)
+        assertEquals(1_021_001, BuildConfig.VERSION_CODE)
     }
 
     @Test
@@ -880,6 +880,10 @@ class AiModeTest {
         assertTrue(GeminiAiClient.isStreamDecodeOrTruncatedFailure(truncatedSse))
         val formattedStreamErr = AiModeController.formatUserFacingError(truncatedSse, AppLanguage.INDONESIAN)
         assertTrue(formattedStreamErr.contains("streaming", ignoreCase = true))
+
+        val quotaErr = IllegalStateException("QuotaExceededException: You exceeded your current quota, please check your plan and billing details.")
+        val formattedQuotaErr = AiModeController.formatUserFacingError(quotaErr, AppLanguage.INDONESIAN)
+        assertTrue(formattedQuotaErr.contains("Flash-Lite"))
 
         // 3. Stale statusNote banner clears automatically on the next prompt
         var turn = 0

@@ -803,9 +803,9 @@ class AiModeController(
                     }
                 "429" in combinedLower || "quota" in combinedLower || "rate limit" in combinedLower || "resource_exhausted" in combinedLower ->
                     if (lang == AppLanguage.INDONESIAN) {
-                        "Batas kuota Gemini tercapai. Matikan Google Search Grounding di Pengaturan → Raswave AI Mode jika menggunakan paket gratis, lalu coba lagi.\nDetail: $detail"
+                        "Kuota Gemini API untuk proyek Firebase ini sedang penuh atau belum tersedia pada paket gratis. Coba ganti model ke Gemini 3.5 Flash-Lite di Pengaturan → Raswave AI Mode, tunggu beberapa saat, atau periksa paket & penagihan proyek Anda.\nDetail: $detail"
                     } else {
-                        "Gemini rate limit or quota reached. If using the free plan, try turning off Google Search Grounding in Settings → Raswave AI Mode.\nDetail: $detail"
+                        "Gemini API quota reached or unavailable on this plan. Try switching to Gemini 3.5 Flash-Lite in Settings → Raswave AI Mode, wait a moment, or check your Firebase project plan and billing.\nDetail: $detail"
                     }
                 GeminiAiClient.isStreamDecodeOrTruncatedFailure(e) ->
                     if (lang == AppLanguage.INDONESIAN) {
