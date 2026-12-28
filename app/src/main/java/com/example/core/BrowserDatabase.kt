@@ -3,14 +3,20 @@ package com.example.core
 import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
-@Entity(tableName = "bookmarks")
+@Entity(
+    tableName = "bookmarks",
+    indices = [Index(value = ["url"]), Index(value = ["folder"])]
+)
 data class BookmarkEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val title: String,
@@ -19,7 +25,10 @@ data class BookmarkEntity(
     val createdAt: Long = System.currentTimeMillis()
 )
 
-@Entity(tableName = "history")
+@Entity(
+    tableName = "history",
+    indices = [Index(value = ["visitedAt"]), Index(value = ["url"])]
+)
 data class HistoryEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val title: String,
@@ -27,7 +36,10 @@ data class HistoryEntity(
     val visitedAt: Long = System.currentTimeMillis()
 )
 
-@Entity(tableName = "downloads")
+@Entity(
+    tableName = "downloads",
+    indices = [Index(value = ["createdAt"]), Index(value = ["status"])]
+)
 data class DownloadEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val fileName: String,
@@ -124,6 +136,9 @@ interface HistoryDao {
 
     @Query("DELETE FROM history")
     suspend fun clearAll()
+
+    @Query("DELETE FROM history WHERE id NOT IN (SELECT id FROM history ORDER BY visitedAt DESC, id DESC LIMIT :maxRows)")
+    suspend fun pruneToLatest(maxRows: Int)
 }
 
 @Dao
@@ -216,6 +231,9 @@ interface KvSettingDao {
     @Query("SELECT * FROM kv_settings")
     suspend fun getAll(): List<KvSettingEntity>
 
+    @Query("SELECT value FROM kv_settings WHERE key = :key LIMIT 1")
+    suspend fun get(key: String): String?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun put(entry: KvSettingEntity)
 
@@ -234,7 +252,7 @@ interface KvSettingDao {
         SavedTabEntity::class,
         KvSettingEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class BrowserDatabase : RoomDatabase() {
@@ -245,4 +263,17 @@ abstract class BrowserDatabase : RoomDatabase() {
     abstract fun siteSettingDao(): SiteSettingDao
     abstract fun savedTabDao(): SavedTabDao
     abstract fun kvSettingDao(): KvSettingDao
+
+    companion object {
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_bookmarks_url ON bookmarks (url)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_bookmarks_folder ON bookmarks (folder)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_history_visitedAt ON history (visitedAt)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_history_url ON history (url)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_downloads_createdAt ON downloads (createdAt)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_downloads_status ON downloads (status)")
+            }
+        }
+    }
 }

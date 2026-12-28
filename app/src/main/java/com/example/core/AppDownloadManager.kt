@@ -12,43 +12,97 @@ import android.os.Environment
 import android.os.storage.StorageManager
 import android.provider.DocumentsContract
 import android.provider.MediaStore
+import android.webkit.CookieManager
 import android.webkit.MimeTypeMap
 import androidx.core.app.NotificationCompat
 import androidx.core.content.FileProvider
 import com.example.MainActivity
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
+import okhttp3.Response
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.io.OutputStream
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
+
+data class DownloadTransferMetrics(
+    val speedBytesPerSec: Long = 0L,
+    val etaSeconds: Long = -1L
+)
 
 /**
- * Real OkHttp multi-download queue with pause/resume HTTP Range support,
+ * Real OkHttp multi-download queue with bounded concurrency, pause/resume HTTP Range support,
  * public Download folder (MediaStore), removable SD Card Download folder,
- * Storage Access Framework (SAF) custom folders, SHA-256 verification, and Room persistence.
+ * Storage Access Framework (SAF) custom folders, full SHA-256 verification, and Room persistence.
  */
 class AppDownloadManager(
     private val context: Context,
     private val downloadDao: DownloadDao,
     private val scope: CoroutineScope,
-    private val onDownloadCompleted: ((localPath: String, fileName: String, mimeType: String) -> Unit)? = null
+    private val onDownloadCompleted: ((localPath: String, fileName: String, mimeType: String) -> Unit)? = null,
+    private val isIndonesianProvider: () -> Boolean = { false }
 ) {
+    private data class QueuedDownload(
+        val id: Long,
+        val url: String,
+        val fileName: String,
+        val targetPathOrUri: String,
+        val mimeType: String,
+        val resume: Boolean
+    )
+
+    private data class DownloadRequestMeta(
+        val userAgent: String? = null,
+        val referer: String? = null,
+        val isPrivate: Boolean = false
+    )
+
     private val client = SharedHttpPool.client(
         connectTimeoutSecs = 12L,
         readTimeoutSecs = 30L
     )
 
+    private val noRedirectClient by lazy {
+        client.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+    }
+
+    private val queueLock = Any()
     private val activeJobs = ConcurrentHashMap<Long, Job>()
+    private val pendingQueue = ConcurrentLinkedQueue<QueuedDownload>()
     private val pausedFlags = ConcurrentHashMap<Long, Boolean>()
+    private val liveProgress = ConcurrentHashMap<Long, Pair<Long, Long>>()
+    private val requestMeta = ConcurrentHashMap<Long, DownloadRequestMeta>()
+    private val _downloadMetrics = MutableStateFlow<Map<Long, DownloadTransferMetrics>>(emptyMap())
+    val downloadMetrics: StateFlow<Map<Long, DownloadTransferMetrics>> = _downloadMetrics.asStateFlow()
     private val channelId = "rustlight_downloads"
 
     init {
         ensureNotificationChannel()
+    }
+
+    private fun setLiveMetrics(id: Long, metrics: DownloadTransferMetrics) {
+        _downloadMetrics.update { current -> current + (id to metrics) }
+    }
+
+    private fun clearLiveMetrics(id: Long) {
+        _downloadMetrics.update { current -> if (current.containsKey(id)) current - id else current }
     }
 
     private fun ensureNotificationChannel() {
@@ -182,6 +236,143 @@ class AppDownloadManager(
 
     companion object {
         const val PUBLIC_MEDIASTORE_DOWNLOADS = "mediastore://downloads"
+        const val MAX_CONCURRENT_DOWNLOADS = 3
+        private const val DB_EMIT_INTERVAL_MS = 750L
+        private const val DB_EMIT_BYTE_DELTA = 256L * 1024L
+        private const val NOTIF_EMIT_INTERVAL_MS = 800L
+        private const val MAX_REDIRECTS = 5
+
+        enum class DownloadCategory {
+            ALL,
+            APPS,
+            DOCUMENTS,
+            MEDIA,
+            ARCHIVES,
+            OTHER
+        }
+
+        fun categorizeFile(fileName: String, mimeType: String = ""): DownloadCategory {
+            val lowerName = fileName.lowercase(java.util.Locale.ROOT)
+            val ext = lowerName.substringAfterLast('.', "")
+            val mime = mimeType.lowercase(java.util.Locale.ROOT)
+            return when {
+                ext in setOf("apk", "xapk", "apks", "apkm", "aab") ||
+                    mime == "application/vnd.android.package-archive" ||
+                    mime.contains("apkpure.xapk") -> DownloadCategory.APPS
+                ext in setOf("pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv", "md", "epub", "rtf") ||
+                    mime == "application/pdf" ||
+                    mime.startsWith("text/") ||
+                    mime.contains("officedocument") ||
+                    mime.contains("msword") -> DownloadCategory.DOCUMENTS
+                ext in setOf("jpg", "jpeg", "png", "gif", "webp", "bmp", "svg", "heic", "mp3", "m4a", "wav", "ogg", "flac", "mp4", "mkv", "webm", "mov", "avi") ||
+                    mime.startsWith("image/") ||
+                    mime.startsWith("audio/") ||
+                    mime.startsWith("video/") -> DownloadCategory.MEDIA
+                ext in setOf("zip", "rar", "7z", "tar", "gz", "bz2", "xz") ||
+                    mime.contains("zip") ||
+                    mime.contains("rar") ||
+                    mime.contains("7z") ||
+                    mime.contains("tar") ||
+                    mime.contains("gzip") -> DownloadCategory.ARCHIVES
+                else -> DownloadCategory.OTHER
+            }
+        }
+
+        fun formatBytesShort(bytes: Long): String {
+            val safe = bytes.coerceAtLeast(0L)
+            NativeBridge.formatBytes(safe)?.let { return it }
+            if (safe < 1024L) return "$safe B"
+            val kb = safe / 1024.0
+            if (kb < 1024.0) return String.format(java.util.Locale.US, "%.1f KB", kb)
+            val mb = kb / 1024.0
+            if (mb < 1024.0) return String.format(java.util.Locale.US, "%.1f MB", mb)
+            return String.format(java.util.Locale.US, "%.2f GB", mb / 1024.0)
+        }
+
+        fun computeMetrics(
+            prevSpeedBps: Long,
+            deltaBytes: Long,
+            elapsedMs: Long,
+            downloadedBytes: Long,
+            totalBytes: Long
+        ): DownloadTransferMetrics {
+            NativeBridge.computeDownloadMetrics(
+                prevSpeedBps = prevSpeedBps,
+                deltaBytes = deltaBytes,
+                elapsedMs = elapsedMs,
+                downloadedBytes = downloadedBytes,
+                totalBytes = totalBytes
+            )?.let { return DownloadTransferMetrics(it.speedBytesPerSec, it.etaSeconds) }
+
+            val safePrev = prevSpeedBps.coerceAtLeast(0L)
+            val speed = if (elapsedMs <= 0L) {
+                safePrev
+            } else {
+                val instant = (deltaBytes.coerceAtLeast(0L) * 1000L) / elapsedMs
+                if (safePrev == 0L) instant else ((instant * 35L) + (safePrev * 65L)) / 100L
+            }
+            val eta = when {
+                totalBytes <= 0L || speed <= 0L -> -1L
+                downloadedBytes >= totalBytes -> 0L
+                else -> (totalBytes - downloadedBytes + speed - 1L) / speed
+            }
+            return DownloadTransferMetrics(speedBytesPerSec = speed, etaSeconds = eta)
+        }
+
+        fun formatEta(etaSeconds: Long, isIndonesian: Boolean): String {
+            if (etaSeconds < 0L) return ""
+            NativeBridge.formatEtaSeconds(etaSeconds, isIndonesian)?.takeIf { it.isNotBlank() }?.let { return it }
+            if (etaSeconds < 60L) {
+                return if (isIndonesian) "${etaSeconds}d" else "${etaSeconds}s"
+            }
+            if (etaSeconds < 3600L) {
+                val mins = etaSeconds / 60L
+                val secs = etaSeconds % 60L
+                return if (secs > 0L) {
+                    if (isIndonesian) "${mins}m ${secs}d" else "${mins}m ${secs}s"
+                } else {
+                    "${mins}m"
+                }
+            }
+            val hours = etaSeconds / 3600L
+            val mins = (etaSeconds % 3600L) / 60L
+            return if (mins > 0L) {
+                if (isIndonesian) "${hours}j ${mins}m" else "${hours}h ${mins}m"
+            } else if (isIndonesian) {
+                "${hours}j"
+            } else {
+                "${hours}h"
+            }
+        }
+
+        fun formatSpeedAndEta(metrics: DownloadTransferMetrics, isIndonesian: Boolean): String {
+            if (metrics.speedBytesPerSec <= 0L) return ""
+            val speedText = "${formatBytesShort(metrics.speedBytesPerSec)}/s"
+            return if (metrics.etaSeconds >= 0L) {
+                val etaText = formatEta(metrics.etaSeconds, isIndonesian)
+                if (isIndonesian) "$speedText · sisa $etaText" else "$speedText · $etaText left"
+            } else {
+                speedText
+            }
+        }
+
+        fun isAllowedDownloadUrl(rawUrl: String): Boolean {
+            val trimmed = rawUrl.trim()
+            if (!trimmed.startsWith("https://", ignoreCase = true)) return false
+            val parsed = trimmed.toHttpUrlOrNull() ?: return false
+            return parsed.isHttps && parsed.host.isNotBlank()
+        }
+
+        fun computeSha256Hex(input: InputStream): String {
+            val md = MessageDigest.getInstance("SHA-256")
+            val buf = ByteArray(16 * 1024)
+            var read = input.read(buf)
+            while (read != -1) {
+                md.update(buf, 0, read)
+                read = input.read(buf)
+            }
+            return md.digest().joinToString("") { "%02x".format(it) }
+        }
 
         fun extractFolderDisplayName(treeUriString: String): String {
             return runCatching {
@@ -359,10 +550,13 @@ class AppDownloadManager(
         mimeType: String?,
         customFileName: String? = null,
         targetDirPath: String? = null,
-        estimatedSizeBytes: Long = 0L
+        estimatedSizeBytes: Long = 0L,
+        userAgent: String? = null,
+        referer: String? = null,
+        isPrivate: Boolean = false
     ): String? {
         val safeUrl = url.trim()
-        if (!safeUrl.startsWith("https://") && !safeUrl.startsWith("http://")) return null
+        if (!isAllowedDownloadUrl(safeUrl)) return null
 
         val chosenName = if (!customFileName.isNullOrBlank()) {
             sanitizeFileName(customFileName)
@@ -392,7 +586,21 @@ class AppDownloadManager(
                     status = "QUEUED"
                 )
             )
-            startDownload(id, safeUrl, chosenName, initialLocalPath, resolvedMime, resume = false)
+            requestMeta[id] = DownloadRequestMeta(
+                userAgent = userAgent?.takeIf { it.isNotBlank() },
+                referer = referer?.takeIf { it.startsWith("https://", ignoreCase = true) },
+                isPrivate = isPrivate
+            )
+            enqueueOrStart(
+                QueuedDownload(
+                    id = id,
+                    url = safeUrl,
+                    fileName = chosenName,
+                    targetPathOrUri = initialLocalPath,
+                    mimeType = resolvedMime,
+                    resume = false
+                )
+            )
         }
         return chosenName
     }
@@ -428,34 +636,105 @@ class AppDownloadManager(
 
     fun pause(item: DownloadEntity) {
         pausedFlags[item.id] = true
-        activeJobs.remove(item.id)?.cancel()
+        pendingQueue.removeAll { it.id == item.id }
+        clearLiveMetrics(item.id)
+        val jobToCancel = synchronized(queueLock) { activeJobs.remove(item.id) }
+        jobToCancel?.cancel()
+        val (liveDownloaded, liveTotal) = liveProgress[item.id] ?: (item.downloadedBytes to item.totalBytes)
         scope.launch(Dispatchers.IO) {
-            downloadDao.updateProgress(item.id, item.downloadedBytes, item.totalBytes, "PAUSED")
-            notifyState(item.id.toInt(), item.fileName, "Paused · Tap to manage")
+            if (pausedFlags[item.id] == true) {
+                downloadDao.updateProgress(item.id, liveDownloaded, liveTotal, "PAUSED")
+                notifyState(item.id.toInt(), item.fileName, "Paused · Tap to manage")
+            }
+            synchronized(queueLock) { drainQueueLocked() }
         }
     }
 
     fun resume(item: DownloadEntity) {
-        pausedFlags[item.id] = false
-        startDownload(item.id, item.url, item.fileName, item.localPath, item.mimeType, resume = true)
+        if (!isAllowedDownloadUrl(item.url)) {
+            scope.launch(Dispatchers.IO) {
+                downloadDao.updateProgress(
+                    item.id,
+                    item.downloadedBytes,
+                    item.totalBytes,
+                    "FAILED",
+                    err = "Only HTTPS downloads are supported"
+                )
+            }
+            return
+        }
+        pausedFlags.remove(item.id)
+        enqueueOrStart(
+            QueuedDownload(
+                id = item.id,
+                url = item.url,
+                fileName = item.fileName,
+                targetPathOrUri = item.localPath,
+                mimeType = item.mimeType,
+                resume = true
+            )
+        )
     }
 
     fun cancel(item: DownloadEntity) {
-        pausedFlags[item.id] = false
-        activeJobs.remove(item.id)?.cancel()
+        pausedFlags.remove(item.id)
+        pendingQueue.removeAll { it.id == item.id }
+        clearLiveMetrics(item.id)
+        val jobToCancel = synchronized(queueLock) { activeJobs.remove(item.id) }
+        jobToCancel?.cancel()
+        val (liveDownloaded, liveTotal) = liveProgress.remove(item.id) ?: (item.downloadedBytes to item.totalBytes)
+        requestMeta.remove(item.id)
         scope.launch(Dispatchers.IO) {
             deleteLocalTarget(item.localPath)
-            downloadDao.updateProgress(item.id, item.downloadedBytes, item.totalBytes, "CANCELLED")
+            downloadDao.updateProgress(item.id, liveDownloaded, liveTotal, "CANCELLED")
             cancelNotification(item.id.toInt())
+            synchronized(queueLock) { drainQueueLocked() }
         }
     }
 
     fun delete(item: DownloadEntity) {
-        activeJobs.remove(item.id)?.cancel()
+        pausedFlags.remove(item.id)
+        pendingQueue.removeAll { it.id == item.id }
+        clearLiveMetrics(item.id)
+        val jobToCancel = synchronized(queueLock) { activeJobs.remove(item.id) }
+        jobToCancel?.cancel()
+        liveProgress.remove(item.id)
+        requestMeta.remove(item.id)
         scope.launch(Dispatchers.IO) {
             deleteLocalTarget(item.localPath)
             downloadDao.deleteById(item.id)
             cancelNotification(item.id.toInt())
+            synchronized(queueLock) { drainQueueLocked() }
+        }
+    }
+
+    private fun enqueueOrStart(req: QueuedDownload) {
+        val queued = synchronized(queueLock) {
+            if (activeJobs.containsKey(req.id) || pendingQueue.any { it.id == req.id }) {
+                return
+            }
+            if (activeJobs.size < MAX_CONCURRENT_DOWNLOADS) {
+                startDownloadLocked(req)
+                false
+            } else {
+                pendingQueue.add(req)
+                true
+            }
+        }
+        if (queued) {
+            scope.launch(Dispatchers.IO) {
+                val existing = getExistingSize(req.targetPathOrUri)
+                downloadDao.updateProgress(req.id, existing, 0L, "QUEUED")
+                notifyState(req.id.toInt(), req.fileName, "Queued · Waiting for active download")
+            }
+        }
+    }
+
+    private fun drainQueueLocked() {
+        while (activeJobs.size < MAX_CONCURRENT_DOWNLOADS) {
+            val next = pendingQueue.poll() ?: break
+            if (pausedFlags[next.id] == true || activeJobs.containsKey(next.id)) continue
+            startDownloadLocked(next)
         }
     }
 
@@ -474,27 +753,105 @@ class AppDownloadManager(
         }
     }
 
-    private fun startDownload(
-        id: Long,
-        url: String,
-        fileName: String,
-        targetPathOrUri: String,
-        mimeType: String,
-        resume: Boolean
-    ) {
+    private fun isMediaStoreUriPending(localPath: String): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+        if (!localPath.startsWith("content://media/")) return false
+        return runCatching {
+            val uri = Uri.parse(localPath)
+            context.contentResolver.query(
+                uri,
+                arrayOf(MediaStore.MediaColumns.IS_PENDING),
+                null,
+                null,
+                null
+            )?.use { c ->
+                if (c.moveToFirst()) c.getInt(0) == 1 else false
+            } ?: true
+        }.getOrDefault(true)
+    }
+
+    private fun executeWithSafeRedirects(
+        initialUrl: String,
+        existingBytes: Long,
+        meta: DownloadRequestMeta
+    ): Response {
+        var currentUrl = initialUrl
+        val initialHost = UrlSanitizer.extractHost(initialUrl)
+
+        for (hop in 0..MAX_REDIRECTS) {
+            val parsed = currentUrl.toHttpUrlOrNull()
+                ?: throw SecurityException("Invalid download URL")
+            if (!parsed.isHttps) {
+                throw SecurityException("Non-HTTPS redirect blocked")
+            }
+            val currentHost = UrlSanitizer.extractHost(currentUrl)
+            val sameSite = initialHost.isNotBlank() && UrlSanitizer.isSameSite(initialHost, currentHost)
+
+            val reqBuilder = Request.Builder().url(parsed)
+            if (existingBytes > 0L) {
+                reqBuilder.header("Range", "bytes=$existingBytes-")
+            }
+            meta.userAgent?.let { ua -> reqBuilder.header("User-Agent", ua) }
+            meta.referer?.let { ref ->
+                if (sameSite) {
+                    reqBuilder.header("Referer", ref)
+                } else {
+                    val refHttp = ref.toHttpUrlOrNull()
+                    if (refHttp != null && refHttp.isHttps) {
+                        reqBuilder.header("Referer", "https://${refHttp.host}/")
+                    }
+                }
+            }
+            if (!meta.isPrivate && sameSite) {
+                val cookie = runCatching { CookieManager.getInstance().getCookie(currentUrl) }.getOrNull()
+                if (!cookie.isNullOrBlank()) {
+                    reqBuilder.header("Cookie", cookie)
+                }
+            }
+
+            val response = noRedirectClient.newCall(reqBuilder.build()).execute()
+            if (response.code in listOf(301, 302, 303, 307, 308)) {
+                val location = response.header("Location")
+                response.close()
+                if (location.isNullOrBlank() || hop == MAX_REDIRECTS) {
+                    throw IllegalStateException("Too many redirects")
+                }
+                val resolved = parsed.resolve(location)
+                    ?: throw IllegalStateException("Invalid redirect target")
+                if (!resolved.isHttps) {
+                    throw SecurityException("Non-HTTPS redirect blocked")
+                }
+                currentUrl = resolved.toString()
+                continue
+            }
+            return response
+        }
+        throw IllegalStateException("Too many redirects")
+    }
+
+    private fun startDownloadLocked(req: QueuedDownload) {
+        val id = req.id
+        val url = req.url
+        val fileName = req.fileName
+        val targetPathOrUri = req.targetPathOrUri
+        val mimeType = req.mimeType
+        val resume = req.resume
         val notifId = id.toInt()
+        val meta = requestMeta[id] ?: DownloadRequestMeta()
+
         val job = scope.launch(Dispatchers.IO) {
             var activeLocalPath = targetPathOrUri
-            var isMediaStorePending = false
+            var isMediaStorePending = resume && isMediaStoreUriPending(activeLocalPath)
+            var createdThisAttempt = false
+            var writtenBytes = 0L
+            var currentTotal = 0L
+            var finishedCleanly = false
             try {
                 val existingBytes = if (resume) getExistingSize(activeLocalPath) else 0L
-                val reqBuilder = Request.Builder().url(url)
-                if (existingBytes > 0L) {
-                    reqBuilder.header("Range", "bytes=$existingBytes-")
-                }
+                liveProgress[id] = existingBytes to 0L
                 notifyProgress(notifId, fileName, existingBytes, 0L)
 
-                client.newCall(reqBuilder.build()).execute().use { response ->
+                executeWithSafeRedirects(url, existingBytes, meta).use { response ->
                     if (!response.isSuccessful && response.code != 206) {
                         downloadDao.updateProgress(id, existingBytes, 0L, "FAILED", err = "HTTP ${response.code}")
                         notifyState(notifId, fileName, "Failed (HTTP ${response.code})")
@@ -514,6 +871,7 @@ class AppDownloadManager(
                         contentLen > 0 -> contentLen
                         else -> 0L
                     }
+                    currentTotal = total
                     val resolvedMime = resolveMimeForFileName(
                         fileName,
                         response.header("Content-Type")?.substringBefore(';')?.trim() ?: mimeType
@@ -533,6 +891,7 @@ class AppDownloadManager(
                             ) ?: error("Cannot create file in Download folder")
                             activeLocalPath = inserted.toString()
                             isMediaStorePending = true
+                            createdThisAttempt = true
                             downloadDao.updateLocalPath(id, activeLocalPath)
                             context.contentResolver.openOutputStream(inserted, "w")
                                 ?: error("Cannot open Download output stream")
@@ -549,6 +908,7 @@ class AppDownloadManager(
                                 fileName
                             ) ?: error("Cannot create file in selected folder")
                             activeLocalPath = createdUri.toString()
+                            createdThisAttempt = true
                             downloadDao.updateLocalPath(id, activeLocalPath)
                             context.contentResolver.openOutputStream(createdUri, "w")
                                 ?: error("Cannot open selected folder stream")
@@ -557,43 +917,67 @@ class AppDownloadManager(
                         activeLocalPath.startsWith("content://") && resume -> {
                             val existingUri = Uri.parse(activeLocalPath)
                             context.contentResolver.openOutputStream(existingUri, if (append) "wa" else "wt")
-                                ?: error("Cannot resume custom folder download")
+                                ?: error("Cannot resume download")
                         }
 
                         else -> {
                             val destFile = File(activeLocalPath)
                             destFile.parentFile?.mkdirs()
+                            createdThisAttempt = !resume
                             FileOutputStream(destFile, append)
                         }
                     }
 
                     var downloaded = if (append) existingBytes else 0L
+                    writtenBytes = downloaded
+                    liveProgress[id] = downloaded to total
                     downloadDao.updateProgress(id, downloaded, total, "DOWNLOADING")
                     notifyProgress(notifId, fileName, downloaded, total)
 
                     body.byteStream().use { input ->
                         outputStream.use { output ->
                             val buf = ByteArray(16 * 1024)
-                            var lastDbEmit = 0L
-                            var lastNotifEmit = 0L
+                            var lastDbEmit = System.currentTimeMillis()
+                            var lastDbBytes = downloaded
+                            var lastNotifEmit = lastDbEmit
+                            var lastMetricBytes = downloaded
+                            var smoothedSpeedBps = 0L
                             while (true) {
                                 if (pausedFlags[id] == true) {
-                                    downloadDao.updateProgress(id, downloaded, total, "PAUSED")
-                                    notifyState(notifId, fileName, "Paused · Tap to manage")
+                                    clearLiveMetrics(id)
+                                    withContext(NonCancellable) {
+                                        downloadDao.updateProgress(id, downloaded, total, "PAUSED")
+                                        notifyState(notifId, fileName, "Paused · Tap to manage")
+                                    }
                                     return@launch
                                 }
                                 val read = input.read(buf)
                                 if (read == -1) break
                                 output.write(buf, 0, read)
                                 downloaded += read
+                                writtenBytes = downloaded
+                                liveProgress[id] = downloaded to total
                                 val now = System.currentTimeMillis()
-                                if (now - lastDbEmit > 350L) {
+                                if (now - lastDbEmit >= DB_EMIT_INTERVAL_MS || (downloaded - lastDbBytes) >= DB_EMIT_BYTE_DELTA) {
                                     downloadDao.updateProgress(id, downloaded, total, "DOWNLOADING")
                                     lastDbEmit = now
+                                    lastDbBytes = downloaded
                                 }
-                                if (now - lastNotifEmit > 600L) {
-                                    notifyProgress(notifId, fileName, downloaded, total)
+                                if (now - lastNotifEmit >= NOTIF_EMIT_INTERVAL_MS) {
+                                    val elapsedMs = (now - lastNotifEmit).coerceAtLeast(1L)
+                                    val deltaBytes = (downloaded - lastMetricBytes).coerceAtLeast(0L)
+                                    val metrics = computeMetrics(
+                                        prevSpeedBps = smoothedSpeedBps,
+                                        deltaBytes = deltaBytes,
+                                        elapsedMs = elapsedMs,
+                                        downloadedBytes = downloaded,
+                                        totalBytes = total
+                                    )
+                                    smoothedSpeedBps = metrics.speedBytesPerSec
+                                    setLiveMetrics(id, metrics)
+                                    notifyProgress(notifId, fileName, downloaded, total, metrics)
                                     lastNotifEmit = now
+                                    lastMetricBytes = downloaded
                                 }
                             }
                             output.flush()
@@ -611,28 +995,47 @@ class AppDownloadManager(
                     val hash = computeSha256(activeLocalPath)
                     val finalTotal = total.coerceAtLeast(downloaded)
                     downloadDao.updateProgress(id, downloaded, finalTotal, "COMPLETED", sha = hash)
+                    finishedCleanly = true
                     notifyCompleted(notifId, fileName, activeLocalPath, resolvedMime, downloaded)
                     onDownloadCompleted?.invoke(activeLocalPath, fileName, resolvedMime)
                 }
-            } catch (e: kotlinx.coroutines.CancellationException) {
+            } catch (e: CancellationException) {
+                if (pausedFlags[id] == true) {
+                    withContext(NonCancellable) {
+                        val savedBytes = writtenBytes.coerceAtLeast(getExistingSize(activeLocalPath))
+                        downloadDao.updateProgress(id, savedBytes, currentTotal, "PAUSED")
+                        notifyState(notifId, fileName, "Paused · Tap to manage")
+                    }
+                }
                 throw e
             } catch (e: Exception) {
-                if (isMediaStorePending) {
+                if (isMediaStorePending && createdThisAttempt && writtenBytes <= 0L) {
                     runCatching { context.contentResolver.delete(Uri.parse(activeLocalPath), null, null) }
                 }
                 if (pausedFlags[id] != true) {
-                    val errText = e.message?.take(64) ?: "Network error"
+                    val errText = e.message?.take(80) ?: "Network error"
                     downloadDao.updateProgress(
                         id,
-                        getExistingSize(activeLocalPath),
-                        0L,
+                        writtenBytes.coerceAtLeast(getExistingSize(activeLocalPath)),
+                        currentTotal,
                         "FAILED",
                         err = errText
                     )
                     notifyState(notifId, fileName, "Failed · $errText")
                 }
             } finally {
-                activeJobs.remove(id)
+                clearLiveMetrics(id)
+                if (finishedCleanly) {
+                    pausedFlags.remove(id)
+                    requestMeta.remove(id)
+                    liveProgress.remove(id)
+                } else if (pausedFlags[id] != true) {
+                    liveProgress.remove(id)
+                }
+                synchronized(queueLock) {
+                    activeJobs.remove(id)
+                    drainQueueLocked()
+                }
             }
         }
         activeJobs[id] = job
@@ -678,21 +1081,12 @@ class AppDownloadManager(
 
     private fun computeSha256(localPath: String): String {
         return try {
-            val md = MessageDigest.getInstance("SHA-256")
             val stream = if (localPath.startsWith("content://")) {
                 context.contentResolver.openInputStream(Uri.parse(localPath))
             } else {
                 File(localPath).inputStream()
             } ?: return ""
-            stream.use { ins ->
-                val buf = ByteArray(16 * 1024)
-                var read = ins.read(buf)
-                while (read != -1) {
-                    md.update(buf, 0, read)
-                    read = ins.read(buf)
-                }
-            }
-            md.digest().joinToString("") { "%02x".format(it) }.take(16)
+            stream.use { ins -> computeSha256Hex(ins) }
         } catch (_: Throwable) {
             ""
         }
@@ -745,26 +1139,26 @@ class AppDownloadManager(
         }
     }
 
-    private fun formatSizeShort(bytes: Long): String {
-        NativeBridge.formatBytes(bytes)?.let { return it }
-        if (bytes < 1024L) return "$bytes B"
-        val kb = bytes / 1024.0
-        if (kb < 1024.0) return String.format(java.util.Locale.US, "%.1f KB", kb)
-        val mb = kb / 1024.0
-        if (mb < 1024.0) return String.format(java.util.Locale.US, "%.1f MB", mb)
-        return String.format(java.util.Locale.US, "%.2f GB", mb / 1024.0)
-    }
+    private fun formatSizeShort(bytes: Long): String = Companion.formatBytesShort(bytes)
 
-    private fun notifyProgress(notificationId: Int, fileName: String, downloaded: Long, total: Long) {
+    private fun notifyProgress(
+        notificationId: Int,
+        fileName: String,
+        downloaded: Long,
+        total: Long,
+        metrics: DownloadTransferMetrics? = null
+    ) {
         try {
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             val hasTotal = total > 0L
             val percent = if (hasTotal) ((downloaded * 100L) / total).toInt().coerceIn(0, 100) else 0
-            val text = if (hasTotal) {
+            val baseText = if (hasTotal) {
                 "${formatSizeShort(downloaded)} / ${formatSizeShort(total)} · $percent%"
             } else {
                 "${formatSizeShort(downloaded)} downloaded"
             }
+            val speedSummary = metrics?.let { formatSpeedAndEta(it, isIndonesianProvider()) }.orEmpty()
+            val text = if (speedSummary.isNotBlank()) "$baseText · $speedSummary" else baseText
             val n = NotificationCompat.Builder(context, channelId)
                 .setSmallIcon(android.R.drawable.stat_sys_download)
                 .setContentTitle(fileName)

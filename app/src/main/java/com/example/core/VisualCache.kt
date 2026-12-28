@@ -18,6 +18,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
+import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
@@ -51,6 +52,16 @@ object VisualCache {
     private val _faviconVersion = kotlinx.coroutines.flow.MutableStateFlow(0)
     val faviconVersion: kotlinx.coroutines.flow.StateFlow<Int> = _faviconVersion
 
+    internal fun faviconFileName(cleanHost: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(cleanHost.toByteArray(Charsets.UTF_8))
+        val hex = buildString(24) {
+            for (i in 0 until 12) {
+                append("%02x".format(digest[i]))
+            }
+        }
+        return "$hex.png"
+    }
+
     fun saveFavicon(context: Context, host: String, icon: Bitmap?) {
         val cleanHost = UrlSanitizer.normalizeHost(host)
         if (cleanHost.isBlank() || icon == null || icon.isRecycled) return
@@ -66,7 +77,7 @@ object VisualCache {
         faviconMem.put(cleanHost, scaled)
         _faviconVersion.update { it + 1 }
         val appContext = context.applicationContext
-        val fileName = "${cleanHost.hashCode()}.png"
+        val fileName = faviconFileName(cleanHost)
         diskExecutor.execute {
             runCatching {
                 val dir = File(appContext.cacheDir, "favicons").apply { mkdirs() }
@@ -94,7 +105,9 @@ object VisualCache {
         if (cleanHost.isBlank()) return null
         faviconMem.get(cleanHost)?.let { if (!it.isRecycled) return it }
         return runCatching {
-            val file = File(context.cacheDir, "favicons/${cleanHost.hashCode()}.png")
+            val dir = File(context.cacheDir, "favicons")
+            val primary = File(dir, faviconFileName(cleanHost))
+            val file = if (primary.exists()) primary else File(dir, "${cleanHost.hashCode()}.png")
             if (!file.exists()) return null
             val bmp = BitmapFactory.decodeFile(file.absolutePath) ?: return null
             faviconMem.put(cleanHost, bmp)
@@ -141,10 +154,6 @@ object VisualCache {
 
                 if (found == null && !cleanHost.startsWith("www.")) {
                     found = tryDownloadBitmap("$targetScheme://www.$cleanHost/favicon.ico")
-                }
-
-                if (found == null) {
-                    found = tryDownloadBitmap("https://icons.duckduckgo.com/ip3/$cleanHost.ico")
                 }
 
                 if (found != null) {
@@ -344,6 +353,20 @@ object VisualCache {
         failedFetchTimestamps.clear()
         _thumbnailVersion.value++
         _faviconVersion.value++
+    }
+
+    fun clearAllCaches(context: Context) {
+        clearMemoryCaches()
+        inFlightFavicons.clear()
+        val appContext = context.applicationContext
+        diskExecutor.execute {
+            runCatching {
+                val dir = File(appContext.cacheDir, "favicons")
+                if (dir.exists()) {
+                    dir.deleteRecursively()
+                }
+            }
+        }
     }
 
     fun trimMemoryCaches(maxThumbnails: Int, maxFavicons: Int) {

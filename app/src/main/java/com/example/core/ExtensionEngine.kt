@@ -4,6 +4,8 @@ import android.content.Context
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.util.UUID
 
@@ -34,10 +36,11 @@ data class BrowserExtension(
 object ExtensionEngine {
 
     private const val CUSTOM_DIR = "extensions"
-    private const val CUSTOM_INDEX_FILE = "custom_extensions.dat"
+    private const val CUSTOM_JSON_FILE = "custom_extensions.json"
+    private const val LEGACY_CUSTOM_INDEX_FILE = "custom_extensions.dat"
     private const val ENABLED_STATE_FILE = "enabled_states.dat"
-    private const val RECORD_SEP = "\n<<<RASWAVE_EXT_REC>>>\n"
-    private const val FIELD_SEP = "\n<<<RASWAVE_EXT_FLD>>>\n"
+    private const val LEGACY_RECORD_SEP = "\n<<<RASWAVE_EXT_REC>>>\n"
+    private const val LEGACY_FIELD_SEP = "\n<<<RASWAVE_EXT_FLD>>>\n"
 
     private val httpClient by lazy {
         SharedHttpPool.client(
@@ -217,7 +220,7 @@ object ExtensionEngine {
         runCatching {
             val dir = File(context.filesDir, CUSTOM_DIR).apply { if (!exists()) mkdirs() }
             val text = extensions.joinToString("\n") { "${it.id}=${it.enabled}" }
-            File(dir, ENABLED_STATE_FILE).writeText(text)
+            writeFileAtomic(dir, File(dir, ENABLED_STATE_FILE), text)
         }
     }
 
@@ -225,28 +228,117 @@ object ExtensionEngine {
         runCatching {
             val dir = File(context.filesDir, CUSTOM_DIR).apply { if (!exists()) mkdirs() }
             val customOnly = extensions.filter { !it.isBuiltIn }
-            val encoded = customOnly.joinToString(RECORD_SEP) { ext ->
-                listOf(
-                    ext.id,
-                    ext.name.replace(FIELD_SEP, " ").replace(RECORD_SEP, " "),
-                    ext.version.replace(FIELD_SEP, " ").replace(RECORD_SEP, " "),
-                    ext.author.replace(FIELD_SEP, " ").replace(RECORD_SEP, " "),
-                    ext.descriptionEn.replace(FIELD_SEP, " ").replace(RECORD_SEP, " "),
-                    ext.matchPatterns.joinToString(","),
-                    ext.runAt.code,
-                    ext.enabled.toString(),
-                    ext.script.replace(FIELD_SEP, " ").replace(RECORD_SEP, " ")
-                ).joinToString(FIELD_SEP)
+            val encoded = encodeCustomExtensionsJson(customOnly)
+            writeFileAtomic(dir, File(dir, CUSTOM_JSON_FILE), encoded)
+            // Remove legacy flat file once migrated to JSON atomically
+            val legacyFile = File(dir, LEGACY_CUSTOM_INDEX_FILE)
+            if (legacyFile.exists()) legacyFile.delete()
+        }
+    }
+
+    internal fun encodeCustomExtensionsJson(extensions: List<BrowserExtension>): String {
+        val arr = JSONArray()
+        extensions.forEach { ext ->
+            val patterns = JSONArray().apply {
+                ext.matchPatterns.forEach { put(it) }
             }
-            File(dir, CUSTOM_INDEX_FILE).writeText(encoded)
+            arr.put(
+                JSONObject().apply {
+                    put("id", ext.id)
+                    put("name", ext.name)
+                    put("version", ext.version)
+                    put("author", ext.author)
+                    put("descriptionEn", ext.descriptionEn)
+                    put("descriptionId", ext.descriptionId)
+                    put("matchPatterns", patterns)
+                    put("runAt", ext.runAt.code)
+                    put("enabled", ext.enabled)
+                    put("script", ext.script)
+                }
+            )
+        }
+        return arr.toString()
+    }
+
+    internal fun decodeCustomExtensionsJson(rawJson: String): List<BrowserExtension> {
+        val arr = JSONArray(rawJson)
+        val out = mutableListOf<BrowserExtension>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val id = obj.optString("id").trim()
+            val script = obj.optString("script")
+            if (id.isEmpty() || script.isBlank()) continue
+            val patternArr = obj.optJSONArray("matchPatterns")
+            val patterns = buildList {
+                if (patternArr != null) {
+                    for (j in 0 until patternArr.length()) {
+                        val p = patternArr.optString(j).trim()
+                        if (p.isNotEmpty()) add(p)
+                    }
+                }
+            }.ifEmpty { listOf("*://*/*") }
+            val descEn = obj.optString("descriptionEn")
+            val descId = obj.optString("descriptionId").ifBlank { descEn }
+            val runAtCode = obj.optString("runAt")
+            out.add(
+                BrowserExtension(
+                    id = id,
+                    name = obj.optString("name").ifBlank { "Custom Extension" },
+                    version = obj.optString("version").ifBlank { "1.0" },
+                    author = obj.optString("author").ifBlank { "User" },
+                    descriptionEn = descEn,
+                    descriptionId = descId,
+                    matchPatterns = patterns,
+                    runAt = if (runAtCode == ExtensionRunAt.DOCUMENT_START.code) {
+                        ExtensionRunAt.DOCUMENT_START
+                    } else {
+                        ExtensionRunAt.DOCUMENT_END
+                    },
+                    enabled = obj.optBoolean("enabled", true),
+                    script = script,
+                    isBuiltIn = false
+                )
+            )
+        }
+        return out
+    }
+
+    internal fun decodeLegacyCustomExtensions(raw: String): List<BrowserExtension> {
+        if (raw.isBlank()) return emptyList()
+        return raw.split(LEGACY_RECORD_SEP).mapNotNull { rec ->
+            val f = rec.split(LEGACY_FIELD_SEP)
+            if (f.size < 9) null
+            else BrowserExtension(
+                id = f[0],
+                name = f[1],
+                version = f[2],
+                author = f[3],
+                descriptionEn = f[4],
+                descriptionId = f[4],
+                matchPatterns = f[5].split(',').map { it.trim() }.filter { it.isNotEmpty() }.ifEmpty { listOf("*://*/*") },
+                runAt = if (f[6] == ExtensionRunAt.DOCUMENT_START.code) ExtensionRunAt.DOCUMENT_START else ExtensionRunAt.DOCUMENT_END,
+                enabled = f[7].toBooleanStrictOrNull() ?: true,
+                script = f[8],
+                isBuiltIn = false
+            )
+        }
+    }
+
+    private fun writeFileAtomic(dir: File, target: File, content: String) {
+        if (!dir.exists()) dir.mkdirs()
+        val tmp = File(dir, "${target.name}.tmp")
+        tmp.writeText(content)
+        if (!tmp.renameTo(target)) {
+            target.writeText(content)
+            tmp.delete()
         }
     }
 
     suspend fun fetchScriptFromUrl(rawUrl: String): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val trimmed = rawUrl.trim()
-            require(trimmed.startsWith("https://", true) || trimmed.startsWith("http://", true)) {
-                "URL must start with https:// or http://"
+            require(trimmed.startsWith("https://", true)) {
+                "URL skrip ekstensi harus menggunakan https://"
             }
             val req = Request.Builder()
                 .url(trimmed)
@@ -254,6 +346,9 @@ object ExtensionEngine {
                 .build()
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) error("HTTP ${resp.code}")
+                require(resp.request.url.isHttps) {
+                    "Redirect skrip ekstensi menuju koneksi tidak aman (HTTP)"
+                }
                 val body = resp.body?.string().orEmpty()
                 require(body.isNotBlank()) { "Empty script response" }
                 require(body.length <= 512_000) { "Script too large (max 512 KB)" }
@@ -388,15 +483,33 @@ object ExtensionEngine {
 
     fun wrapForWebView(ext: BrowserExtension): String {
         val guardKey = "__rw_ext_${ext.id.replace(Regex("[^A-Za-z0-9_]"), "_")}"
+        val safeVersion = escapeJsString(ext.version.take(64))
         return """
             (function(){
                 try {
-                    if (window['$guardKey'] === '${ext.version}') return;
-                    window['$guardKey'] = '${ext.version}';
+                    if (window['$guardKey'] === '$safeVersion') return;
+                    window['$guardKey'] = '$safeVersion';
                     ${ext.script}
                 } catch (_rwErr) {}
             })();
         """.trimIndent()
+    }
+
+    private fun escapeJsString(raw: String): String = buildString(raw.length + 8) {
+        for (c in raw) {
+            when (c) {
+                '\\' -> append("\\\\")
+                '\'' -> append("\\'")
+                '"' -> append("\\\"")
+                '\n' -> append("\\n")
+                '\r' -> append("\\r")
+                '\u2028' -> append("\\u2028")
+                '\u2029' -> append("\\u2029")
+                '<' -> append("\\u003C")
+                '>' -> append("\\u003E")
+                else -> append(c)
+            }
+        }
     }
 
     private fun wildcardMatch(pattern: String, text: String): Boolean {
@@ -419,28 +532,19 @@ object ExtensionEngine {
     }
 
     private fun loadCustomExtensions(context: Context): List<BrowserExtension> {
-        val file = File(File(context.filesDir, CUSTOM_DIR), CUSTOM_INDEX_FILE)
-        if (!file.exists()) return emptyList()
+        val dir = File(context.filesDir, CUSTOM_DIR)
+        val jsonFile = File(dir, CUSTOM_JSON_FILE)
+        if (jsonFile.exists()) {
+            val parsed = runCatching {
+                val raw = jsonFile.readText()
+                if (raw.isBlank()) emptyList() else decodeCustomExtensionsJson(raw)
+            }.getOrNull()
+            if (parsed != null) return parsed
+        }
+        val legacyFile = File(dir, LEGACY_CUSTOM_INDEX_FILE)
+        if (!legacyFile.exists()) return emptyList()
         return runCatching {
-            val raw = file.readText()
-            if (raw.isBlank()) return emptyList()
-            raw.split(RECORD_SEP).mapNotNull { rec ->
-                val f = rec.split(FIELD_SEP)
-                if (f.size < 9) null
-                else BrowserExtension(
-                    id = f[0],
-                    name = f[1],
-                    version = f[2],
-                    author = f[3],
-                    descriptionEn = f[4],
-                    descriptionId = f[4],
-                    matchPatterns = f[5].split(',').map { it.trim() }.filter { it.isNotEmpty() }.ifEmpty { listOf("*://*/*") },
-                    runAt = if (f[6] == ExtensionRunAt.DOCUMENT_START.code) ExtensionRunAt.DOCUMENT_START else ExtensionRunAt.DOCUMENT_END,
-                    enabled = f[7].toBooleanStrictOrNull() ?: true,
-                    script = f[8],
-                    isBuiltIn = false
-                )
-            }
+            decodeLegacyCustomExtensions(legacyFile.readText())
         }.getOrDefault(emptyList())
     }
 }

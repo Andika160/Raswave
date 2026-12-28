@@ -6,13 +6,17 @@ import com.example.core.AppFileOpener
 import com.example.core.AppLanguage
 import com.example.core.AppUpdater
 import com.example.core.BrowserSettings
+import com.example.core.BrowserViewModel
 import com.example.core.DohWebTunnel
+import com.example.core.DownloadTransferMetrics
 import com.example.core.ExtensionEngine
 import com.example.core.ExtensionRunAt
 import com.example.core.FilterCategory
+import com.example.core.FingerprintShield
 import com.example.core.MemoryMode
 import com.example.core.MemoryPressureLevel
 import com.example.core.MemorySaverManager
+import com.example.core.ReaderTheme
 import com.example.core.RecoveryAction
 import com.example.core.SearchEngine
 import com.example.core.SearchSuggestionClient
@@ -1202,7 +1206,7 @@ class RustLightCoreTest {
                 "prerelease": true,
                 "body": "should be ignored",
                 "assets": [
-                  { "name": "Raswave-2.0.0.apk", "content_type": "application/vnd.android.package-archive", "browser_download_url": "https://example.com/draft.apk" }
+                  { "name": "Raswave-2.0.0.apk", "content_type": "application/vnd.android.package-archive", "browser_download_url": "https://github.com/Andika160/Raswave/releases/download/v2.0.0/draft.apk" }
                 ]
               },
               {
@@ -1212,7 +1216,7 @@ class RustLightCoreTest {
                 "prerelease": true,
                 "body": "only checksum",
                 "assets": [
-                  { "name": "checksums.txt", "content_type": "text/plain", "browser_download_url": "https://example.com/checksums.txt" }
+                  { "name": "checksums.txt", "content_type": "text/plain", "browser_download_url": "https://github.com/Andika160/Raswave/releases/download/v1.12.0/checksums.txt" }
                 ]
               },
               {
@@ -1222,7 +1226,7 @@ class RustLightCoreTest {
                 "prerelease": false,
                 "body": "stable notes {with braces}",
                 "assets": [
-                  { "name": "Raswave-1.9.0.apk", "content_type": "application/vnd.android.package-archive", "browser_download_url": "https://example.com/1.9.0.apk" }
+                  { "name": "Raswave-1.9.0.apk", "content_type": "application/vnd.android.package-archive", "browser_download_url": "https://github.com/Andika160/Raswave/releases/download/v1.9.0/1.9.0.apk" }
                 ]
               },
               {
@@ -1232,8 +1236,8 @@ class RustLightCoreTest {
                 "prerelease": true,
                 "body": "beta notes",
                 "assets": [
-                  { "name": "checksums.txt", "content_type": "text/plain", "browser_download_url": "https://example.com/c.txt" },
-                  { "name": "Raswave-1.10.0.apk", "content_type": "application/vnd.android.package-archive", "browser_download_url": "https://example.com/1.10.0.apk" }
+                  { "name": "checksums.txt", "content_type": "text/plain", "browser_download_url": "https://github.com/Andika160/Raswave/releases/download/v1.10.0/c.txt" },
+                  { "name": "Raswave-1.10.0.apk", "content_type": "application/vnd.android.package-archive", "browser_download_url": "https://github.com/Andika160/Raswave/releases/download/v1.10.0/1.10.0.apk" }
                 ]
               }
             ]
@@ -1243,7 +1247,7 @@ class RustLightCoreTest {
         assertEquals("v1.10.0", picked.tagName)
         assertEquals(1_010_000, picked.versionCode)
         assertTrue(picked.isPrerelease)
-        assertEquals("https://example.com/1.10.0.apk", picked.apkDownloadUrl)
+        assertEquals("https://github.com/Andika160/Raswave/releases/download/v1.10.0/1.10.0.apk", picked.apkDownloadUrl)
     }
 
     @Test
@@ -1259,4 +1263,287 @@ class RustLightCoreTest {
         assertTrue(WebViewPool.shouldBypassUrlRewrite("https://example.com/callback?code=123", isRedirect = true))
         assertFalse(WebViewPool.shouldBypassUrlRewrite("https://news.example.com/article?utm_source=x", isRedirect = false))
     }
+
+    @Test
+    fun `stage 1 security guards enforce github apk hosts strict assets escaping and doh privacy`() {
+        assertTrue(AppUpdater.isAllowedGithubDownloadUrl("https://github.com/Andika160/Raswave/releases/download/v1.11.0/Raswave.apk"))
+        assertTrue(AppUpdater.isAllowedGithubDownloadUrl("https://objects.githubusercontent.com/some/path/Raswave.apk"))
+        assertFalse(AppUpdater.isAllowedGithubDownloadUrl("http://github.com/Andika160/Raswave/releases/download/v1.11.0/Raswave.apk"))
+        assertFalse(AppUpdater.isAllowedGithubDownloadUrl("https://github.com.evil.example/Raswave.apk"))
+        assertFalse(AppUpdater.isAllowedGithubDownloadUrl("https://example.com/Raswave.apk"))
+
+        val nonApkStableJson = """
+            {
+              "tag_name": "v1.11.0",
+              "name": "Only Checksum",
+              "body": "notes",
+              "assets": [
+                { "name": "checksums.txt", "content_type": "text/plain", "browser_download_url": "https://github.com/Andika160/Raswave/releases/download/v1.11.0/checksums.txt" }
+              ]
+            }
+        """.trimIndent()
+        val parsedStable = AppUpdater.parseGithubLatestRelease(nonApkStableJson)!!
+        assertEquals("", parsedStable.apkDownloadUrl)
+
+        val evilExt = com.example.core.BrowserExtension(
+            id = "ext_test",
+            name = "Test",
+            version = "1.0'; alert(1);//",
+            script = "console.log('ok');",
+            enabled = true
+        )
+        val wrapped = ExtensionEngine.wrapForWebView(evilExt)
+        assertTrue(wrapped.contains("1.0\\'; alert(1);//"))
+        assertFalse(wrapped.contains("window['__rw_ext_ext_test'] = '1.0'; alert(1);//'"))
+
+        assertTrue(com.example.core.DohResolver.isValidPublicHttpsDohEndpoint("https://dns.quad9.net:5053/dns-query"))
+        assertFalse(com.example.core.DohResolver.isValidPublicHttpsDohEndpoint("http://cloudflare-dns.com/dns-query"))
+        assertFalse(com.example.core.DohResolver.isValidPublicHttpsDohEndpoint("https://127.0.0.1/dns-query"))
+        assertFalse(com.example.core.DohResolver.isValidPublicHttpsDohEndpoint("https://192.168.1.1/dns-query"))
+        assertFalse(com.example.core.DohResolver.isValidPublicHttpsDohEndpoint("https://10.0.0.1/dns-query"))
+        assertFalse(com.example.core.DohResolver.isValidPublicHttpsDohEndpoint("https://172.16.0.1/dns-query"))
+        assertFalse(com.example.core.DohResolver.isValidPublicHttpsDohEndpoint("https://localhost/dns-query"))
+        assertFalse(com.example.core.DohResolver.isValidPublicHttpsDohEndpoint("https://[::1]/dns-query"))
+
+        val customChain = DohWebTunnel.buildEndpointFallbackChain(
+            DohWebTunnel.DohConfig(
+                enabled = true,
+                provider = com.example.core.DohProvider.CUSTOM,
+                customEndpoint = "https://dns.example.org/dns-query"
+            )
+        )
+        assertEquals(listOf("https://dns.example.org/dns-query"), customChain)
+
+        val adguardChain = DohWebTunnel.buildEndpointFallbackChain(
+            DohWebTunnel.DohConfig(
+                enabled = true,
+                provider = com.example.core.DohProvider.ADGUARD
+            )
+        )
+        assertEquals(listOf(com.example.core.DohProvider.ADGUARD.endpoint), adguardChain)
+
+        val readerJs = com.example.core.FingerprintShield.READER_MODE_JS
+        assertTrue(readerJs.contains("function escHtml(s)"))
+        assertTrue(readerJs.contains(".replace(/&/g, '&amp;')"))
+        assertTrue(readerJs.contains(".replace(/\"/g, '&quot;')"))
+        assertTrue(readerJs.contains(".replace(/'/g, '&#39;')"))
+    }
+
+    @Test
+    fun `stage 2 download manager enforces https url policy and full 64-char sha256`() {
+        assertTrue(AppDownloadManager.isAllowedDownloadUrl("https://github.com/Andika160/Raswave/releases/download/v1.12.0/Raswave.apk"))
+        assertFalse(AppDownloadManager.isAllowedDownloadUrl("http://example.com/file.zip"))
+        assertFalse(AppDownloadManager.isAllowedDownloadUrl("file:///etc/passwd"))
+        assertFalse(AppDownloadManager.isAllowedDownloadUrl("javascript:alert(1)"))
+        assertFalse(AppDownloadManager.isAllowedDownloadUrl("https://"))
+
+        val digest = AppDownloadManager.computeSha256Hex("abc".byteInputStream())
+        assertEquals(64, digest.length)
+        assertEquals("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", digest)
+        assertEquals(3, AppDownloadManager.MAX_CONCURRENT_DOWNLOADS)
+    }
+
+    @Test
+    fun `stage 3 adblock aho-corasick matches overlapping patterns and respects 6gb ram tier`() {
+        val engine = AdBlockEngine()
+        val rules = """
+            ! [TRACKER]
+            /track/pixel
+            ! [AD]
+            /ads/banner
+            ! [FINGERPRINT]
+            /pixel
+            @@||trusted.example^
+        """.trimIndent()
+        engine.clearAllAndReload(rules, listOf("/custom_block"))
+        val trackersOffAdsOn = BrowserSettings(
+            adBlockEnabled = true,
+            antiTrackingEnabled = false,
+            fingerprintProtectionEnabled = true
+        )
+        // Overlapping /track/pixel (disabled TRACKER) should still match /pixel (enabled FINGERPRINT)
+        val overlapDecision = engine.evaluate(
+            "https://news.example.com/track/pixel.gif",
+            "news.example.com",
+            trackersOffAdsOn
+        )
+        assertTrue(overlapDecision.blocked)
+        assertEquals(com.example.core.FilterCategory.FINGERPRINT, overlapDecision.category)
+
+        val customDecision = engine.evaluate(
+            "https://site.example.com/assets/custom_block.js",
+            "site.example.com",
+            BrowserSettings(adBlockEnabled = false, antiTrackingEnabled = false, fingerprintProtectionEnabled = false)
+        )
+        assertTrue(customDecision.blocked)
+        assertEquals(com.example.core.FilterCategory.CUSTOM, customDecision.category)
+
+        val exempt = engine.evaluate("https://trusted.example/ads/banner.js", "news.example.com", trackersOffAdsOn)
+        assertFalse(exempt.blocked)
+
+        val tabs = listOf(TabItem(id = 1L, url = "https://example.com", lastActiveAt = 1_000_000L))
+        val sixGbPlan = MemorySaverManager.computeMemoryPlan(
+            tabs = tabs,
+            activeTabId = 1L,
+            mode = MemoryMode.PERFORMANCE,
+            totalRamMb = 6144L,
+            availableRamMb = 3000L,
+            isLowMemory = false,
+            heapUsedMb = 64L,
+            heapMaxMb = 512L,
+            nowMs = 1_010_000L
+        )
+        assertEquals("6GB_TIER", sixGbPlan.deviceTier)
+        assertEquals(4, sixGbPlan.maxLiveTabs)
+        assertEquals(128L, sixGbPlan.maxCacheMb)
+    }
+
+    @Test
+    fun `stage 4 url sanitizer recognizes expanded multipart suffixes and private ipv6 hosts`() {
+        assertEquals("tni.mil.id", UrlSanitizer.registrableDomain("portal.tni.mil.id"))
+        assertEquals("nus.edu.sg", UrlSanitizer.registrableDomain("www.nus.edu.sg"))
+        assertEquals("shop.com.ph", UrlSanitizer.registrableDomain("m.shop.com.ph"))
+        assertEquals("news.com.cn", UrlSanitizer.registrableDomain("img.news.com.cn"))
+        assertEquals("site.co.za", UrlSanitizer.registrableDomain("cdn.site.co.za"))
+
+        assertTrue(UrlSanitizer.isPrivateOrLocalHost("localhost"))
+        assertTrue(UrlSanitizer.isPrivateOrLocalHost("printer.local"))
+        assertTrue(UrlSanitizer.isPrivateOrLocalHost("0.0.0.0"))
+        assertTrue(UrlSanitizer.isPrivateOrLocalHost("127.0.0.2"))
+        assertTrue(UrlSanitizer.isPrivateOrLocalHost("169.254.1.1"))
+        assertTrue(UrlSanitizer.isPrivateOrLocalHost("192.168.10.2"))
+        assertTrue(UrlSanitizer.isPrivateOrLocalHost("172.16.5.4"))
+        assertTrue(UrlSanitizer.isPrivateOrLocalHost("::1"))
+        assertTrue(UrlSanitizer.isPrivateOrLocalHost("[::1]"))
+        assertTrue(UrlSanitizer.isPrivateOrLocalHost("::"))
+        assertTrue(UrlSanitizer.isPrivateOrLocalHost("fc00::1"))
+        assertTrue(UrlSanitizer.isPrivateOrLocalHost("fd12:3456::1"))
+        assertTrue(UrlSanitizer.isPrivateOrLocalHost("fe80::1"))
+
+        assertFalse(UrlSanitizer.isPrivateOrLocalHost("172.32.0.1"))
+        assertFalse(UrlSanitizer.isPrivateOrLocalHost("rust-lang.org"))
+        assertFalse(UrlSanitizer.isPrivateOrLocalHost("example.com"))
+    }
+
+    @Test
+    fun `stage 5 fingerprint webgl2 canvas readback, download categories, and localization fixes`() {
+        val shieldJs = com.example.core.FingerprintShield.buildMitigationScript(strict = false, dnt = true)
+        assertTrue(shieldJs.contains("WebGL2RenderingContext"))
+        assertTrue(shieldJs.contains("HTMLCanvasElement.prototype.toBlob"))
+        assertTrue(shieldJs.contains("CanvasRenderingContext2D.prototype.getImageData"))
+        assertTrue(shieldJs.contains("function patchWebGl(ctor)"))
+
+        assertEquals(
+            AppDownloadManager.Companion.DownloadCategory.APPS,
+            AppDownloadManager.categorizeFile("Raswave-1.15.0.apk", "application/octet-stream")
+        )
+        assertEquals(
+            AppDownloadManager.Companion.DownloadCategory.DOCUMENTS,
+            AppDownloadManager.categorizeFile("laporan.pdf", "application/pdf")
+        )
+        assertEquals(
+            AppDownloadManager.Companion.DownloadCategory.MEDIA,
+            AppDownloadManager.categorizeFile("video.mp4", "video/mp4")
+        )
+        assertEquals(
+            AppDownloadManager.Companion.DownloadCategory.ARCHIVES,
+            AppDownloadManager.categorizeFile("backup.zip", "application/zip")
+        )
+        assertEquals(
+            AppDownloadManager.Companion.DownloadCategory.OTHER,
+            AppDownloadManager.categorizeFile("data.bin", "application/octet-stream")
+        )
+
+        val idHtml = DohWebTunnel.buildRecoveryHtml(
+            failedUrl = "https://duckduckgo.com/?q=test",
+            host = "duckduckgo.com",
+            errorDetail = "ERR_TEST",
+            isIndonesian = true,
+            isDarkTheme = true
+        )
+        val enHtml = DohWebTunnel.buildRecoveryHtml(
+            failedUrl = "https://duckduckgo.com/?q=test",
+            host = "duckduckgo.com",
+            errorDetail = "ERR_TEST",
+            isIndonesian = false,
+            isDarkTheme = true
+        )
+        assertTrue(idHtml.contains("Perisai Jaringan Raswave"))
+        assertTrue(enHtml.contains("Raswave Network Shield"))
+
+        assertEquals("Continue", com.example.ui.theme.EnglishStrings.continueLabel)
+        assertEquals("Lanjutkan", com.example.ui.theme.IndonesianStrings.continueLabel)
+    }
+
+    @Test
+    fun `v1_16_0 download speed ema, eta formatting, reader mode scripts, and tab group normalization`() {
+        // 1. Download speed EMA & ETA calculation (Kotlin fallback & shared contract)
+        val first = AppDownloadManager.computeMetrics(
+            prevSpeedBps = 0L,
+            deltaBytes = 500_000L,
+            elapsedMs = 1000L,
+            downloadedBytes = 1_000_000L,
+            totalBytes = 3_000_000L
+        )
+        assertEquals(500_000L, first.speedBytesPerSec)
+        assertEquals(4L, first.etaSeconds)
+
+        val smoothed = AppDownloadManager.computeMetrics(
+            prevSpeedBps = 500_000L,
+            deltaBytes = 1_000_000L,
+            elapsedMs = 1000L,
+            downloadedBytes = 2_000_000L,
+            totalBytes = 3_000_000L
+        )
+        // EMA 0.35 * 1_000_000 + 0.65 * 500_000 = 675_000
+        assertEquals(675_000L, smoothed.speedBytesPerSec)
+        assertEquals(2L, smoothed.etaSeconds) // ceil(1_000_000 / 675_000) = 2s
+
+        val unknownTotal = AppDownloadManager.computeMetrics(
+            prevSpeedBps = 250_000L,
+            deltaBytes = 250_000L,
+            elapsedMs = 1000L,
+            downloadedBytes = 500_000L,
+            totalBytes = 0L
+        )
+        assertEquals(-1L, unknownTotal.etaSeconds)
+
+        assertEquals("45s", AppDownloadManager.formatEta(45L, isIndonesian = false))
+        assertEquals("45d", AppDownloadManager.formatEta(45L, isIndonesian = true))
+        assertEquals("2m 5s", AppDownloadManager.formatEta(125L, isIndonesian = false))
+        assertEquals("2m 5d", AppDownloadManager.formatEta(125L, isIndonesian = true))
+        assertEquals("1j 1m", AppDownloadManager.formatEta(3660L, isIndonesian = true))
+        assertTrue(AppDownloadManager.formatSpeedAndEta(first, isIndonesian = true).contains("sisa 4d"))
+        assertTrue(AppDownloadManager.formatSpeedAndEta(first, isIndonesian = false).contains("4s left"))
+        assertEquals("", AppDownloadManager.formatSpeedAndEta(DownloadTransferMetrics(0L, 10L), isIndonesian = false))
+
+        // 2. Enhanced Reader Mode scripts (themes, clamped font sizes, non-reload exit)
+        val sepiaSmall = FingerprintShield.buildReaderModeEnterJs(ReaderTheme.SEPIA, 8)
+        assertTrue(sepiaSmall.contains("#F4ECD8"))
+        assertTrue(sepiaSmall.contains("'14px'"))
+        assertTrue(sepiaSmall.contains("function escHtml(s)"))
+        assertTrue(sepiaSmall.contains("__rw_reader_root"))
+
+        val lightLarge = FingerprintShield.buildReaderModeUpdateJs(ReaderTheme.LIGHT, 42)
+        assertTrue(lightLarge.contains("#FBFBFD"))
+        assertTrue(lightLarge.contains("'28px'"))
+
+        val darkMid = FingerprintShield.buildReaderModeUpdateJs(ReaderTheme.DARK, 20)
+        assertTrue(darkMid.contains("#111419"))
+        assertTrue(darkMid.contains("'20px'"))
+
+        val exitJs = FingerprintShield.buildReaderModeExitJs()
+        assertTrue(exitJs.contains("__rustlightReaderActive = false"))
+        assertTrue(exitJs.contains("removeChild"))
+        assertFalse(exitJs.contains("location.reload"))
+
+        // 3. Tab group normalization
+        assertEquals("General", BrowserViewModel.normalizeGroupName("   "))
+        assertEquals("General", BrowserViewModel.normalizeGroupName("Private"))
+        assertEquals("General", BrowserViewModel.normalizeGroupName("all"))
+        assertEquals("Riset Rust", BrowserViewModel.normalizeGroupName("  Riset   Rust  "))
+        assertEquals(28, BrowserViewModel.normalizeGroupName("ABCDEFGHIJKLMNOPQRSTUVWXYZ123456").length)
+    }
 }
+
+

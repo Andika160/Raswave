@@ -1,5 +1,4 @@
-- Perbaikan layar hitam saat login Google (OAuth popup kini menjaga koneksi window.opener, menangani window.close(), dan melewati rewrite URL/fingerprint shield pada halaman autentikasi)
-- Optimasi memori wallpaper kustom: bitmap otomatis dilepas saat membuka halaman web, pindah layar, atau aplikasi di background
-- Menambahkan label versi (Stable)/(Beta) dan jalur update Beta di Pengaturan > Umum (default mati, tidak menurunkan versi)
-- Menambahkan dukungan changelog teks langsung di popup pembaruan dalam aplikasi beserta indikator progres unduhan
-- Menambahkan menu tekan-lama (link, gambar, gambar berlink), mode gelap halaman web (algorithmic darkening), dan shortcut ke layar utama
+- Menambahkan pengelolaan grup tab lengkap (buat grup baru, ganti nama grup, pindahkan tab antar grup, dan panel aksi tab dengan duplikat, sematkan, serta tangguhkan)
+- Menambahkan perhitungan kecepatan unduhan real-time (EMA bytes/detik) dan estimasi sisa waktu (ETA) di core Rust JNI serta menampilkannya di Download Manager dan notifikasi progres
+- Meningkatkan Mode Baca dengan overlay non-destruktif, pilihan tema Cerah/Sepia/Gelap, pengatur ukuran font (14-28sp) yang tersimpan, serta keluar instan tanpa memuat ulang halaman
+- Menambahkan pop-up konfirmasi Setuju/Batal sebelum menghapus riwayat dan data situs, serta merapikan layar Tentang dengan tampilan kode dependensi pada lisensi pihak ketiga

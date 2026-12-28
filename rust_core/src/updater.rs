@@ -139,7 +139,6 @@ fn extract_apk_download_url_from_assets(json: &str) -> Option<String> {
     let arr_start = val_start;
     let bytes = json.as_bytes();
     let mut i = arr_start + 1;
-    let mut first_valid: Option<String> = None;
 
     while i < bytes.len() {
         let ch = bytes[i] as char;
@@ -161,11 +160,8 @@ fn extract_apk_download_url_from_assets(json: &str) -> Option<String> {
                 .unwrap_or_default()
                 .trim()
                 .to_string();
-            let is_http = dl_url.starts_with("https://") || dl_url.starts_with("http://");
-            if is_http {
-                if first_valid.is_none() {
-                    first_valid = Some(dl_url.clone());
-                }
+            let is_https = dl_url.starts_with("https://");
+            if is_https {
                 let url_no_query = dl_url.split('?').next().unwrap_or(&dl_url);
                 let is_apk = asset_name.to_ascii_lowercase().ends_with(".apk")
                     || url_no_query.to_ascii_lowercase().ends_with(".apk")
@@ -179,7 +175,7 @@ fn extract_apk_download_url_from_assets(json: &str) -> Option<String> {
             i += 1;
         }
     }
-    first_valid
+    None
 }
 
 fn find_matching_brace(json: &str, start: usize) -> Option<usize> {

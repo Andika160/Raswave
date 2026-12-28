@@ -31,8 +31,8 @@ import androidx.compose.material3.Text
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -332,7 +332,7 @@ fun FaviconBadge(
 ) {
     val context = LocalContext.current
     val logoRes = remember(host) { bundledSiteLogoRes(host) }
-    val faviconVersion by VisualCache.faviconVersion.collectAsState()
+    val faviconVersion by VisualCache.faviconVersion.collectAsStateWithLifecycle()
     val bitmap = remember(host, faviconVersion, logoRes) {
         if (logoRes == null) VisualCache.getFavicon(context, host) else null
     }

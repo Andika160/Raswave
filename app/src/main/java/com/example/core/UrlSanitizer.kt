@@ -38,12 +38,15 @@ object UrlSanitizer {
         host.trim().lowercase().removePrefix("www.").trimEnd('.')
 
     private val MULTIPART_SUFFIXES = setOf(
-        "co.id", "or.id", "ac.id", "go.id", "net.id", "web.id", "sch.id", "my.id",
+        "co.id", "or.id", "ac.id", "go.id", "net.id", "web.id", "sch.id", "my.id", "mil.id",
         "co.uk", "org.uk", "gov.uk", "ac.uk", "me.uk",
         "com.au", "net.au", "org.au", "edu.au", "gov.au",
         "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp",
         "com.br", "org.br", "net.br", "gov.br",
-        "co.nz", "co.kr", "com.sg", "com.my", "co.in", "com.mx", "com.tw", "com.hk"
+        "co.nz", "co.kr", "com.sg", "org.sg", "edu.sg", "gov.sg", "ac.sg",
+        "com.my", "co.in", "com.mx", "com.tw", "com.hk",
+        "com.ph", "com.vn", "co.th", "com.tr", "com.ar",
+        "co.za", "org.za", "co.il", "com.cn", "net.cn", "org.cn", "gov.cn"
     )
 
     private val IPV4_REGEX = Regex("^(\\d{1,3}\\.){3}\\d{1,3}(:\\d{1,5})?(/.*)?$")
@@ -178,14 +181,21 @@ object UrlSanitizer {
         return "https://$rest"
     }
 
-    private fun isPrivateOrLocalHost(host: String): Boolean {
-        if (host.isBlank()) return false
-        if (host == "localhost" || host == "127.0.0.1" || host == "[::1]" || host == "::1") return true
-        val octets = host.split('.')
+    internal fun isPrivateOrLocalHost(host: String): Boolean {
+        val clean = host.trim().lowercase().trim('[', ']')
+        if (clean.isBlank()) return false
+        if (clean == "localhost" || clean.endsWith(".local") ||
+            clean == "0.0.0.0" || clean == "::1" || clean == "::" ||
+            clean.startsWith("fc") || clean.startsWith("fd") || clean.startsWith("fe80:")
+        ) {
+            return true
+        }
+        val octets = clean.split('.')
         if (octets.size == 4 && octets.all { it.toIntOrNull() in 0..255 }) {
             val a = octets[0].toInt()
             val b = octets[1].toInt()
-            if (a == 10) return true
+            if (a == 10 || a == 127 || a == 0) return true
+            if (a == 169 && b == 254) return true
             if (a == 192 && b == 168) return true
             if (a == 172 && b in 16..31) return true
         }

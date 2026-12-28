@@ -18,6 +18,7 @@ import java.net.URLEncoder
 import java.net.UnknownHostException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 sealed class TunnelFetchResult {
     data class Success(val response: WebResourceResponse) : TunnelFetchResult()
@@ -349,21 +350,31 @@ object DohWebTunnel {
         return emptyList()
     }
 
-    private fun buildEndpointFallbackChain(cfg: DohConfig): List<String> {
-        val list = ArrayList<String>(4)
+    internal fun buildEndpointFallbackChain(cfg: DohConfig): List<String> {
+        val list = ArrayList<String>(2)
         val primary = if (cfg.provider == DohProvider.CUSTOM) {
             cfg.customEndpoint.trim()
         } else {
             cfg.provider.endpoint
         }
-        if (primary.startsWith("https://")) {
+        if (DohResolver.isValidPublicHttpsDohEndpoint(primary)) {
             list.add(primary)
         }
-        if ("https://cloudflare-dns.com/dns-query" !in list) {
-            list.add("https://cloudflare-dns.com/dns-query")
-        }
-        if ("https://dns.google/resolve" !in list) {
-            list.add("https://dns.google/resolve")
+        // Respect explicit privacy/custom choices: do NOT silently leak DNS queries
+        // to Google or Cloudflare when user picked CUSTOM, ADGUARD, or QUAD9.
+        when (cfg.provider) {
+            DohProvider.CLOUDFLARE_SECURITY -> {
+                val fallback = DohProvider.CLOUDFLARE.endpoint
+                if (fallback !in list) list.add(fallback)
+            }
+            DohProvider.CLOUDFLARE -> {
+                val fallback = DohProvider.CLOUDFLARE_SECURITY.endpoint
+                if (fallback !in list) list.add(fallback)
+            }
+            DohProvider.GOOGLE,
+            DohProvider.QUAD9,
+            DohProvider.ADGUARD,
+            DohProvider.CUSTOM -> Unit
         }
         return list
     }
@@ -563,6 +574,8 @@ object DohWebTunnel {
         }
     }
 
+    private val lastCookieFlushMs = AtomicLong(0L)
+
     private fun syncResponseCookies(url: String, headers: Headers, isPrivate: Boolean) {
         if (isPrivate) return
         val setCookies = headers.values("Set-Cookie")
@@ -572,7 +585,11 @@ object DohWebTunnel {
             setCookies.forEach { cookie ->
                 cm.setCookie(url, cookie)
             }
-            cm.flush()
+            val now = System.currentTimeMillis()
+            val prev = lastCookieFlushMs.get()
+            if (now - prev >= 5_000L && lastCookieFlushMs.compareAndSet(prev, now)) {
+                cm.flush()
+            }
         }
     }
 
@@ -856,7 +873,7 @@ object DohWebTunnel {
         }
 
         val retryLabel = if (isIndonesian) "Coba Lagi via DoH" else "Retry via DoH"
-        val badgeLabel = if (isIndonesian) "Raswave Network Shield" else "Raswave Network Shield"
+        val badgeLabel = if (isIndonesian) "Perisai Jaringan Raswave" else "Raswave Network Shield"
 
         return """
             <!doctype html>

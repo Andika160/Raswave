@@ -12,12 +12,16 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -57,6 +61,7 @@ import androidx.compose.material.icons.filled.DataSaverOn
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.DesktopWindows
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.FindInPage
 import androidx.compose.material.icons.filled.History
@@ -81,6 +86,7 @@ import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.InsertDriveFile
 import androidx.compose.material.icons.outlined.IosShare
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
@@ -102,8 +108,8 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -146,6 +152,7 @@ import com.example.ui.theme.PrivateAccentDark
 import com.example.ui.theme.ShieldGreenDark
 import com.example.ui.theme.WarnAmberDark
 
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun TabManagerScreen(
     state: BrowserUiState,
@@ -157,14 +164,33 @@ fun TabManagerScreen(
     onPinTab: (Long) -> Unit,
     onSuspendTab: (Long) -> Unit,
     onRestoreClosed: () -> Unit,
-    onCloseAll: (Boolean) -> Unit
+    onCloseAll: (Boolean) -> Unit,
+    onRestoreClosedById: (Long) -> Unit = { onRestoreClosed() },
+    onMoveTabToGroup: (Long, String) -> Unit = { _, _ -> },
+    onRenameTabGroup: (String, String) -> Unit = { _, _ -> },
+    onNewTabInGroup: (String) -> Unit = { _ -> }
 ) {
+    val strings = LocalAppStrings.current
     var selectedMode by remember { mutableStateOf(if (state.activeTab.isPrivate) "PRIVATE" else "TABS") }
     var selectedGroup by remember { mutableStateOf("All") }
     var searchQuery by remember { mutableStateOf("") }
+    var showClosedSheet by remember { mutableStateOf(false) }
+    var pendingActionTab by remember { mutableStateOf<TabItem?>(null) }
+    var createGroupTargetTabId by remember { mutableStateOf<Long?>(null) }
+    var pendingRenameGroup by remember { mutableStateOf<String?>(null) }
+    var groupNameInput by remember { mutableStateOf("") }
 
-    val groups = remember(state.tabs) {
-        listOf("All") + state.tabs.filter { !it.isPrivate }.map { it.groupName.ifBlank { "General" } }.distinct().sorted()
+    val customGroups = remember(state.tabs) {
+        state.tabs.filter { !it.isPrivate }.map { it.groupName.ifBlank { "General" } }.distinct().sorted()
+    }
+    val groups = remember(customGroups) {
+        listOf("All") + customGroups
+    }
+
+    LaunchedEffect(groups) {
+        if (selectedGroup !in groups) {
+            selectedGroup = "All"
+        }
     }
 
     val filteredTabs = remember(state.tabs, selectedMode, selectedGroup, searchQuery) {
@@ -204,15 +230,16 @@ fun TabManagerScreen(
             Surface(
                 modifier = Modifier
                     .weight(1f)
-                    .height(44.dp),
+                    .heightIn(min = 48.dp),
                 shape = RoundedCornerShape(12.dp),
                 color = MaterialTheme.colorScheme.surface,
                 border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant)
             ) {
                 Row(
                     modifier = Modifier
-                        .fillMaxSize()
-                        .padding(horizontal = 12.dp),
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .padding(start = 12.dp, end = 4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
@@ -225,7 +252,7 @@ fun TabManagerScreen(
                     Box(modifier = Modifier.weight(1f)) {
                         if (searchQuery.isEmpty()) {
                             Text(
-                                text = "Search Tabs",
+                                text = strings.searchTabs,
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -241,7 +268,7 @@ fun TabManagerScreen(
                     }
                     if (searchQuery.isNotEmpty()) {
                         IconButton(onClick = { searchQuery = "" }) {
-                            Icon(Icons.Default.Close, contentDescription = "Clear", modifier = Modifier.size(16.dp))
+                            Icon(Icons.Default.Close, contentDescription = strings.clearTextDesc, modifier = Modifier.size(16.dp))
                         }
                     }
                 }
@@ -250,7 +277,7 @@ fun TabManagerScreen(
             IconButton(onClick = { onCloseAll(isPrivateView) }) {
                 Icon(
                     Icons.Default.DeleteSweep,
-                    contentDescription = "Close all tabs",
+                    contentDescription = strings.closeAllTabsDesc,
                     tint = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
@@ -266,14 +293,45 @@ fun TabManagerScreen(
         ) {
             Text(
                 text = when (selectedMode) {
-                    "PRIVATE" -> "Private Browsing"
-                    "GROUPS" -> "Tab Groups"
-                    else -> "${state.tabs.count { !it.isPrivate }} Tabs"
+                    "PRIVATE" -> strings.privateBrowsingTitle
+                    "GROUPS" -> strings.tabGroupsTitle
+                    else -> String.format(strings.tabsCountFormat, state.tabs.count { !it.isPrivate })
                 },
                 style = MaterialTheme.typography.titleMedium,
                 color = if (isPrivateView) PrivateAccentDark else MaterialTheme.colorScheme.onBackground
             )
-            if (isPrivateView && state.tabs.any { it.isPrivate }) {
+            if (selectedMode == "GROUPS" && selectedGroup != "All") {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (state.closedTabStack.isNotEmpty()) {
+                        Text(
+                            text = String.format(strings.recentlyClosedFormat, state.closedTabStack.size),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clickable {
+                                    if (state.closedTabStack.size == 1) onRestoreClosed() else showClosedSheet = true
+                                }
+                                .padding(horizontal = 4.dp, vertical = 8.dp)
+                                .testTag("tabs_recently_closed_button")
+                        )
+                    }
+                    IconButton(
+                        onClick = {
+                            groupNameInput = selectedGroup
+                            pendingRenameGroup = selectedGroup
+                        },
+                        modifier = Modifier.testTag("tabs_rename_group_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Edit,
+                            contentDescription = strings.renameGroupTitle,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            } else if (isPrivateView && state.tabs.any { it.isPrivate }) {
                 TextButton(
                     onClick = { onCloseAll(true) },
                     modifier = Modifier.testTag("tabs_exit_private_button")
@@ -286,35 +344,55 @@ fun TabManagerScreen(
                     )
                     Spacer(Modifier.width(5.dp))
                     Text(
-                        text = "Turn Off",
+                        text = strings.turnOffLabel,
                         style = MaterialTheme.typography.labelLarge,
                         color = PrivateAccentDark
                     )
                 }
             } else if (state.closedTabStack.isNotEmpty() && !isPrivateView) {
                 Text(
-                    text = "${state.closedTabStack.size} recently closed",
+                    text = String.format(strings.recentlyClosedFormat, state.closedTabStack.size),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.primary,
                     modifier = Modifier
                         .minimumInteractiveComponentSize()
-                        .clickable { onRestoreClosed() }
+                        .clickable {
+                            if (state.closedTabStack.size == 1) onRestoreClosed() else showClosedSheet = true
+                        }
                         .padding(horizontal = 4.dp, vertical = 8.dp)
+                        .testTag("tabs_recently_closed_button")
                 )
             }
         }
 
-        if (selectedMode == "GROUPS" && groups.size > 1) {
+        if (selectedMode == "GROUPS") {
             LazyRow(
                 modifier = Modifier.fillMaxWidth(),
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 lazyRowItems(groups) { group ->
+                    val displayLabel = when (group) {
+                        "All" -> strings.tabGroupAll
+                        "General" -> strings.tabGroupGeneral
+                        else -> group
+                    }
                     FilterChip(
                         selected = selectedGroup == group,
                         onClick = { selectedGroup = group },
-                        label = { Text(group) }
+                        label = { Text(displayLabel) },
+                        modifier = Modifier.testTag("tab_group_chip_${group.lowercase().replace(' ', '_')}")
+                    )
+                }
+                item {
+                    FilterChip(
+                        selected = false,
+                        onClick = {
+                            groupNameInput = ""
+                            createGroupTargetTabId = -1L
+                        },
+                        label = { Text("+ ${strings.newGroupLabel}") },
+                        modifier = Modifier.testTag("tabs_new_group_chip")
                     )
                 }
             }
@@ -325,12 +403,8 @@ fun TabManagerScreen(
             Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 EmptyStatePanel(
                     icon = if (isPrivateView) Icons.Default.VisibilityOff else Icons.Default.Add,
-                    title = if (isPrivateView) "Private Browsing Mode" else "No open tabs",
-                    message = if (isPrivateView) {
-                        "Private tabs clear cache and session data when closed and never appear in History."
-                    } else {
-                        "Tap + below to open a new tab."
-                    }
+                    title = if (isPrivateView) strings.privateBrowsingTitle else strings.noOpenTabsTitle,
+                    message = if (isPrivateView) strings.privateModeEmptyMessage else strings.noOpenTabsMessage
                 )
             }
         } else {
@@ -345,11 +419,12 @@ fun TabManagerScreen(
                     SafariTabPreviewCard(
                         tab = tab,
                         isActive = tab.id == state.activeTabId,
-                        showGroupBadge = selectedMode == "GROUPS",
+                        showGroupBadge = selectedMode == "GROUPS" || tab.groupName != "General",
                         onSelect = { onSelectTab(tab.id) },
                         onClose = { onCloseTab(tab.id) },
                         onPin = { onPinTab(tab.id) },
-                        onSuspend = { onSuspendTab(tab.id) }
+                        onSuspend = { onSuspendTab(tab.id) },
+                        onOpenActions = { pendingActionTab = tab }
                     )
                 }
             }
@@ -371,12 +446,18 @@ fun TabManagerScreen(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     IconButton(
-                        onClick = { onNewTab(isPrivateView) },
+                        onClick = {
+                            if (selectedMode == "GROUPS" && selectedGroup != "All") {
+                                onNewTabInGroup(selectedGroup)
+                            } else {
+                                onNewTab(isPrivateView)
+                            }
+                        },
                         modifier = Modifier.testTag("fab_new_tab")
                     ) {
                         Icon(
                             imageVector = Icons.Default.Add,
-                            contentDescription = if (isPrivateView) "New private tab" else "New tab",
+                            contentDescription = if (isPrivateView) strings.newPrivateTabLabel else strings.newTabLabel,
                             tint = if (isPrivateView) PrivateAccentDark else MaterialTheme.colorScheme.primary,
                             modifier = Modifier.size(26.dp)
                         )
@@ -388,7 +469,11 @@ fun TabManagerScreen(
                         color = MaterialTheme.colorScheme.surfaceVariant
                     ) {
                         Row(modifier = Modifier.padding(3.dp)) {
-                            listOf("TABS" to "Tabs", "PRIVATE" to "Private", "GROUPS" to "Groups").forEach { (key, label) ->
+                            listOf(
+                                "TABS" to strings.tabsSegmentLabel,
+                                "PRIVATE" to strings.privateSegmentLabel,
+                                "GROUPS" to strings.tabGroupsTitle.substringBefore(' ')
+                            ).forEach { (key, label) ->
                                 val active = selectedMode == key
                                 Surface(
                                     onClick = { selectedMode = key },
@@ -413,7 +498,7 @@ fun TabManagerScreen(
                         modifier = Modifier.testTag("tabs_done_button")
                     ) {
                         Text(
-                            text = "Done",
+                            text = strings.doneLabel,
                             style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                             color = MaterialTheme.colorScheme.primary
                         )
@@ -422,8 +507,285 @@ fun TabManagerScreen(
             }
         }
     }
+
+    if (showClosedSheet && state.closedTabStack.isNotEmpty()) {
+        ModalBottomSheet(
+            onDismissRequest = { showClosedSheet = false },
+            containerColor = MaterialTheme.colorScheme.background
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 18.dp)
+                    .padding(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = strings.recentlyClosedTitle,
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                    modifier = Modifier.padding(horizontal = 4.dp)
+                )
+                InsetGroupedSection {
+                    state.closedTabStack.forEachIndexed { idx, closed ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    showClosedSheet = false
+                                    onRestoreClosedById(closed.id)
+                                }
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            FaviconBadge(
+                                host = closed.host,
+                                label = closed.title,
+                                size = 30.dp,
+                                cornerRadius = 8.dp
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = closed.title.ifBlank { closed.host.ifBlank { closed.url } },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = closed.host.ifBlank { closed.url },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Icon(
+                                imageVector = Icons.Default.Restore,
+                                contentDescription = strings.recentlyClosedTitle,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        if (idx < state.closedTabStack.lastIndex) GroupedSeparator(startPadding = 56.dp)
+                    }
+                }
+            }
+        }
+    }
+
+    pendingActionTab?.let { targetTab ->
+        ModalBottomSheet(
+            onDismissRequest = { pendingActionTab = null },
+            containerColor = MaterialTheme.colorScheme.background
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 18.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 4.dp)) {
+                    Text(
+                        text = targetTab.title.ifBlank { strings.tabActionsTitle },
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (targetTab.host.isNotBlank()) {
+                        Text(
+                            text = targetTab.host,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                InsetGroupedSection {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                pendingActionTab = null
+                                onDuplicateTab(targetTab.id)
+                            }
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(Icons.Default.ContentCopy, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
+                        Text(strings.duplicateTabLabel, style = MaterialTheme.typography.bodyLarge)
+                    }
+                    GroupedSeparator(startPadding = 48.dp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                pendingActionTab = null
+                                onPinTab(targetTab.id)
+                            }
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(Icons.Default.PushPin, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
+                        Text(if (targetTab.isPinned) strings.unpinTabDesc else strings.pinTabDesc, style = MaterialTheme.typography.bodyLarge)
+                    }
+                    if (!targetTab.isHome && !targetTab.isPinned && !targetTab.isSuspended) {
+                        GroupedSeparator(startPadding = 48.dp)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    pendingActionTab = null
+                                    onSuspendTab(targetTab.id)
+                                }
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Icon(Icons.Default.AcUnit, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
+                            Text(strings.suspendTabDesc, style = MaterialTheme.typography.bodyLarge)
+                        }
+                    }
+                    GroupedSeparator(startPadding = 48.dp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                pendingActionTab = null
+                                onCloseTab(targetTab.id)
+                            }
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(Icons.Default.Close, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(20.dp))
+                        Text(strings.closeTabDesc, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.error)
+                    }
+                }
+
+                if (!targetTab.isPrivate) {
+                    Text(
+                        text = strings.moveToGroupTitle,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 4.dp)
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        customGroups.forEach { grp ->
+                            val grpLabel = if (grp == "General") strings.tabGroupGeneral else grp
+                            FilterChip(
+                                selected = targetTab.groupName.ifBlank { "General" } == grp,
+                                onClick = {
+                                    onMoveTabToGroup(targetTab.id, grp)
+                                    pendingActionTab = null
+                                },
+                                label = { Text(grpLabel) }
+                            )
+                        }
+                        FilterChip(
+                            selected = false,
+                            onClick = {
+                                val idForGroup = targetTab.id
+                                pendingActionTab = null
+                                groupNameInput = ""
+                                createGroupTargetTabId = idForGroup
+                            },
+                            label = { Text("+ ${strings.newGroupLabel}") }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    createGroupTargetTabId?.let { targetTabId ->
+        AlertDialog(
+            onDismissRequest = { createGroupTargetTabId = null },
+            title = { Text(strings.createGroupTitle) },
+            text = {
+                OutlinedTextField(
+                    value = groupNameInput,
+                    onValueChange = { groupNameInput = it.take(28) },
+                    label = { Text(strings.groupNameHint) },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("group_name_input")
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val cleaned = com.example.core.BrowserViewModel.normalizeGroupName(groupNameInput)
+                        if (targetTabId > 0L) {
+                            onMoveTabToGroup(targetTabId, cleaned)
+                        } else {
+                            onNewTabInGroup(cleaned)
+                        }
+                        selectedMode = "GROUPS"
+                        selectedGroup = cleaned
+                        createGroupTargetTabId = null
+                    },
+                    enabled = groupNameInput.trim().isNotEmpty()
+                ) {
+                    Text(strings.save)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { createGroupTargetTabId = null }) {
+                    Text(strings.cancel)
+                }
+            }
+        )
+    }
+
+    pendingRenameGroup?.let { oldGroup ->
+        AlertDialog(
+            onDismissRequest = { pendingRenameGroup = null },
+            title = { Text(strings.renameGroupTitle) },
+            text = {
+                OutlinedTextField(
+                    value = groupNameInput,
+                    onValueChange = { groupNameInput = it.take(28) },
+                    label = { Text(strings.groupNameHint) },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("rename_group_input")
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val cleaned = com.example.core.BrowserViewModel.normalizeGroupName(groupNameInput)
+                        onRenameTabGroup(oldGroup, cleaned)
+                        selectedGroup = cleaned
+                        pendingRenameGroup = null
+                    },
+                    enabled = groupNameInput.trim().isNotEmpty()
+                ) {
+                    Text(strings.save)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingRenameGroup = null }) {
+                    Text(strings.cancel)
+                }
+            }
+        )
+    }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SafariTabPreviewCard(
     tab: TabItem,
@@ -432,9 +794,11 @@ private fun SafariTabPreviewCard(
     onSelect: () -> Unit,
     onClose: () -> Unit,
     onPin: () -> Unit,
-    onSuspend: () -> Unit
+    onSuspend: () -> Unit,
+    onOpenActions: () -> Unit
 ) {
-    val thumbVersion by VisualCache.thumbnailVersion.collectAsState()
+    val strings = LocalAppStrings.current
+    val thumbVersion by VisualCache.thumbnailVersion.collectAsStateWithLifecycle()
     val thumb = remember(tab.id, tab.isSuspended, tab.url, thumbVersion) { VisualCache.getThumbnail(tab.id) }
 
     Column(
@@ -446,7 +810,10 @@ private fun SafariTabPreviewCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(0.78f)
-                .clickable { onSelect() },
+                .combinedClickable(
+                    onClick = onSelect,
+                    onLongClick = onOpenActions
+                ),
             shape = RoundedCornerShape(16.dp),
             color = MaterialTheme.colorScheme.surface,
             border = BorderStroke(
@@ -485,7 +852,7 @@ private fun SafariTabPreviewCard(
                         )
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            text = if (tab.isHome) "Start Page" else tab.host.ifBlank { tab.title },
+                            text = if (tab.isHome) strings.newTabLabel else tab.host.ifBlank { tab.title },
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -514,7 +881,7 @@ private fun SafariTabPreviewCard(
                                     .clickable { onPin() },
                                 contentAlignment = Alignment.Center
                             ) {
-                                Icon(Icons.Default.PushPin, contentDescription = "Unpin", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(13.dp))
+                                Icon(Icons.Default.PushPin, contentDescription = strings.unpinTabDesc, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(13.dp))
                             }
                         }
                         if (tab.isSuspended) {
@@ -524,7 +891,7 @@ private fun SafariTabPreviewCard(
                                     .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.92f))
                                     .padding(horizontal = 6.dp, vertical = 3.dp)
                             ) {
-                                Text("Paused", style = MaterialTheme.typography.labelSmall, color = ShieldGreenDark)
+                                Text(strings.tabPausedBadge, style = MaterialTheme.typography.labelSmall, color = ShieldGreenDark)
                             }
                         } else if (!tab.isHome && !tab.isPinned) {
                             Box(
@@ -536,7 +903,7 @@ private fun SafariTabPreviewCard(
                                     .clickable { onSuspend() },
                                 contentAlignment = Alignment.Center
                             ) {
-                                Icon(Icons.Default.AcUnit, contentDescription = "Suspend tab", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(13.dp))
+                                Icon(Icons.Default.AcUnit, contentDescription = strings.suspendTabDesc, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(13.dp))
                             }
                         }
                     }
@@ -552,7 +919,7 @@ private fun SafariTabPreviewCard(
                     ) {
                         Icon(
                             imageVector = Icons.Default.Close,
-                            contentDescription = "Close tab",
+                            contentDescription = strings.closeTabDesc,
                             tint = Color.White,
                             modifier = Modifier.size(15.dp)
                         )
@@ -577,11 +944,16 @@ private fun SafariTabPreviewCard(
                 overflow = TextOverflow.Ellipsis
             )
             if (showGroupBadge) {
+                val grpLabel = if (tab.groupName == "General") strings.tabGroupGeneral else tab.groupName
                 Text(
-                    text = "· ${tab.groupName}",
+                    text = "· $grpLabel",
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .clickable { onOpenActions() }
+                        .padding(horizontal = 4.dp, vertical = 4.dp)
                 )
             }
         }
@@ -1455,240 +1827,4 @@ fun DownloadLocationDialog(
     }
 }
 
-@Composable
-fun GithubReleaseUpdateDialog(
-    updateState: AppUpdateUiState,
-    onUpdate: () -> Unit,
-    onInstallReady: () -> Unit,
-    onOpenInBrowser: () -> Unit,
-    onRetryCheck: () -> Unit,
-    onLater: () -> Unit
-) {
-    val strings = LocalAppStrings.current
-    val release = updateState.release
-    val hasReadyApk = !updateState.readyApkPath.isNullOrBlank()
-    val hasDownloadUrl = release?.apkDownloadUrl?.isNotBlank() == true
-
-    Dialog(onDismissRequest = onLater) {
-        Surface(
-            modifier = Modifier
-                .fillMaxWidth()
-                .animateContentSize(spring(stiffness = Spring.StiffnessMediumLow))
-                .testTag("github_release_update_dialog"),
-            shape = RoundedCornerShape(28.dp),
-            color = MaterialTheme.colorScheme.surface,
-            tonalElevation = 6.dp
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 24.dp, vertical = 22.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(42.dp)
-                            .clip(RoundedCornerShape(13.dp))
-                            .background(MaterialTheme.colorScheme.primaryContainer),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.SystemUpdate,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onPrimaryContainer
-                        )
-                    }
-                    Column(modifier = Modifier.weight(1f)) {
-                        val cleanTag = release?.tagName?.trim()?.removePrefix("v")?.removePrefix("V").orEmpty()
-                        Text(
-                            text = when {
-                                release != null && cleanTag.isNotBlank() ->
-                                    String.format(strings.versionAvailableFormat, cleanTag)
-                                release != null -> release.name.ifBlank { strings.updateAvailableTitle }
-                                else -> strings.appUpdatesTitle
-                            },
-                            style = MaterialTheme.typography.titleLarge,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = if (release != null) {
-                                "v${BuildConfig.VERSION_NAME} → ${release.tagName}"
-                            } else {
-                                "${strings.currentVersionLabel}: v${BuildConfig.VERSION_NAME}"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (release != null) ShieldGreenDark else MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-
-                val formattedChangelog = remember(release?.body) {
-                    release?.body.orEmpty()
-                        .replace("\r\n", "\n")
-                        .replace('\r', '\n')
-                        .trim()
-                }
-                AnimatedVisibility(
-                    visible = release != null && formattedChangelog.isNotBlank(),
-                    enter = fadeIn() + expandVertically(),
-                    exit = fadeOut() + shrinkVertically()
-                ) {
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(max = 180.dp)
-                                .verticalScroll(rememberScrollState())
-                                .padding(horizontal = 14.dp, vertical = 12.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Text(
-                                text = formattedChangelog,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                        }
-                    }
-                }
-
-                if (release != null && formattedChangelog.isBlank()) {
-                    Text(
-                        text = strings.updatePopupSubtitle,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-
-                AnimatedVisibility(
-                    visible = updateState.checking || updateState.downloading,
-                    enter = fadeIn() + expandVertically(),
-                    exit = fadeOut() + shrinkVertically()
-                ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        if (updateState.downloading && updateState.downloadProgress > 0) {
-                            LinearProgressIndicator(
-                                progress = { updateState.downloadProgress / 100f },
-                                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(999.dp))
-                            )
-                            Text(
-                                text = "${strings.downloadingUpdatesLabel} ${updateState.downloadProgress}%",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        } else {
-                            LinearProgressIndicator(
-                                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(999.dp))
-                            )
-                            if (updateState.checking) {
-                                Text(
-                                    text = strings.checkingUpdatesLabel,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            } else if (updateState.downloading) {
-                                Text(
-                                    text = "${strings.downloadingUpdatesLabel} 0%",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                    }
-                }
-
-                updateState.statusMessage?.let { msg ->
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = ShieldGreenDark.copy(alpha = 0.12f),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            text = msg,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = ShieldGreenDark,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
-                        )
-                    }
-                }
-
-                updateState.errorMessage?.let { err ->
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            text = err,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onErrorContainer,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
-                        )
-                    }
-                }
-
-                if (updateState.errorMessage != null && hasDownloadUrl && !updateState.downloading) {
-                    OutlinedButton(
-                        onClick = onOpenInBrowser,
-                        shape = RoundedCornerShape(999.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("github_update_browser_button")
-                    ) {
-                        Text(strings.openInBrowserLabel)
-                    }
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    TextButton(
-                        onClick = onLater,
-                        modifier = Modifier.testTag("github_update_later_button")
-                    ) {
-                        Text(strings.laterButton)
-                    }
-                    Spacer(Modifier.width(8.dp))
-                    when {
-                        hasReadyApk -> Button(
-                            onClick = onInstallReady,
-                            enabled = !updateState.downloading,
-                            shape = RoundedCornerShape(999.dp),
-                            modifier = Modifier.testTag("update_install_ready_button")
-                        ) {
-                            Text(strings.updateInstallReadyButton)
-                        }
-                        release != null -> Button(
-                            onClick = onUpdate,
-                            enabled = hasDownloadUrl && !updateState.downloading && !updateState.checking,
-                            shape = RoundedCornerShape(999.dp),
-                            modifier = Modifier.testTag("github_update_now_button")
-                        ) {
-                            Text(strings.updateNowButton)
-                        }
-                        !updateState.checking -> Button(
-                            onClick = onRetryCheck,
-                            shape = RoundedCornerShape(999.dp),
-                            modifier = Modifier.testTag("github_update_retry_button")
-                        ) {
-                            Text(strings.retryLabel)
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
 

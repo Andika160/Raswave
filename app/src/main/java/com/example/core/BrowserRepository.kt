@@ -1,16 +1,25 @@
 package com.example.core
 
 import android.content.Context
+import androidx.room.withTransaction
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
 import okhttp3.Request
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 
 class BrowserRepository(
     private val context: Context,
     private val db: BrowserDatabase
 ) {
+    companion object {
+        const val MAX_HISTORY_ROWS = 2_000
+        private const val HISTORY_PRUNE_INTERVAL = 25
+    }
+
+    private val historyInsertCounter = AtomicInteger(0)
+
     private val httpClient = SharedHttpPool.client(
         connectTimeoutSecs = 10L,
         readTimeoutSecs = 15L
@@ -104,7 +113,7 @@ class BrowserRepository(
     }
 
     suspend fun ensureDefaultSubscriptions() = withContext(Dispatchers.IO) {
-        val existing = db.kvSettingDao().getAll().any { it.key == "subs_seeded" }
+        val existing = db.kvSettingDao().get("subs_seeded") != null
         if (!existing) {
             db.filterDao().insertSubscription(
                 FilterSubscriptionEntity(
@@ -140,6 +149,14 @@ class BrowserRepository(
     suspend fun recordHistory(title: String, url: String) {
         if (url.isBlank() || url.startsWith("about:")) return
         db.historyDao().insert(HistoryEntity(title = title.ifBlank { url }, url = url))
+        if (historyInsertCounter.incrementAndGet() >= HISTORY_PRUNE_INTERVAL) {
+            historyInsertCounter.set(0)
+            db.historyDao().pruneToLatest(MAX_HISTORY_ROWS)
+        }
+    }
+
+    suspend fun pruneHistory(maxRows: Int = MAX_HISTORY_ROWS) = withContext(Dispatchers.IO) {
+        db.historyDao().pruneToLatest(maxRows.coerceAtLeast(100))
     }
 
     suspend fun searchHistory(query: String): List<HistoryEntity> =
@@ -181,22 +198,23 @@ class BrowserRepository(
 
     suspend fun saveTabs(tabs: List<TabItem>, activeTabId: Long) = withContext(Dispatchers.IO) {
         val normalTabs = tabs.filter { !it.isPrivate }
-        db.savedTabDao().clearAll()
-        if (normalTabs.isNotEmpty()) {
-            db.savedTabDao().insertAll(
-                normalTabs.map {
-                    SavedTabEntity(
-                        id = it.id,
-                        url = it.url,
-                        title = it.title,
-                        isPinned = it.isPinned,
-                        groupName = it.groupName,
-                        desktopMode = it.desktopMode,
-                        lastActiveAt = it.lastActiveAt,
-                        isActive = it.id == activeTabId
-                    )
-                }
+        val entities = normalTabs.map {
+            SavedTabEntity(
+                id = it.id,
+                url = it.url,
+                title = it.title,
+                isPinned = it.isPinned,
+                groupName = it.groupName,
+                desktopMode = it.desktopMode,
+                lastActiveAt = it.lastActiveAt,
+                isActive = it.id == activeTabId
             )
+        }
+        db.withTransaction {
+            db.savedTabDao().clearAll()
+            if (entities.isNotEmpty()) {
+                db.savedTabDao().insertAll(entities)
+            }
         }
     }
 
@@ -273,7 +291,9 @@ class BrowserRepository(
             customDownloadFolderLabel = map["customDownloadFolderLabel"] ?: "",
             preferredDownloadStoragePath = map["preferredDownloadStoragePath"] ?: "",
             webDarkModeEnabled = map["webDarkModeEnabled"]?.toBooleanStrictOrNull() ?: false,
-            betaUpdatesEnabled = map["betaUpdatesEnabled"]?.toBooleanStrictOrNull() ?: false
+            betaUpdatesEnabled = map["betaUpdatesEnabled"]?.toBooleanStrictOrNull() ?: false,
+            readerTheme = runCatching { ReaderTheme.valueOf(map["readerTheme"] ?: "DARK") }.getOrDefault(ReaderTheme.DARK),
+            readerFontSizeSp = map["readerFontSizeSp"]?.toIntOrNull()?.coerceIn(14, 28) ?: 18
         )
     }
 
@@ -323,7 +343,9 @@ class BrowserRepository(
             "customDownloadFolderLabel" to s.customDownloadFolderLabel,
             "preferredDownloadStoragePath" to s.preferredDownloadStoragePath,
             "webDarkModeEnabled" to s.webDarkModeEnabled.toString(),
-            "betaUpdatesEnabled" to s.betaUpdatesEnabled.toString()
+            "betaUpdatesEnabled" to s.betaUpdatesEnabled.toString(),
+            "readerTheme" to s.readerTheme.name,
+            "readerFontSizeSp" to s.readerFontSizeSp.coerceIn(14, 28).toString()
         ).map { KvSettingEntity(it.first, it.second) }
         db.kvSettingDao().putAll(pairs)
     }
@@ -332,7 +354,7 @@ class BrowserRepository(
         val cleanVersion = versionName.trim().removePrefix("v").removePrefix("V")
         if (cleanVersion.isBlank()) return@withContext null
         val key = "release_channel_v_$cleanVersion"
-        val raw = db.kvSettingDao().getAll().firstOrNull { it.key == key }?.value
+        val raw = db.kvSettingDao().get(key)
         ReleaseChannel.fromStorageKey(raw)
     }
 
@@ -340,6 +362,14 @@ class BrowserRepository(
         val cleanVersion = versionName.trim().removePrefix("v").removePrefix("V")
         if (cleanVersion.isBlank()) return@withContext
         db.kvSettingDao().put(KvSettingEntity("release_channel_v_$cleanVersion", channel.storageKey))
+    }
+
+    suspend fun loadLastUpdateCheckEpochSecs(): Long = withContext(Dispatchers.IO) {
+        db.kvSettingDao().get("last_update_check_epoch_secs")?.toLongOrNull() ?: 0L
+    }
+
+    suspend fun saveLastUpdateCheckEpochSecs(epochSecs: Long) = withContext(Dispatchers.IO) {
+        db.kvSettingDao().put(KvSettingEntity("last_update_check_epoch_secs", epochSecs.toString()))
     }
 
     suspend fun loadStats(): PrivacyStatsSnapshot = withContext(Dispatchers.IO) {

@@ -37,8 +37,8 @@ pub use dns_policy::{
     build_doh_failover_chain, unified_dns_cache_key, validate_doh_endpoint, DohEndpointValidity,
 };
 pub use download::{
-    build_mime_candidates, format_bytes, guess_file_name, is_apk_file, resolve_mime_for_file_name,
-    sha256_hex,
+    build_mime_candidates, estimate_eta_seconds, format_bytes, format_eta_seconds, guess_file_name,
+    is_apk_file, resolve_mime_for_file_name, sha256_hex, update_ema_speed_bps,
 };
 pub use error::{EngineError, EngineResult, ErrorTelemetry};
 pub use extension::{

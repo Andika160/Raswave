@@ -6,6 +6,12 @@ enum class ThemeMode(val label: String) {
     LIGHT("Light")
 }
 
+enum class ReaderTheme(val code: String) {
+    LIGHT("LIGHT"),
+    SEPIA("SEPIA"),
+    DARK("DARK")
+}
+
 enum class ProtectionLevel(val label: String, val subtitle: String) {
     STANDARD("Standard", "Blocks ads, trackers, miners, and malicious domains with high site compatibility."),
     STRICT("Strict", "Adds third-party script/pixel blocking, strict HTTPS-first, and stronger fingerprinting mitigation."),
@@ -175,7 +181,9 @@ data class BrowserSettings(
     val customDownloadFolderLabel: String = "",
     val preferredDownloadStoragePath: String = "",
     val webDarkModeEnabled: Boolean = false,
-    val betaUpdatesEnabled: Boolean = false
+    val betaUpdatesEnabled: Boolean = false,
+    val readerTheme: ReaderTheme = ReaderTheme.DARK,
+    val readerFontSizeSp: Int = 18
 )
 
 data class DownloadStorageOption(
@@ -190,7 +198,10 @@ data class PendingDownloadPrompt(
     val suggestedFileName: String,
     val contentDisposition: String?,
     val mimeType: String?,
-    val contentLengthBytes: Long
+    val contentLengthBytes: Long,
+    val userAgent: String? = null,
+    val referer: String? = null,
+    val isPrivate: Boolean = false
 )
 
 data class PrivacyStatsSnapshot(

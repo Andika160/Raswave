@@ -82,7 +82,7 @@ class DohResolver(
                 settings.dohProvider.endpoint
             }
 
-            if (endpoint.isBlank() || !endpoint.startsWith("https://")) {
+            if (!isValidPublicHttpsDohEndpoint(endpoint)) {
                 return@withContext DnsCheckResult(
                     host = clean,
                     blocked = false,
@@ -90,7 +90,7 @@ class DohResolver(
                     fromCache = false,
                     providerName = settings.dohProvider.label,
                     latencyMs = 0L,
-                    statusNote = "Invalid HTTPS DoH endpoint"
+                    statusNote = "Invalid or private DoH endpoint (must be public HTTPS)"
                 )
             }
 
@@ -144,6 +144,9 @@ class DohResolver(
                     if (rustAnswer != null) {
                         ip = rustAnswer.ip
                         ttlSec = rustAnswer.ttlSecs
+                        if (ip.isBlank() && !rustAnswer.blocked) {
+                            status = runCatching { JSONObject(body).optInt("Status", 0) }.getOrDefault(0)
+                        }
                     } else {
                         val json = JSONObject(body)
                         status = json.optInt("Status", 0)
@@ -219,4 +222,30 @@ class DohResolver(
                 )
             }
         }
+
+    companion object {
+        fun isValidPublicHttpsDohEndpoint(rawEndpoint: String): Boolean {
+            val trimmed = rawEndpoint.trim()
+            if (!trimmed.startsWith("https://", ignoreCase = true)) return false
+            val host = UrlSanitizer.extractHost(trimmed)
+                .removePrefix("[")
+                .removeSuffix("]")
+                .lowercase()
+            if (host.isBlank()) return false
+            if (host == "localhost" || host.endsWith(".local") || host == "0.0.0.0") return false
+            if (host == "::1" || host == "::" || host.startsWith("fc") || host.startsWith("fd") || host.startsWith("fe80:")) {
+                return false
+            }
+            val octets = host.split('.')
+            if (octets.size == 4 && octets.all { it.toIntOrNull() in 0..255 }) {
+                val a = octets[0].toInt()
+                val b = octets[1].toInt()
+                if (a == 10 || a == 127 || a == 0) return false
+                if (a == 169 && b == 254) return false
+                if (a == 192 && b == 168) return false
+                if (a == 172 && b in 16..31) return false
+            }
+            return true
+        }
+    }
 }

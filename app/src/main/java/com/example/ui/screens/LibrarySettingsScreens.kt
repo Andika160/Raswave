@@ -33,11 +33,8 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.Close
@@ -63,6 +60,7 @@ import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
@@ -82,14 +80,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
-import com.example.BuildConfig
 import com.example.core.AppDownloadManager
 import com.example.core.AppLanguage
 import com.example.core.BookmarkEntity
@@ -259,7 +255,9 @@ fun HistoryScreen(
     onDeleteItem: (Long) -> Unit,
     onClearAll: () -> Unit
 ) {
+    val strings = LocalAppStrings.current
     var query by remember { mutableStateOf("") }
+    var showClearHistoryConfirm by remember { mutableStateOf(false) }
     val filtered = remember(history, query) {
         if (query.isBlank()) history else history.filter {
             it.title.contains(query, true) || it.url.contains(query, true)
@@ -268,13 +266,20 @@ fun HistoryScreen(
 
     Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         TopScreenHeader(
-            title = "History",
-            subtitle = "Private sessions are never recorded",
+            title = strings.history,
+            subtitle = strings.historySubtitle,
             onBack = onBack,
             trailing = {
                 if (history.isNotEmpty()) {
-                    IconButton(onClick = onClearAll, modifier = Modifier.testTag("clear_history_button")) {
-                        Icon(Icons.Default.DeleteSweep, contentDescription = "Clear history", tint = MaterialTheme.colorScheme.primary)
+                    IconButton(
+                        onClick = { showClearHistoryConfirm = true },
+                        modifier = Modifier.testTag("clear_history_button")
+                    ) {
+                        Icon(
+                            Icons.Default.DeleteSweep,
+                            contentDescription = strings.clearHistoryDesc,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
                     }
                 }
             }
@@ -283,7 +288,7 @@ fun HistoryScreen(
         OutlinedTextField(
             value = query,
             onValueChange = { query = it },
-            placeholder = { Text("Search History") },
+            placeholder = { Text(strings.searchHistoryHint) },
             singleLine = true,
             shape = RoundedCornerShape(14.dp),
             modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 8.dp)
@@ -292,8 +297,8 @@ fun HistoryScreen(
         if (filtered.isEmpty()) {
             EmptyStatePanel(
                 icon = Icons.Default.History,
-                title = "No history",
-                message = "Websites you visit outside Private mode appear here."
+                title = strings.noHistoryTitle,
+                message = strings.noHistoryMessage
             )
         } else {
             LazyColumn(
@@ -317,7 +322,7 @@ fun HistoryScreen(
                                     Text("${UrlSanitizer.extractHost(item.url)} · ${formatTimeShort(item.visitedAt)}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
                                 }
                                 IconButton(onClick = { onDeleteItem(item.id) }) {
-                                    Icon(Icons.Default.Close, contentDescription = "Remove entry", modifier = Modifier.size(18.dp))
+                                    Icon(Icons.Default.Close, contentDescription = strings.removeEntryDesc, modifier = Modifier.size(18.dp))
                                 }
                             }
                             if (idx < filtered.lastIndex) GroupedSeparator(startPadding = 58.dp)
@@ -327,11 +332,51 @@ fun HistoryScreen(
             }
         }
     }
+
+    if (showClearHistoryConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearHistoryConfirm = false },
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.DeleteSweep,
+                    contentDescription = null,
+                    tint = ThreatRedDark
+                )
+            },
+            title = { Text(strings.confirmClearHistoryTitle) },
+            text = { Text(strings.confirmClearHistoryMessage) },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showClearHistoryConfirm = false
+                        onClearAll()
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = ThreatRedDark,
+                        contentColor = Color.White
+                    ),
+                    modifier = Modifier.testTag("confirm_clear_history_button")
+                ) {
+                    Text(strings.agreeLabel)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showClearHistoryConfirm = false },
+                    modifier = Modifier.testTag("cancel_clear_history_button")
+                ) {
+                    Text(strings.cancel)
+                }
+            }
+        )
+    }
 }
 
 @Composable
 fun DownloadsScreen(
     downloads: List<DownloadEntity>,
+    downloadMetrics: Map<Long, com.example.core.DownloadTransferMetrics> = emptyMap(),
+    appLanguage: com.example.core.AppLanguage = com.example.core.AppLanguage.ENGLISH,
     onBack: () -> Unit,
     onPause: (DownloadEntity) -> Unit,
     onResume: (DownloadEntity) -> Unit,
@@ -342,26 +387,66 @@ fun DownloadsScreen(
     onOpenFile: (DownloadEntity) -> Unit
 ) {
     val strings = LocalAppStrings.current
+    val isIndonesian = appLanguage == com.example.core.AppLanguage.INDONESIAN
+    var selectedCategory by remember { mutableStateOf(AppDownloadManager.Companion.DownloadCategory.ALL) }
+    val filteredDownloads = remember(downloads, selectedCategory) {
+        if (selectedCategory == AppDownloadManager.Companion.DownloadCategory.ALL) {
+            downloads
+        } else {
+            downloads.filter { AppDownloadManager.categorizeFile(it.fileName, it.mimeType) == selectedCategory }
+        }
+    }
 
     Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         TopScreenHeader(
             title = strings.downloads,
-            subtitle = "Pause/resume & SHA-256 verification",
+            subtitle = strings.downloadsSubtitle,
             onBack = onBack,
             trailing = {
                 if (downloads.isNotEmpty()) {
                     IconButton(onClick = onClearFinished) {
-                        Icon(Icons.Default.DeleteSweep, contentDescription = "Clear finished", tint = MaterialTheme.colorScheme.primary)
+                        Icon(Icons.Default.DeleteSweep, contentDescription = strings.clearFinishedDesc, tint = MaterialTheme.colorScheme.primary)
                     }
                 }
             }
         )
 
+        if (downloads.isNotEmpty()) {
+            LazyRow(
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(AppDownloadManager.Companion.DownloadCategory.entries) { cat ->
+                    val label = when (cat) {
+                        AppDownloadManager.Companion.DownloadCategory.ALL -> strings.downloadCatAll
+                        AppDownloadManager.Companion.DownloadCategory.APPS -> strings.downloadCatApps
+                        AppDownloadManager.Companion.DownloadCategory.DOCUMENTS -> strings.downloadCatDocuments
+                        AppDownloadManager.Companion.DownloadCategory.MEDIA -> strings.downloadCatMedia
+                        AppDownloadManager.Companion.DownloadCategory.ARCHIVES -> strings.downloadCatArchives
+                        AppDownloadManager.Companion.DownloadCategory.OTHER -> strings.downloadCatOther
+                    }
+                    FilterChip(
+                        selected = selectedCategory == cat,
+                        onClick = { selectedCategory = cat },
+                        label = { Text(label) },
+                        modifier = Modifier.testTag("download_filter_${cat.name.lowercase()}")
+                    )
+                }
+            }
+        }
+
         if (downloads.isEmpty()) {
             EmptyStatePanel(
                 icon = Icons.Default.Download,
-                title = "No downloads",
-                message = "Files downloaded while browsing appear here."
+                title = strings.noDownloadsTitle,
+                message = strings.noDownloadsMessage
+            )
+        } else if (filteredDownloads.isEmpty()) {
+            EmptyStatePanel(
+                icon = Icons.Default.Download,
+                title = strings.noDownloadsInCategory,
+                message = strings.downloadCatAll
             )
         } else {
             LazyColumn(
@@ -369,8 +454,12 @@ fun DownloadsScreen(
                 contentPadding = PaddingValues(18.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                items(downloads, key = { it.id }) { dl ->
+                items(filteredDownloads, key = { it.id }) { dl ->
                     val isApk = dl.fileName.endsWith(".apk", ignoreCase = true)
+                    val liveMetric = if (dl.status == "DOWNLOADING") downloadMetrics[dl.id] else null
+                    val speedEtaLabel = liveMetric?.let {
+                        AppDownloadManager.formatSpeedAndEta(it, isIndonesian)
+                    }.orEmpty()
                     InsetGroupedSection {
                         Column(
                             modifier = Modifier
@@ -386,10 +475,18 @@ fun DownloadsScreen(
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(dl.fileName, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                     Text(
-                                        "${formatBytes(dl.downloadedBytes)} / ${if (dl.totalBytes > 0) formatBytes(dl.totalBytes) else "Unknown"}",
+                                        "${formatBytes(dl.downloadedBytes)} / ${if (dl.totalBytes > 0) formatBytes(dl.totalBytes) else strings.unknownSizeLabel}",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
+                                    if (speedEtaLabel.isNotBlank()) {
+                                        Text(
+                                            text = speedEtaLabel,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.testTag("download_speed_eta_${dl.id}")
+                                        )
+                                    }
                                 }
                                 StatusPill(
                                     text = dl.status,
@@ -412,8 +509,9 @@ fun DownloadsScreen(
                             if (dl.sha256.isNotBlank()) {
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                     Icon(Icons.Default.VerifiedUser, contentDescription = null, tint = ShieldGreenDark, modifier = Modifier.size(14.dp))
+                                    val shaPreview = if (dl.sha256.length > 16) "${dl.sha256.take(16)}..." else dl.sha256
                                     Text(
-                                        "SHA-256: ${dl.sha256}...",
+                                        "SHA-256: $shaPreview",
                                         style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
                                         color = ShieldGreenDark
                                     )
@@ -428,11 +526,11 @@ fun DownloadsScreen(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 if (dl.status == "DOWNLOADING") {
-                                    IconButton(onClick = { onPause(dl) }) { Icon(Icons.Default.Pause, contentDescription = "Pause") }
-                                    IconButton(onClick = { onCancel(dl) }) { Icon(Icons.Default.Close, contentDescription = "Cancel") }
+                                    IconButton(onClick = { onPause(dl) }) { Icon(Icons.Default.Pause, contentDescription = strings.pauseDesc) }
+                                    IconButton(onClick = { onCancel(dl) }) { Icon(Icons.Default.Close, contentDescription = strings.cancelDesc) }
                                 } else if (dl.status == "PAUSED") {
-                                    IconButton(onClick = { onResume(dl) }) { Icon(Icons.Default.PlayArrow, contentDescription = "Resume") }
-                                    IconButton(onClick = { onCancel(dl) }) { Icon(Icons.Default.Close, contentDescription = "Cancel") }
+                                    IconButton(onClick = { onResume(dl) }) { Icon(Icons.Default.PlayArrow, contentDescription = strings.resumeDesc) }
+                                    IconButton(onClick = { onCancel(dl) }) { Icon(Icons.Default.Close, contentDescription = strings.cancelDesc) }
                                 } else if (dl.status == "COMPLETED") {
                                     FilledTonalButton(
                                         onClick = { if (isApk) onInstallApk(dl) else onOpenFile(dl) },
@@ -451,7 +549,7 @@ fun DownloadsScreen(
                                     }
                                 }
                                 Spacer(Modifier.weight(1f))
-                                IconButton(onClick = { onDelete(dl) }) { Icon(Icons.Default.Delete, contentDescription = "Delete download") }
+                                IconButton(onClick = { onDelete(dl) }) { Icon(Icons.Default.Delete, contentDescription = strings.deleteDownloadDesc) }
                             }
                         }
                     }
@@ -490,6 +588,7 @@ fun SettingsScreen(
 ) {
     val strings = LocalAppStrings.current
     var category by remember { mutableStateOf(SettingsCategory.ROOT) }
+    var showClearAllConfirm by remember { mutableStateOf(false) }
     val s = state.settings
     var customDoh by remember(s.customDohEndpoint) { mutableStateOf(s.customDohEndpoint) }
     var customHome by remember(s.customHomepage) { mutableStateOf(s.customHomepage) }
@@ -547,7 +646,7 @@ fun SettingsScreen(
                 label = "settings_category_transition"
             ) { currentCategory ->
             LazyColumn(
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier.fillMaxSize().testTag("settings_list"),
                 contentPadding = PaddingValues(horizontal = 18.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(22.dp)
             ) {
@@ -621,7 +720,7 @@ fun SettingsScreen(
                                     modifier = Modifier.padding(horizontal = 6.dp)
                                 )
                                 OutlinedButton(
-                                    onClick = onClearAllData,
+                                    onClick = { showClearAllConfirm = true },
                                     shape = RoundedCornerShape(14.dp),
                                     modifier = Modifier.fillMaxWidth().testTag("clear_all_data_button")
                                 ) {
@@ -899,265 +998,42 @@ fun SettingsScreen(
             }
         }
     }
-}
 
-private data class ThirdPartyLicenseItem(
-    val id: String,
-    val name: String,
-    val license: String,
-    val author: String,
-    val details: String
-)
-
-private val RaswaveThirdPartyLicenses = listOf(
-    ThirdPartyLicenseItem(
-        id = "compose_m3",
-        name = "Jetpack Compose, Material 3 & Icons",
-        license = "Apache-2.0",
-        author = "Google LLC / The Android Open Source Project",
-        details = "Used for UI rendering, Material Design 3 theming, animation, and Material Symbols vector icons (androidx.compose.*).\n\nLicensed under the Apache License, Version 2.0."
-    ),
-    ThirdPartyLicenseItem(
-        id = "androidx_room",
-        name = "AndroidX Core, Activity, Lifecycle & Room",
-        license = "Apache-2.0",
-        author = "The Android Open Source Project",
-        details = "Used for edge-to-edge WindowInsets, ViewModel lifecycle state, and local SQLite persistence via Room (androidx.core, activity-compose, lifecycle, room-runtime, room-ktx).\n\nLicensed under the Apache License, Version 2.0."
-    ),
-    ThirdPartyLicenseItem(
-        id = "kotlin_coroutines",
-        name = "Kotlin Stdlib & Kotlinx Coroutines",
-        license = "Apache-2.0",
-        author = "JetBrains s.r.o. and Kotlin contributors",
-        details = "Used for structured concurrency, StateFlow reactivity, and background I/O (org.jetbrains.kotlinx:kotlinx-coroutines-android).\n\nLicensed under the Apache License, Version 2.0."
-    ),
-    ThirdPartyLicenseItem(
-        id = "okhttp",
-        name = "OkHttp",
-        license = "Apache-2.0",
-        author = "Square, Inc.",
-        details = "Used via SharedHttpPool for DNS-over-HTTPS resolution, encrypted web tunneling, downloads, GitHub release checks, search hints, and webpage translation requests.\n\nCopyright Square, Inc. Licensed under the Apache License, Version 2.0."
-    ),
-    ThirdPartyLicenseItem(
-        id = "rust_crates",
-        name = "Rust Core Crates (jni, url, idna, once_cell)",
-        license = "MIT OR Apache-2.0",
-        author = "Rust Ecosystem Contributors",
-        details = "Compiled inside rust_core/ (rustlight_core):\n• jni (v0.21) — Rust/JNI bindings\n• url (v2.5) & idna — WHATWG URL & Punycode parsing\n• once_cell (v1.19) — Thread-safe lazy singletons\n\nDual-licensed under MIT OR Apache-2.0."
-    ),
-    ThirdPartyLicenseItem(
-        id = "easylist",
-        name = "EasyList & EasyPrivacy Filter Format",
-        license = "GPLv3 / CC BY-SA 3.0",
-        author = "The EasyList Authors",
-        details = "AdBlock & anti-tracker filter syntax compatibility and optional filter subscriptions.\n\nEasyList/EasyPrivacy lists are dual-licensed under GNU GPLv3 and Creative Commons Attribution-ShareAlike 3.0 Unported."
-    ),
-    ThirdPartyLicenseItem(
-        id = "external_endpoints",
-        name = "External DNS & Translation Endpoints",
-        license = "Service Terms",
-        author = "Cloudflare, Quad9, AdGuard, Google",
-        details = "Network services contacted only when enabled or triggered by the user:\n• DoH Providers: Cloudflare, Quad9, AdGuard DNS, Google Public DNS\n• Webpage Translation: Google Translate web API (translate.googleapis.com) when user taps Translate"
-    ),
-    ThirdPartyLicenseItem(
-        id = "test_libs",
-        name = "Dev/Test Tools (JUnit 4 & Robolectric)",
-        license = "EPL-1.0 / MIT",
-        author = "JUnit Team & Robolectric Contributors",
-        details = "Used exclusively in local JVM unit tests (not packaged into release APKs):\n• JUnit 4 (Eclipse Public License 1.0)\n• Robolectric (MIT License)"
-    )
-)
-
-@Composable
-fun AboutScreen(
-    state: BrowserUiState,
-    onBack: () -> Unit,
-    onOpenUpdates: () -> Unit
-) {
-    val strings = LocalAppStrings.current
-    var selectedLicense by remember { mutableStateOf<ThirdPartyLicenseItem?>(null) }
-
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background),
-        contentAlignment = Alignment.TopCenter
-    ) {
-        Column(modifier = Modifier.fillMaxSize().widthIn(max = 700.dp)) {
-            val displayVersion = com.example.core.AppUpdater.formatVersionWithChannel(
-                BuildConfig.VERSION_NAME,
-                state.installedReleaseChannel
-            )
-            TopScreenHeader(
-                title = strings.aboutRaswave,
-                subtitle = "Version $displayVersion (Build ${BuildConfig.VERSION_CODE})",
-                onBack = onBack
-            )
-
-            LazyColumn(
-                modifier = Modifier.weight(1f),
-                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(22.dp)
-            ) {
-                item {
-                    InsetGroupedSection(header = strings.appUpdatesTitle) {
-                        AboutRow(strings.currentVersionLabel, "v$displayVersion (code ${BuildConfig.VERSION_CODE})")
-                        GroupedSeparator()
-                        AboutRow("Package ID", BuildConfig.APPLICATION_ID)
-                        GroupedSeparator()
-                        GroupedNavRow(
-                            title = strings.checkForUpdates,
-                            icon = Icons.Default.SystemUpdate,
-                            iconTint = MaterialTheme.colorScheme.primary,
-                            onClick = onOpenUpdates
-                        )
-                    }
-                }
-
-                item {
-                    InsetGroupedSection(header = "Architecture Transparency") {
-                        AboutRow("Rendering Engine", "Android System WebView")
-                        GroupedSeparator()
-                        AboutRow("Core Logic Engine", NativeBridge.engineStatusLabel)
-                        GroupedSeparator()
-                        AboutRow("Native Rust .so Loaded", if (NativeBridge.isRustNativeLoaded) "Yes (ARM64 JNI)" else "Kotlin fallback (build rust_core with cargo-ndk)")
-                        GroupedSeparator()
-                        AboutRow("Cold Start", "${state.coldStartMs} ms")
-                        state.nativeHealthSummary?.let { h ->
-                            GroupedSeparator()
-                            AboutRow("Engine Health", "${h.status} (${h.rendererCrashes} crashes, ${h.oomWarnings} OOM)")
-                        }
-                        state.securityAuditSummary?.let { s ->
-                            GroupedSeparator()
-                            AboutRow("Security Posture", "${s.posture} (${s.totalEvents} events)")
-                        }
-                        GroupedSeparator()
-                        AboutRow("Local Database", "Room SQLite (device-only)")
-                        GroupedSeparator()
-                        AboutRow("Active Filter Rules", "${state.stats.loadedRuleCount} rules")
-                    }
-                }
-
-                item {
-                    InsetGroupedSection(header = "Rust Core Crate") {
-                        Text(
-                            text = "Includes the size-optimized rust_core/ crate (adblock, tracker, dns, translator, memory, jni_bridge) configured with opt-level=\"z\", LTO, and panic=\"abort\". Compile locally with cargo-ndk per RUST_BUILD.md.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(16.dp)
-                        )
-                    }
-                }
-
-                item {
-                    InsetGroupedSection(
-                        header = strings.openSourceLicensesTitle,
-                        footer = strings.tapLicenseHint
-                    ) {
-                        AboutRow("Raswave Core", "MIT OR Apache-2.0")
-                        RaswaveThirdPartyLicenses.forEach { item ->
-                            GroupedSeparator()
-                            AboutLicenseRow(
-                                name = item.name,
-                                license = item.license,
-                                testTag = "license_row_${item.id}",
-                                onClick = { selectedLicense = item }
-                            )
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    selectedLicense?.let { lic ->
+    if (showClearAllConfirm) {
         AlertDialog(
-            onDismissRequest = { selectedLicense = null },
-            title = { Text(lic.name) },
-            text = {
-                Column(
-                    modifier = Modifier.verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+            onDismissRequest = { showClearAllConfirm = false },
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.DeleteSweep,
+                    contentDescription = null,
+                    tint = ThreatRedDark
+                )
+            },
+            title = { Text(strings.confirmClearAllDataTitle) },
+            text = { Text(strings.confirmClearAllDataMessage) },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showClearAllConfirm = false
+                        onClearAllData()
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = ThreatRedDark,
+                        contentColor = Color.White
+                    ),
+                    modifier = Modifier.testTag("confirm_clear_all_data_button")
                 ) {
-                    Text(
-                        text = "${lic.license} · ${lic.author}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                    Text(
-                        text = lic.details,
-                        style = MaterialTheme.typography.bodySmall.copy(lineHeight = 19.sp),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    Text(strings.agreeLabel)
                 }
             },
-            confirmButton = {
-                TextButton(onClick = { selectedLicense = null }) {
-                    Text("OK")
+            dismissButton = {
+                TextButton(
+                    onClick = { showClearAllConfirm = false },
+                    modifier = Modifier.testTag("cancel_clear_all_data_button")
+                ) {
+                    Text(strings.cancel)
                 }
             }
-        )
-    }
-}
-
-@Composable
-private fun AboutLicenseRow(
-    name: String,
-    license: String,
-    testTag: String,
-    onClick: () -> Unit
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 12.dp)
-            .testTag(testTag),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(
-            text = name,
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurface,
-            modifier = Modifier.weight(1f)
-        )
-        Text(
-            text = license,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            textAlign = TextAlign.End
-        )
-        Icon(
-            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.size(18.dp)
-        )
-    }
-}
-
-@Composable
-private fun AboutRow(label: String, value: String) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-        verticalAlignment = Alignment.Top
-    ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurface,
-            modifier = Modifier.weight(0.85f)
-        )
-        Text(
-            text = value,
-            style = MaterialTheme.typography.bodySmall.copy(lineHeight = 18.sp),
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            textAlign = TextAlign.End,
-            modifier = Modifier.weight(1.15f)
         )
     }
 }

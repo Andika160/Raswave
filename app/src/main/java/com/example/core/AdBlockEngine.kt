@@ -1,21 +1,27 @@
 package com.example.core
 
+import java.util.ArrayDeque
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.CopyOnWriteArrayList
 
 /**
  * Thread-safe, low-memory EasyList / EasyPrivacy filter engine.
- * Performs O(label-count) domain suffix lookups before checking compact URL patterns.
+ * Performs O(label-count) domain suffix lookups followed by an O(url-length)
+ * Aho-Corasick pattern scan with zero locking on the hot request path.
  * Mirrors rust_core/src/adblock.rs and delegates to NativeBridge when librustlight_core.so is loaded.
  */
 class AdBlockEngine {
 
+    private val writeLock = Any()
     private val domainRules = ConcurrentHashMap<String, FilterCategory>()
-    private val urlPatterns = CopyOnWriteArrayList<Pair<String, FilterCategory>>()
     private val exceptionDomains = ConcurrentHashMap.newKeySet<String>()
     private val whitelistedHosts = ConcurrentHashMap.newKeySet<String>()
     private val customDomainRules = ConcurrentHashMap<String, FilterCategory>()
-    private val customUrlPatterns = CopyOnWriteArrayList<Pair<String, FilterCategory>>()
+
+    @Volatile
+    private var basePatternMatcher: PatternMatcher = PatternMatcher.EMPTY
+
+    @Volatile
+    private var customPatternMatcher: PatternMatcher = PatternMatcher.EMPTY
 
     @Volatile
     var loadedRuleCount: Int = 0
@@ -25,56 +31,73 @@ class AdBlockEngine {
     private var hasCustomRules: Boolean = false
 
     fun clearAllAndReload(baseRules: String, customRules: List<String>) {
-        domainRules.clear()
-        urlPatterns.clear()
-        exceptionDomains.clear()
-        customDomainRules.clear()
-        customUrlPatterns.clear()
-        hasCustomRules = customRules.any { it.isNotBlank() }
+        synchronized(writeLock) {
+            domainRules.clear()
+            exceptionDomains.clear()
+            customDomainRules.clear()
+            basePatternMatcher = PatternMatcher.EMPTY
+            customPatternMatcher = PatternMatcher.EMPTY
+            hasCustomRules = customRules.any { it.isNotBlank() }
 
-        if (NativeBridge.isRustNativeLoaded) {
-            val rulesPayload = if (!hasCustomRules) {
-                baseRules
-            } else {
-                buildString(baseRules.length + 256) {
-                    append(baseRules)
-                    append('\n')
-                    customRules.forEach { if (it.isNotBlank()) append(it).append('\n') }
+            if (NativeBridge.isRustNativeLoaded) {
+                val rulesPayload = if (!hasCustomRules) {
+                    baseRules
+                } else {
+                    buildString(baseRules.length + 256) {
+                        append(baseRules)
+                        append('\n')
+                        customRules.forEach { if (it.isNotBlank()) append(it).append('\n') }
+                    }
+                }
+                val nativeCount = NativeBridge.loadRules(rulesPayload)
+                if (nativeCount > 0) {
+                    loadedRuleCount = nativeCount
+                    return
                 }
             }
-            val nativeCount = NativeBridge.loadRules(rulesPayload)
-            if (nativeCount > 0) {
-                loadedRuleCount = nativeCount
-                return
-            }
-        }
 
-        var count = parseRules(baseRules, isCustom = false)
-        customRules.forEach { rule ->
-            count += parseRules(rule, isCustom = true)
+            val basePatterns = mutableListOf<Pair<String, FilterCategory>>()
+            val customPatterns = mutableListOf<Pair<String, FilterCategory>>()
+            var count = parseRules(baseRules, isCustom = false, outPatterns = basePatterns)
+            customRules.forEach { rule ->
+                count += parseRules(rule, isCustom = true, outPatterns = customPatterns)
+            }
+            basePatternMatcher = PatternMatcher.build(basePatterns)
+            customPatternMatcher = PatternMatcher.build(customPatterns)
+            loadedRuleCount = count
         }
-        loadedRuleCount = count
     }
 
     fun addCustomRules(rules: List<String>): Int {
-        customDomainRules.clear()
-        customUrlPatterns.clear()
-        hasCustomRules = rules.any { it.isNotBlank() }
-        if (NativeBridge.isRustNativeLoaded) {
-            val addedNative = NativeBridge.replaceCustomRules(rules.joinToString("\n"))
-            if (addedNative >= 0) {
-                return addedNative
+        synchronized(writeLock) {
+            customDomainRules.clear()
+            customPatternMatcher = PatternMatcher.EMPTY
+            hasCustomRules = rules.any { it.isNotBlank() }
+            if (NativeBridge.isRustNativeLoaded) {
+                val addedNative = NativeBridge.replaceCustomRules(rules.joinToString("\n"))
+                if (addedNative >= 0) {
+                    return addedNative
+                }
             }
+            val customPatterns = mutableListOf<Pair<String, FilterCategory>>()
+            var added = 0
+            rules.forEach { line ->
+                added += parseRules(line, isCustom = true, outPatterns = customPatterns)
+            }
+            customPatternMatcher = PatternMatcher.build(customPatterns)
+            loadedRuleCount = domainRules.size +
+                basePatternMatcher.size +
+                customDomainRules.size +
+                customPatternMatcher.size
+            return added
         }
-        var added = 0
-        rules.forEach { line ->
-            added += parseRules(line, isCustom = true)
-        }
-        loadedRuleCount = domainRules.size + urlPatterns.size + customDomainRules.size + customUrlPatterns.size
-        return added
     }
 
-    private fun parseRules(rawText: String, isCustom: Boolean): Int {
+    private fun parseRules(
+        rawText: String,
+        isCustom: Boolean,
+        outPatterns: MutableList<Pair<String, FilterCategory>>
+    ): Int {
         var currentCategory = if (isCustom) FilterCategory.CUSTOM else FilterCategory.AD
         var loaded = 0
 
@@ -119,8 +142,7 @@ class AdBlockEngine {
                 .trimEnd('^')
                 .lowercase()
             if (pattern.length >= 3) {
-                if (isCustom) customUrlPatterns.add(pattern to FilterCategory.CUSTOM)
-                else urlPatterns.add(pattern to currentCategory)
+                outPatterns.add(pattern to currentCategory)
                 loaded++
             }
         }
@@ -144,13 +166,14 @@ class AdBlockEngine {
         pageHost: String,
         settings: BrowserSettings
     ): FilterDecision {
+        val customMatcher = customPatternMatcher
         val hasAnyActiveFilter = settings.adBlockEnabled ||
             settings.antiTrackingEnabled ||
             settings.fingerprintProtectionEnabled ||
             settings.blockThirdPartyScripts ||
             hasCustomRules ||
             customDomainRules.isNotEmpty() ||
-            customUrlPatterns.isNotEmpty()
+            customMatcher.size > 0
         if (!hasAnyActiveFilter) {
             return allow()
         }
@@ -191,14 +214,15 @@ class AdBlockEngine {
             }
         }
 
-        // 2. Check URL substring patterns
-        for ((pattern, cat) in customUrlPatterns) {
-            if (lowerUrl.contains(pattern)) {
+        // 2. Check URL substring patterns via O(url.length) Aho-Corasick matchers
+        if (customMatcher.size > 0) {
+            customMatcher.findFirstMatch(lowerUrl) { true }?.let { (pattern, cat) ->
                 return FilterDecision(true, cat, pattern, estimateBytes(lowerUrl))
             }
         }
-        for ((pattern, cat) in urlPatterns) {
-            if (isCategoryEnabled(cat, settings) && lowerUrl.contains(pattern)) {
+        val baseMatcher = basePatternMatcher
+        if (baseMatcher.size > 0) {
+            baseMatcher.findFirstMatch(lowerUrl) { cat -> isCategoryEnabled(cat, settings) }?.let { (pattern, cat) ->
                 return FilterDecision(true, cat, pattern, estimateBytes(lowerUrl))
             }
         }
@@ -274,4 +298,159 @@ class AdBlockEngine {
     }
 
     private fun allow() = FilterDecision(false, FilterCategory.ALLOWED, "", 0L)
+
+    /**
+     * Compact immutable Aho-Corasick matcher using sorted primitive edge arrays
+     * for low heap footprint and O(text.length) multi-pattern matching.
+     */
+    private class PatternMatcher private constructor(
+        private val rules: List<Pair<String, FilterCategory>>,
+        private val edgeChars: Array<CharArray>,
+        private val edgeTargets: Array<IntArray>,
+        private val fail: IntArray,
+        private val dictFail: IntArray,
+        private val outputs: Array<IntArray?>,
+        private val rootAscii: IntArray
+    ) {
+        val size: Int get() = rules.size
+
+        fun findFirstMatch(
+            text: String,
+            isEnabled: (FilterCategory) -> Boolean
+        ): Pair<String, FilterCategory>? {
+            if (rules.isEmpty() || text.isEmpty()) return null
+            var state = 0
+            for (i in 0 until text.length) {
+                val c = text[i]
+                state = nextState(state, c)
+                var outState = state
+                while (outState != -1) {
+                    val hits = outputs[outState]
+                    if (hits != null) {
+                        for (ruleIdx in hits) {
+                            val rule = rules[ruleIdx]
+                            if (isEnabled(rule.second)) return rule
+                        }
+                    }
+                    outState = dictFail[outState]
+                }
+            }
+            return null
+        }
+
+        private fun nextState(fromState: Int, c: Char): Int {
+            var cur = fromState
+            while (true) {
+                val target = if (cur == 0 && c.code < 128) {
+                    rootAscii[c.code]
+                } else {
+                    findEdge(cur, c)
+                }
+                if (target != -1) return target
+                if (cur == 0) return 0
+                cur = fail[cur]
+            }
+        }
+
+        private fun findEdge(state: Int, c: Char): Int {
+            val chars = edgeChars[state]
+            if (chars.isEmpty()) return -1
+            var lo = 0
+            var hi = chars.size - 1
+            while (lo <= hi) {
+                val mid = (lo + hi) ushr 1
+                val mc = chars[mid]
+                if (mc == c) return edgeTargets[state][mid]
+                if (mc < c) lo = mid + 1 else hi = mid - 1
+            }
+            return -1
+        }
+
+        companion object {
+            val EMPTY = PatternMatcher(
+                rules = emptyList(),
+                edgeChars = arrayOf(CharArray(0)),
+                edgeTargets = arrayOf(IntArray(0)),
+                fail = IntArray(1),
+                dictFail = intArrayOf(-1),
+                outputs = arrayOf(null),
+                rootAscii = IntArray(128) { -1 }
+            )
+
+            fun build(rawRules: List<Pair<String, FilterCategory>>): PatternMatcher {
+                if (rawRules.isEmpty()) return EMPTY
+                val children = ArrayList<HashMap<Char, Int>>()
+                val outLists = ArrayList<MutableList<Int>?>()
+                children.add(HashMap())
+                outLists.add(null)
+
+                rawRules.forEachIndexed { idx, (pattern, _) ->
+                    var node = 0
+                    for (c in pattern) {
+                        val map = children[node]
+                        val existing = map[c]
+                        if (existing != null) {
+                            node = existing
+                        } else {
+                            val next = children.size
+                            map[c] = next
+                            children.add(HashMap())
+                            outLists.add(null)
+                            node = next
+                        }
+                    }
+                    val list = outLists[node] ?: mutableListOf<Int>().also { outLists[node] = it }
+                    list.add(idx)
+                }
+
+                val nodeCount = children.size
+                val fail = IntArray(nodeCount)
+                val dictFail = IntArray(nodeCount) { -1 }
+                val queue = ArrayDeque<Int>()
+
+                for ((_, target) in children[0]) {
+                    fail[target] = 0
+                    queue.add(target)
+                }
+
+                while (queue.isNotEmpty()) {
+                    val u = queue.removeFirst()
+                    for ((c, v) in children[u]) {
+                        var f = fail[u]
+                        while (f != 0 && !children[f].containsKey(c)) {
+                            f = fail[f]
+                        }
+                        val nextFail = children[f][c] ?: 0
+                        fail[v] = if (nextFail == v) 0 else nextFail
+                        val fv = fail[v]
+                        dictFail[v] = if (outLists[fv] != null) fv else dictFail[fv]
+                        queue.add(v)
+                    }
+                }
+
+                val edgeChars = Array(nodeCount) { i ->
+                    val map = children[i]
+                    if (map.isEmpty()) CharArray(0)
+                    else map.keys.sorted().toCharArray()
+                }
+                val edgeTargets = Array(nodeCount) { i ->
+                    val chars = edgeChars[i]
+                    val map = children[i]
+                    IntArray(chars.size) { j -> map[chars[j]]!! }
+                }
+                val outputs = Array<IntArray?>(nodeCount) { i -> outLists[i]?.toIntArray() }
+                val rootAscii = IntArray(128) { code -> children[0][code.toChar()] ?: -1 }
+
+                return PatternMatcher(
+                    rules = rawRules.toList(),
+                    edgeChars = edgeChars,
+                    edgeTargets = edgeTargets,
+                    fail = fail,
+                    dictFail = dictFail,
+                    outputs = outputs,
+                    rootAscii = rootAscii
+                )
+            }
+        }
+    }
 }

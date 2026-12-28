@@ -88,7 +88,7 @@ object AppUpdater {
         val versionCode = parseTagToVersionCode(tagName)
         if (versionCode <= 0) return null
 
-        val apkUrl = extractApkDownloadUrlFromAssets(trimmed).orEmpty()
+        val apkUrl = extractApkDownloadUrlFromAssets(trimmed, strictApkOnly = true).orEmpty()
         return GithubReleaseInfo(
             tagName = tagName,
             name = releaseName,
@@ -167,7 +167,13 @@ object AppUpdater {
                     parseGithubLatestRelease(body)
                         ?: return@withContext GithubReleaseCheckResult.Error("Invalid GitHub release payload")
                 }
-                if (release.versionCode > currentVersionCode) {
+                if (isNewerVersion(
+                        remoteCode = release.versionCode,
+                        remoteTagOrName = release.tagName,
+                        currentCode = currentVersionCode,
+                        currentName = BuildConfig.VERSION_NAME
+                    )
+                ) {
                     GithubReleaseCheckResult.UpdateAvailable(release)
                 } else {
                     GithubReleaseCheckResult.UpToDate(release.tagName)
@@ -197,6 +203,21 @@ object AppUpdater {
         }.getOrNull()
     }
 
+    private val ALLOWED_GITHUB_HOSTS = setOf(
+        "github.com",
+        "api.github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com"
+    )
+
+    fun isAllowedGithubDownloadUrl(rawUrl: String): Boolean {
+        val trimmed = rawUrl.trim()
+        if (!trimmed.startsWith("https://", ignoreCase = true)) return false
+        val host = UrlSanitizer.extractHost(trimmed)
+        if (host.isBlank()) return false
+        return host in ALLOWED_GITHUB_HOSTS || host.endsWith(".githubusercontent.com")
+    }
+
     suspend fun downloadAndVerifyUpdateApk(
         context: Context,
         apkUrl: String,
@@ -204,8 +225,8 @@ object AppUpdater {
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val targetUrl = apkUrl.trim()
-            require(targetUrl.startsWith("https://", true) || targetUrl.startsWith("http://", true)) {
-                "Invalid APK link"
+            require(isAllowedGithubDownloadUrl(targetUrl)) {
+                "URL APK harus HTTPS dari domain rilis GitHub yang valid"
             }
 
             val updateDir = File(context.cacheDir, "updates").apply { if (!exists()) mkdirs() }
@@ -218,6 +239,10 @@ object AppUpdater {
                 .build()
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) error("HTTP ${resp.code}")
+                val finalUrl = resp.request.url.toString()
+                if (!isAllowedGithubDownloadUrl(finalUrl)) {
+                    error("Redirect unduhan menuju host tidak diizinkan")
+                }
                 val body = resp.body ?: error("Empty response")
                 val total = body.contentLength()
                 var downloaded = 0L
@@ -253,6 +278,11 @@ object AppUpdater {
             if (pkgInfo.packageName != context.packageName) {
                 destFile.delete()
                 error("Package ID APK (${pkgInfo.packageName}) tidak cocok dengan ${context.packageName}")
+            }
+
+            if (!verifyApkSignatureMatchesInstalled(context, destFile)) {
+                destFile.delete()
+                error("Tanda tangan APK tidak cocok dengan aplikasi terpasang. Pembaruan dibatalkan demi keamanan.")
             }
 
             destFile.absolutePath
@@ -300,16 +330,65 @@ object AppUpdater {
 
     private fun readArchivePackageInfo(context: Context, apkFile: File): android.content.pm.PackageInfo? {
         return runCatching {
+            val flag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                PackageManager.GET_SIGNING_CERTIFICATES
+            } else {
+                @Suppress("DEPRECATION")
+                PackageManager.GET_SIGNATURES
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 context.packageManager.getPackageArchiveInfo(
                     apkFile.absolutePath,
-                    PackageManager.PackageInfoFlags.of(0L)
+                    PackageManager.PackageInfoFlags.of(flag.toLong())
                 )
             } else {
                 @Suppress("DEPRECATION")
-                context.packageManager.getPackageArchiveInfo(apkFile.absolutePath, 0)
+                context.packageManager.getPackageArchiveInfo(apkFile.absolutePath, flag)
             }
         }.getOrNull()
+    }
+
+    private fun verifyApkSignatureMatchesInstalled(context: Context, apkFile: File): Boolean {
+        return runCatching {
+            val installedDigests = readPackageSignatureDigests(context.packageManager, context.packageName)
+            val archiveInfo = readArchivePackageInfo(context, apkFile) ?: return false
+            val archiveDigests = extractSignatureDigests(archiveInfo)
+            installedDigests.isNotEmpty() &&
+                archiveDigests.isNotEmpty() &&
+                archiveDigests.any { it in installedDigests }
+        }.getOrDefault(false)
+    }
+
+    private fun readPackageSignatureDigests(pm: PackageManager, pkgName: String): Set<String> {
+        val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getPackageInfo(
+                pkgName,
+                PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong())
+            )
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            @Suppress("DEPRECATION")
+            pm.getPackageInfo(pkgName, PackageManager.GET_SIGNING_CERTIFICATES)
+        } else {
+            @Suppress("DEPRECATION")
+            pm.getPackageInfo(pkgName, PackageManager.GET_SIGNATURES)
+        }
+        return extractSignatureDigests(info)
+    }
+
+    private fun extractSignatureDigests(pkgInfo: android.content.pm.PackageInfo): Set<String> {
+        val signatures = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val signingInfo = pkgInfo.signingInfo ?: return emptySet()
+            if (signingInfo.hasMultipleSigners()) signingInfo.apkContentsSigners
+            else signingInfo.signingCertificateHistory
+        } else {
+            @Suppress("DEPRECATION")
+            pkgInfo.signatures
+        } ?: return emptySet()
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        return signatures.map { sig ->
+            md.reset()
+            md.digest(sig.toByteArray()).joinToString("") { "%02x".format(it) }
+        }.toSet()
     }
 
     fun canInstallPackages(context: Context): Boolean {
@@ -346,7 +425,7 @@ object AppUpdater {
         }.getOrDefault(false)
     }
 
-    private fun extractApkDownloadUrlFromAssets(json: String, strictApkOnly: Boolean = false): String? {
+    private fun extractApkDownloadUrlFromAssets(json: String, strictApkOnly: Boolean = true): String? {
         val arrStart = findTopLevelKeyValueStart(json, "assets") ?: return null
         if (arrStart >= json.length || json[arrStart] != '[') return null
 
@@ -362,8 +441,7 @@ object AppUpdater {
                 val dlUrl = extractJsonString(obj, "browser_download_url").orEmpty().trim()
                 val assetName = extractJsonString(obj, "name").orEmpty().trim()
                 val contentType = extractJsonString(obj, "content_type").orEmpty().trim()
-                val isHttp = dlUrl.startsWith("https://", true) || dlUrl.startsWith("http://", true)
-                if (isHttp) {
+                if (isAllowedGithubDownloadUrl(dlUrl)) {
                     if (firstValidUrl == null) firstValidUrl = dlUrl
                     val isApk = assetName.endsWith(".apk", ignoreCase = true) ||
                         dlUrl.substringBefore('?').endsWith(".apk", ignoreCase = true) ||

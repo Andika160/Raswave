@@ -6,6 +6,7 @@ pub enum DeviceRamTier {
     UltraLow2Gb,
     Low3Gb,
     Mid4Gb,
+    Mid6Gb,
     High8GbPlus,
 }
 
@@ -19,6 +20,8 @@ impl DeviceRamTier {
             DeviceRamTier::Low3Gb
         } else if total_ram_mb <= 5200 {
             DeviceRamTier::Mid4Gb
+        } else if total_ram_mb <= 6800 {
+            DeviceRamTier::Mid6Gb
         } else {
             DeviceRamTier::High8GbPlus
         }
@@ -29,6 +32,7 @@ impl DeviceRamTier {
             DeviceRamTier::UltraLow2Gb => "2GB_TIER",
             DeviceRamTier::Low3Gb => "3GB_TIER",
             DeviceRamTier::Mid4Gb => "4GB_TIER",
+            DeviceRamTier::Mid6Gb => "6GB_TIER",
             DeviceRamTier::High8GbPlus => "8GB_PLUS_TIER",
         }
     }
@@ -59,6 +63,7 @@ pub fn compute_memory_budget(
         DeviceRamTier::UltraLow2Gb => (1usize, 4usize, 24usize, 32u64, 128usize),
         DeviceRamTier::Low3Gb => (2usize, 6usize, 36usize, 64u64, 256usize),
         DeviceRamTier::Mid4Gb => (3usize, 10usize, 48usize, 96u64, 384usize),
+        DeviceRamTier::Mid6Gb => (4usize, 12usize, 56usize, 128u64, 448usize),
         DeviceRamTier::High8GbPlus => (6usize, 14usize, 64usize, 160u64, 512usize),
     };
 

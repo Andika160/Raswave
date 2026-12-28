@@ -101,8 +101,8 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -143,6 +143,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.core.PullAwareWebView
+import com.example.core.ReaderTheme
 import com.example.core.ScreenRoute
 import com.example.core.StartPageBackground
 import com.example.core.TabItem
@@ -255,7 +256,10 @@ fun BrowserScreen(
     onRemoveCustomWallpaper: () -> Unit,
     onTranslatePage: (targetLangCode: String?) -> Unit,
     onUndoTranslation: () -> Unit,
-    onDismissTranslateBar: () -> Unit
+    onDismissTranslateBar: () -> Unit,
+    onSelectReaderTheme: (ReaderTheme) -> Unit = {},
+    onAdjustReaderFontSize: (Int) -> Unit = {},
+    onExitReaderMode: () -> Unit = {}
 ) {
     val strings = LocalAppStrings.current
     val context = LocalContext.current
@@ -748,24 +752,43 @@ fun BrowserScreen(
                     }
                 }
 
-                // Chrome-style floating Translate pill docked cleanly above the bottom address bar
+                // Chrome-style floating Translate pill & Reader Mode bar docked cleanly above the bottom address bar
                 val translationState = state.activeTranslation
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = !isEditing && !activeTab.isHome && !activeTab.isSuspended && translationState.barVisible,
-                    enter = fadeIn(tween(animDuration)),
-                    exit = fadeOut(tween(animDuration)),
+                Column(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
-                        .padding(horizontal = 14.dp, vertical = 8.dp)
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    ChromeTranslateBar(
-                        translation = translationState,
-                        appLanguage = state.settings.language,
-                        onOpenLanguagePicker = { showTranslateLanguageSheet = true },
-                        onUndo = onUndoTranslation,
-                        onRetry = { onTranslatePage(translationState.targetLangCode) },
-                        onDismiss = onDismissTranslateBar
-                    )
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = !isEditing && !activeTab.isHome && !activeTab.isSuspended && activeTab.isReaderMode,
+                        enter = fadeIn(tween(animDuration)),
+                        exit = fadeOut(tween(animDuration))
+                    ) {
+                        ReaderControlBar(
+                            currentTheme = state.settings.readerTheme,
+                            fontSizeSp = state.settings.readerFontSizeSp,
+                            onSelectTheme = onSelectReaderTheme,
+                            onAdjustFontSize = onAdjustReaderFontSize,
+                            onExitReaderMode = onExitReaderMode
+                        )
+                    }
+
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = !isEditing && !activeTab.isHome && !activeTab.isSuspended && translationState.barVisible,
+                        enter = fadeIn(tween(animDuration)),
+                        exit = fadeOut(tween(animDuration))
+                    ) {
+                        ChromeTranslateBar(
+                            translation = translationState,
+                            appLanguage = state.settings.language,
+                            onOpenLanguagePicker = { showTranslateLanguageSheet = true },
+                            onUndo = onUndoTranslation,
+                            onRetry = { onTranslatePage(translationState.targetLangCode) },
+                            onDismiss = onDismissTranslateBar
+                        )
+                    }
                 }
             }
 
@@ -1675,7 +1698,7 @@ private fun SafariStartPage(
         val previewHost = if (trimmedUrl.isNotBlank()) UrlSanitizer.extractHost(normalizedUrl) else ""
         val hasValidDomain = previewHost.contains('.') && previewHost.substringAfterLast('.').length >= 2
 
-        val faviconVersion by VisualCache.faviconVersion.collectAsState()
+        val faviconVersion by VisualCache.faviconVersion.collectAsStateWithLifecycle()
         val hasBundled = remember(previewHost) { hasValidDomain && hasBundledSiteLogo(previewHost) }
         val hasCachedIcon = remember(previewHost, faviconVersion) {
             hasValidDomain && !hasBundled && VisualCache.getFavicon(context, previewHost) != null
@@ -2199,328 +2222,4 @@ private fun EditStartPageSheet(
     }
 }
 
-@Composable
-private fun SuspendedTabRecoveryPanel(
-    tab: TabItem,
-    onContinue: () -> Unit,
-    onReload: () -> Unit
-) {
-    val strings = LocalAppStrings.current
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
-            .padding(24.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        Surface(
-            shape = RoundedCornerShape(22.dp),
-            color = MaterialTheme.colorScheme.surface,
-            border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
-            modifier = Modifier.widthIn(max = 380.dp)
-        ) {
-            Column(
-                modifier = Modifier.padding(24.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Memory,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(32.dp)
-                )
-                Text(strings.tabPaused, style = MaterialTheme.typography.headlineSmall)
-                Text(
-                    text = tab.host.ifBlank { tab.url },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = strings.tabPausedSubtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Button(
-                        onClick = onContinue,
-                        modifier = Modifier.testTag("resume_tab_button")
-                    ) {
-                        Text(strings.continueLabel)
-                    }
-                    OutlinedButton(
-                        onClick = onReload,
-                        modifier = Modifier.testTag("reload_suspended_tab_button")
-                    ) {
-                        Text(strings.reload)
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun ChromeTranslateBar(
-    translation: TabTranslationState,
-    appLanguage: com.example.core.AppLanguage,
-    onOpenLanguagePicker: () -> Unit,
-    onUndo: () -> Unit,
-    onRetry: () -> Unit,
-    onDismiss: () -> Unit
-) {
-    val strings = LocalAppStrings.current
-    val targetLabel = PageTranslator.languageDisplayName(translation.targetLangCode, appLanguage)
-    val detectedLabel = translation.detectedSourceCode
-        ?.takeIf { it.isNotBlank() && it != "auto" }
-        ?.let { PageTranslator.languageDisplayName(it, appLanguage) }
-
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .widthIn(max = 620.dp)
-            .shadow(
-                elevation = 8.dp,
-                shape = RoundedCornerShape(24.dp),
-                ambientColor = Color.Black.copy(alpha = 0.14f),
-                spotColor = Color.Black.copy(alpha = 0.16f)
-            )
-            .testTag("chrome_translate_bar"),
-        shape = RoundedCornerShape(24.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant)
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(34.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)),
-                contentAlignment = Alignment.Center
-            ) {
-                if (translation.status == TranslateStatus.TRANSLATING) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(18.dp),
-                        strokeWidth = 2.dp,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                } else {
-                    Icon(
-                        imageVector = Icons.Default.Translate,
-                        contentDescription = null,
-                        tint = if (translation.status == TranslateStatus.ERROR) {
-                            MaterialTheme.colorScheme.error
-                        } else {
-                            MaterialTheme.colorScheme.primary
-                        },
-                        modifier = Modifier.size(19.dp)
-                    )
-                }
-            }
-
-            Spacer(Modifier.width(10.dp))
-
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .clickable(onClick = onOpenLanguagePicker)
-                    .padding(vertical = 4.dp)
-            ) {
-                val primaryText = when (translation.status) {
-                    TranslateStatus.TRANSLATING -> "${strings.translatingTo} $targetLabel..."
-                    TranslateStatus.TRANSLATED -> "${strings.pageTranslatedTo} $targetLabel"
-                    TranslateStatus.ERROR -> translation.errorMessage ?: "Translation unavailable"
-                    TranslateStatus.IDLE -> "${strings.pageTranslatedTo} $targetLabel"
-                }
-                Text(
-                    text = primaryText,
-                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                    color = if (translation.status == TranslateStatus.ERROR) {
-                        MaterialTheme.colorScheme.error
-                    } else {
-                        MaterialTheme.colorScheme.onSurface
-                    },
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                if (translation.status == TranslateStatus.TRANSLATED && detectedLabel != null) {
-                    Text(
-                        text = "$detectedLabel ${strings.translateToConnector} $targetLabel",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
-
-            IconButton(
-                onClick = onOpenLanguagePicker,
-                modifier = Modifier.testTag("translate_language_button")
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Settings,
-                    contentDescription = strings.translateLanguageTitle,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(20.dp)
-                )
-            }
-
-            when (translation.status) {
-                TranslateStatus.TRANSLATED -> {
-                    TextButton(
-                        onClick = onUndo,
-                        modifier = Modifier.testTag("translate_undo_button")
-                    ) {
-                        Text(
-                            text = strings.undoLabel,
-                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                }
-                TranslateStatus.ERROR -> {
-                    TextButton(
-                        onClick = onRetry,
-                        modifier = Modifier.testTag("translate_retry_button")
-                    ) {
-                        Text(
-                            text = strings.retryLabel,
-                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                }
-                else -> Unit
-            }
-
-            IconButton(
-                onClick = onDismiss,
-                modifier = Modifier.testTag("translate_close_button")
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Close,
-                    contentDescription = "Close translation bar",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(18.dp)
-                )
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun TranslateLanguageSheet(
-    translation: TabTranslationState,
-    appLanguage: com.example.core.AppLanguage,
-    onSelectTargetLanguage: (String) -> Unit,
-    onUndo: () -> Unit,
-    onDismiss: () -> Unit
-) {
-    val strings = LocalAppStrings.current
-    val detectedLabel = translation.detectedSourceCode
-        ?.takeIf { it.isNotBlank() }
-        ?.let { PageTranslator.languageDisplayName(it, appLanguage) }
-        ?: PageTranslator.languageDisplayName(translation.sourceLangCode, appLanguage)
-
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        containerColor = MaterialTheme.colorScheme.background
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 18.dp)
-                .padding(bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = strings.translateLanguageTitle,
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
-                    )
-                    Text(
-                        text = "${strings.sourceLanguageLabel}: $detectedLabel",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                if (translation.status == TranslateStatus.TRANSLATED) {
-                    TextButton(
-                        onClick = {
-                            onUndo()
-                            onDismiss()
-                        }
-                    ) {
-                        Text(strings.undoLabel)
-                    }
-                }
-            }
-
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(340.dp)
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(MaterialTheme.colorScheme.surface)
-                    .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(16.dp))
-            ) {
-                items(PageTranslator.supportedTargetLanguages, key = { it.code }) { option ->
-                    val isSelected = option.code.equals(translation.targetLangCode, ignoreCase = true)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable {
-                                onSelectTargetLanguage(option.code)
-                                onDismiss()
-                            }
-                            .padding(horizontal = 16.dp, vertical = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = option.displayName(appLanguage),
-                                style = MaterialTheme.typography.bodyLarge.copy(
-                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal
-                                ),
-                                color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
-                            )
-                            Text(
-                                text = option.nativeName,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        if (isSelected) {
-                            Icon(
-                                imageVector = Icons.Default.Check,
-                                contentDescription = strings.selected,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                    }
-                    HorizontalDivider(
-                        thickness = 0.5.dp,
-                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
-                    )
-                }
-            }
-        }
-    }
-}
 

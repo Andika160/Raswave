@@ -9,6 +9,7 @@ import android.provider.DocumentsContract
 import androidx.core.content.FileProvider
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
 
 sealed class FileOpenResult {
     data object Opened : FileOpenResult()
@@ -180,6 +181,8 @@ object AppFileOpener {
         }
     }
 
+    private const val CACHE_FILE_MAX_AGE_MS = 24L * 3600L * 1000L
+
     private fun copyContentUriToCache(
         context: Context,
         sourceUri: Uri,
@@ -187,21 +190,9 @@ object AppFileOpener {
         subDir: String
     ): Uri? {
         return runCatching {
-            val dir = File(context.cacheDir, subDir).apply { if (!exists()) mkdirs() }
-            cleanupOldCacheFiles(dir, keepName = fileName)
-            val dest = File(dir, fileName)
             context.contentResolver.openInputStream(sourceUri)?.use { input ->
-                FileOutputStream(dest).use { output ->
-                    val buf = ByteArray(32 * 1024)
-                    while (true) {
-                        val read = input.read(buf)
-                        if (read == -1) break
-                        output.write(buf, 0, read)
-                    }
-                    output.flush()
-                }
-            } ?: return null
-            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", dest)
+                copyStreamToCache(context, input, fileName, subDir)
+            }
         }.getOrNull()
     }
 
@@ -212,28 +203,43 @@ object AppFileOpener {
         subDir: String
     ): Uri? {
         return runCatching {
-            val dir = File(context.cacheDir, subDir).apply { if (!exists()) mkdirs() }
-            cleanupOldCacheFiles(dir, keepName = fileName)
-            val dest = File(dir, fileName)
             sourceFile.inputStream().use { input ->
-                FileOutputStream(dest).use { output ->
-                    val buf = ByteArray(32 * 1024)
-                    while (true) {
-                        val read = input.read(buf)
-                        if (read == -1) break
-                        output.write(buf, 0, read)
-                    }
-                    output.flush()
-                }
+                copyStreamToCache(context, input, fileName, subDir)
             }
-            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", dest)
         }.getOrNull()
     }
 
+    private fun copyStreamToCache(
+        context: Context,
+        input: InputStream,
+        fileName: String,
+        subDir: String
+    ): Uri {
+        val dir = File(context.cacheDir, subDir).apply { if (!exists()) mkdirs() }
+        cleanupOldCacheFiles(dir, keepName = fileName)
+        val dest = File(dir, fileName)
+        FileOutputStream(dest).use { output ->
+            val buf = ByteArray(32 * 1024)
+            while (true) {
+                val read = input.read(buf)
+                if (read == -1) break
+                output.write(buf, 0, read)
+            }
+            output.flush()
+        }
+        return FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", dest)
+    }
+
     private fun cleanupOldCacheFiles(dir: File, keepName: String) {
+        val cutoffMs = System.currentTimeMillis() - CACHE_FILE_MAX_AGE_MS
         runCatching {
             dir.listFiles()?.forEach { child ->
-                if (child.isFile && child.name != keepName && child.name != "raswave-update.apk") {
+                val isStale = child.lastModified() in 1L..cutoffMs
+                if (child.isFile &&
+                    isStale &&
+                    child.name != keepName &&
+                    child.name != "raswave-update.apk"
+                ) {
                     child.delete()
                 }
             }

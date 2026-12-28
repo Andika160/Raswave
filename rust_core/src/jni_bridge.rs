@@ -11,8 +11,8 @@ use crate::data_saver::{estimate_data_saver_blocked_bytes, should_open_cross_sit
 use crate::diagnostics::DiagnosticsMonitor;
 use crate::dns::{parse_doh_json_response, DnsCache};
 use crate::download::{
-    build_mime_candidates, format_bytes, guess_file_name, is_apk_file, resolve_mime_for_file_name,
-    sha256_hex,
+    build_mime_candidates, estimate_eta_seconds, format_bytes, format_eta_seconds, guess_file_name,
+    is_apk_file, resolve_mime_for_file_name, sha256_hex, update_ema_speed_bps,
 };
 use crate::extension::{matches_any_pattern, parse_user_script};
 use crate::favicon::{extract_icon_candidates, parse_search_suggestions};
@@ -81,7 +81,7 @@ pub extern "system" fn Java_com_example_core_NativeBridge_nativeEngineVersion(
     env: JNIEnv,
     _class: JClass,
 ) -> jstring {
-    string_to_jstring(&env, "rustlight_core 1.10.4-core (Rust JNI)")
+    string_to_jstring(&env, "rustlight_core 1.16.0-core (Rust JNI)")
 }
 
 #[no_mangle]
@@ -492,6 +492,46 @@ pub extern "system" fn Java_com_example_core_NativeBridge_nativeSha256Hex(
 ) -> jstring {
     let text = jstring_to_string(&mut env, &input);
     string_to_jstring(&env, sha256_hex(text.as_bytes()))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeComputeDownloadMetrics(
+    env: JNIEnv,
+    _class: JClass,
+    prev_speed_bps: jlong,
+    delta_bytes: jlong,
+    elapsed_ms: jlong,
+    downloaded_bytes: jlong,
+    total_bytes: jlong,
+) -> jstring {
+    let speed = update_ema_speed_bps(
+        prev_speed_bps.max(0) as u64,
+        delta_bytes.max(0) as u64,
+        elapsed_ms.max(0) as u64,
+    );
+    let eta_secs = match estimate_eta_seconds(
+        downloaded_bytes.max(0) as u64,
+        total_bytes.max(0) as u64,
+        speed,
+    ) {
+        Some(v) => v.min(i64::MAX as u64) as i64,
+        None => -1,
+    };
+    string_to_jstring(&env, format!("{speed}|{eta_secs}"))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeFormatEtaSeconds(
+    env: JNIEnv,
+    _class: JClass,
+    eta_secs: jlong,
+    indonesian: jboolean,
+) -> jstring {
+    if eta_secs < 0 {
+        return string_to_jstring(&env, "");
+    }
+    let formatted = format_eta_seconds(eta_secs as u64, indonesian != JNI_FALSE);
+    string_to_jstring(&env, formatted)
 }
 
 // ---------- Favicon & Search Suggestions ----------

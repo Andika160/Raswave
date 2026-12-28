@@ -240,6 +240,38 @@ object NativeBridge {
     fun sha256Hex(input: String): String? =
         if (isRustNativeLoaded) runCatching { nativeSha256Hex(input) }.getOrNull() else null
 
+    data class NativeDownloadMetrics(val speedBytesPerSec: Long, val etaSeconds: Long)
+
+    fun computeDownloadMetrics(
+        prevSpeedBps: Long,
+        deltaBytes: Long,
+        elapsedMs: Long,
+        downloadedBytes: Long,
+        totalBytes: Long
+    ): NativeDownloadMetrics? {
+        if (!isRustNativeLoaded) return null
+        val raw = runCatching {
+            nativeComputeDownloadMetrics(
+                prevSpeedBps.coerceAtLeast(0L),
+                deltaBytes.coerceAtLeast(0L),
+                elapsedMs.coerceAtLeast(0L),
+                downloadedBytes.coerceAtLeast(0L),
+                totalBytes.coerceAtLeast(0L)
+            )
+        }.getOrNull() ?: return null
+        val parts = raw.split('|', limit = 2)
+        if (parts.size < 2) return null
+        return NativeDownloadMetrics(
+            speedBytesPerSec = parts[0].toLongOrNull() ?: 0L,
+            etaSeconds = parts[1].toLongOrNull() ?: -1L
+        )
+    }
+
+    fun formatEtaSeconds(etaSeconds: Long, indonesian: Boolean): String? =
+        if (isRustNativeLoaded && etaSeconds >= 0L) {
+            runCatching { nativeFormatEtaSeconds(etaSeconds, indonesian) }.getOrNull()
+        } else null
+
     // ---------- Favicon & Search Suggestions ----------
 
     fun extractIconCandidates(html: String, pageUrl: String): List<String>? {
@@ -823,6 +855,14 @@ object NativeBridge {
     private external fun nativeBuildMimeCandidates(fileName: String, declaredMime: String): String
     private external fun nativeFormatBytes(bytes: Long): String
     private external fun nativeSha256Hex(input: String): String
+    private external fun nativeComputeDownloadMetrics(
+        prevSpeedBps: Long,
+        deltaBytes: Long,
+        elapsedMs: Long,
+        downloadedBytes: Long,
+        totalBytes: Long
+    ): String
+    private external fun nativeFormatEtaSeconds(etaSecs: Long, indonesian: Boolean): String
     private external fun nativeExtractIconCandidates(html: String, pageUrl: String): String
     private external fun nativeParseSearchSuggestions(json: String, maxItems: Int): String
     private external fun nativeShouldOpenCrossSiteInNewTab(currentUrl: String, targetUrl: String, isUserGesture: Boolean, openExternalInNewTab: Boolean): Boolean

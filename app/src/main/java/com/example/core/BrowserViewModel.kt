@@ -43,7 +43,6 @@ data class BrowserUiState(
     val securityWarning: SecurityWarningState? = null,
     val statusMessage: String? = null,
     val isRefreshingFilters: Boolean = false,
-    val qrShareUrl: String? = null,
     val shieldSheetVisible: Boolean = false,
     val menuSheetVisible: Boolean = false,
     val siteSettingsMap: Map<String, SiteSettingEntity> = emptyMap(),
@@ -70,6 +69,16 @@ data class BrowserUiState(
 }
 
 class BrowserViewModel(application: Application) : AndroidViewModel(application), WebViewCallbacks {
+
+    companion object {
+        fun normalizeGroupName(raw: String): String {
+            val trimmed = raw.trim().replace(Regex("\\s+"), " ").take(28)
+            if (trimmed.isBlank() || trimmed.equals("Private", true) || trimmed.equals("All", true)) {
+                return "General"
+            }
+            return trimmed
+        }
+    }
 
     private val app = application as com.example.RustLightApp
     private val repository = app.repository
@@ -98,7 +107,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     }
                 }
             }
-        }
+        },
+        isIndonesianProvider = { _uiState.value.settings.language == AppLanguage.INDONESIAN }
     )
     val webViewPool = WebViewPool(application, adBlockEngine, this)
 
@@ -245,20 +255,18 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 persistNormalTabs()
             }
 
-            // Periodic foreground idle check: probes live background forms/media before safe auto-suspension.
-            idleMonitorJob?.cancel()
-            idleMonitorJob = launch {
-                while (true) {
-                    delay(30_000L)
-                    if (isAppForeground) {
-                        enforceMemoryPolicyWithProbe()
-                    }
-                }
+            // Start foreground-only periodic idle check
+            if (isAppForeground) {
+                startIdleMonitor()
             }
 
-            // Defer background GitHub update check when active tab is loading, during cold paint, or on critical battery/thermal
+            // Defer background GitHub update check when active tab is loading, during cold paint, or checked recently
             launch {
                 val nowSecs = System.currentTimeMillis() / 1000L
+                val persistedLastCheck = repository.loadLastUpdateCheckEpochSecs()
+                if (persistedLastCheck > lastUpdateCheckEpochSecs) {
+                    lastUpdateCheckEpochSecs = persistedLastCheck
+                }
                 val isPageLoading = _uiState.value.tabs.any { it.isLoading }
                 val power = withContext(Dispatchers.IO) { DevicePowerTelemetry.read(app) }
                 val idlePrecheck = DevicePowerTelemetry.evaluateMaintenancePlan(
@@ -284,9 +292,16 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 when (schedule?.action) {
                     NativeBridge.TaskAction.SKIP -> return@launch
                     NativeBridge.TaskAction.DEFER -> delay(schedule.deferMs.coerceIn(1000L, 6000L))
-                    else -> delay(1200L)
+                    else -> {
+                        if (lastUpdateCheckEpochSecs > 0L && (nowSecs - lastUpdateCheckEpochSecs) in 0L..1799L) {
+                            return@launch
+                        }
+                        delay(1200L)
+                    }
                 }
-                lastUpdateCheckEpochSecs = System.currentTimeMillis() / 1000L
+                val checkedAt = System.currentTimeMillis() / 1000L
+                lastUpdateCheckEpochSecs = checkedAt
+                repository.saveLastUpdateCheckEpochSecs(checkedAt)
                 val check = AppUpdater.checkGithubLatestRelease(
                     currentVersionCode = com.example.BuildConfig.VERSION_CODE,
                     includeBeta = _uiState.value.settings.betaUpdatesEnabled
@@ -352,7 +367,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun navigateTo(route: ScreenRoute) {
         if (route == ScreenRoute.TABS) {
             val active = _uiState.value.activeTab
-            if (!active.isHome && !active.isSuspended) {
+            if (!active.isHome && !active.isSuspended && !active.isPrivate) {
                 webViewPool.captureThumbnail(active.id)
                 webViewPool.saveLiveTabState(active.id)
             }
@@ -389,10 +404,6 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun setShieldSheetVisible(visible: Boolean) {
         _uiState.update { it.copy(shieldSheetVisible = visible) }
-    }
-
-    fun setQrShareUrl(url: String?) {
-        _uiState.update { it.copy(qrShareUrl = url, menuSheetVisible = false) }
     }
 
     fun clearStatusMessage() {
@@ -613,12 +624,47 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         persistNormalTabs()
     }
 
+    fun moveTabToGroup(tabId: Long, targetGroupName: String) {
+        val tab = _uiState.value.tabs.firstOrNull { it.id == tabId } ?: return
+        if (tab.isPrivate) return
+        val normalized = normalizeGroupName(targetGroupName)
+        if (tab.groupName == normalized) return
+        replaceTab(tab.copy(groupName = normalized))
+        persistNormalTabs()
+    }
+
+    fun renameTabGroup(oldName: String, newName: String) {
+        val cleanOld = oldName.trim()
+        if (cleanOld.isBlank() || cleanOld.equals("Private", true) || cleanOld.equals("All", true)) return
+        val normalizedNew = normalizeGroupName(newName)
+        if (cleanOld == normalizedNew) return
+        var changed = false
+        _uiState.update { st ->
+            val updatedTabs = st.tabs.map { tab ->
+                if (!tab.isPrivate && tab.groupName.ifBlank { "General" } == cleanOld) {
+                    changed = true
+                    tab.copy(groupName = normalizedNew)
+                } else tab
+            }
+            if (changed) st.copy(tabs = updatedTabs) else st
+        }
+        if (changed) {
+            persistNormalTabs()
+        }
+    }
+
+    fun createNewTabInGroup(groupName: String) {
+        createNewTab(isPrivate = false, groupName = normalizeGroupName(groupName))
+    }
+
     fun suspendTab(tabId: Long) {
         val tab = _uiState.value.tabs.firstOrNull { it.id == tabId } ?: return
         if (tab.isHome || tab.isPinned) return
         clearTranslationForTab(tabId)
-        webViewPool.saveLiveTabState(tabId)
-        webViewPool.captureThumbnail(tabId)
+        if (!tab.isPrivate) {
+            webViewPool.saveLiveTabState(tabId)
+            webViewPool.captureThumbnail(tabId)
+        }
         webViewPool.suspendTab(tabId)
         replaceTab(tab.copy(isSuspended = true, isLoading = false, loadProgress = 0))
         refreshMemorySnapshot()
@@ -680,6 +726,13 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         createNewTab(url = item.url, isPrivate = false, groupName = item.groupName)
     }
 
+    fun restoreClosedTabById(tabId: Long) {
+        val stack = _uiState.value.closedTabStack
+        val target = stack.firstOrNull { it.id == tabId } ?: return
+        _uiState.update { it.copy(closedTabStack = stack.filterNot { tab -> tab.id == tabId }) }
+        createNewTab(url = target.url, isPrivate = false, groupName = target.groupName)
+    }
+
     fun closeAllTabs(privateOnly: Boolean = false) {
         val state = _uiState.value
         val toClose = if (privateOnly) state.tabs.filter { it.isPrivate } else state.tabs
@@ -694,7 +747,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             webViewPool.suspendTab(it.id)
         }
         if (!privateOnly) {
+            popupParents.clear()
             TabStateStore.clearAll(app)
+        } else if (privateIds.isNotEmpty()) {
+            popupParents.entries.removeIf { it.key in privateIds || it.value in privateIds }
         }
         val kept = if (privateOnly) state.tabs.filterNot { it.isPrivate } else emptyList()
         if (privateIds.isNotEmpty()) {
@@ -994,17 +1050,45 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun activateReaderMode() {
         val tab = _uiState.value.activeTab
         if (tab.isHome) return
+        val s = _uiState.value.settings
+        val isIndo = s.language == AppLanguage.INDONESIAN
         val wv = webViewPool.getExisting(tab.id)
         if (tab.isReaderMode) {
             replaceTab(tab.copy(isReaderMode = false))
-            wv?.reload()
-            showToast("Reader Mode off")
+            wv?.evaluateJavascript(FingerprintShield.buildReaderModeExitJs(), null)
+            showToast(if (isIndo) "Mode Baca ditutup" else "Reader Mode off")
         } else {
             replaceTab(tab.copy(isReaderMode = true))
-            wv?.evaluateJavascript(FingerprintShield.READER_MODE_JS, null)
-            showToast("Reader Mode on")
+            wv?.evaluateJavascript(
+                FingerprintShield.buildReaderModeEnterJs(s.readerTheme, s.readerFontSizeSp),
+                null
+            )
+            showToast(if (isIndo) "Mode Baca aktif" else "Reader Mode on")
         }
         setMenuSheetVisible(false)
+    }
+
+    fun setReaderTheme(theme: ReaderTheme) {
+        updateSettings { it.copy(readerTheme = theme) }
+        val tab = _uiState.value.activeTab
+        if (!tab.isHome && tab.isReaderMode) {
+            webViewPool.getExisting(tab.id)?.evaluateJavascript(
+                FingerprintShield.buildReaderModeUpdateJs(theme, _uiState.value.settings.readerFontSizeSp),
+                null
+            )
+        }
+    }
+
+    fun adjustReaderFontSize(deltaSp: Int) {
+        val nextSize = (_uiState.value.settings.readerFontSizeSp + deltaSp).coerceIn(14, 28)
+        updateSettings { it.copy(readerFontSizeSp = nextSize) }
+        val tab = _uiState.value.activeTab
+        if (!tab.isHome && tab.isReaderMode) {
+            webViewPool.getExisting(tab.id)?.evaluateJavascript(
+                FingerprintShield.buildReaderModeUpdateJs(_uiState.value.settings.readerTheme, nextSize),
+                null
+            )
+        }
     }
 
     fun toggleFindInPage() {
@@ -1070,7 +1154,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             url = tab.url,
             contentDisposition = "attachment; filename=\"$fileName\"",
             mimeType = "text/html",
-            contentLength = 0L
+            contentLength = 0L,
+            referer = tab.url.takeIf { it.startsWith("https://", true) },
+            isPrivate = tab.isPrivate
         )
     }
 
@@ -1106,11 +1192,19 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             mimeType = prompt.mimeType,
             customFileName = fileName,
             targetDirPath = storagePath,
-            estimatedSizeBytes = prompt.contentLengthBytes
+            estimatedSizeBytes = prompt.contentLengthBytes,
+            userAgent = prompt.userAgent,
+            referer = prompt.referer,
+            isPrivate = prompt.isPrivate
         )
         _uiState.update { it.copy(pendingDownload = null) }
         if (savedName != null) {
             showToast("Downloading $savedName")
+        } else {
+            showToast(
+                if (_uiState.value.settings.language == AppLanguage.INDONESIAN) "Hanya unduhan HTTPS yang didukung"
+                else "Only HTTPS downloads are supported"
+            )
         }
     }
 
@@ -1666,10 +1760,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun clearBrowsingData() {
         viewModelScope.launch {
             repository.clearHistory()
+            popupParents.clear()
+            _uiState.update { it.copy(closedTabStack = emptyList()) }
             TabStateStore.clearAll(app)
             webViewPool.clearWebViewCaches()
             MemorySaverManager.clearAppCache(app)
-            VisualCache.clearMemoryCaches()
+            VisualCache.clearAllCaches(app)
             dohResolver.clearCache()
             runCatching {
                 WebStorage.getInstance().deleteAllData()
@@ -1722,8 +1818,22 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         enforceMemoryPolicy(trimLevel = level)
     }
 
+    private fun startIdleMonitor() {
+        idleMonitorJob?.cancel()
+        idleMonitorJob = viewModelScope.launch {
+            while (isAppForeground) {
+                delay(30_000L)
+                if (isAppForeground) {
+                    enforceMemoryPolicyWithProbe()
+                }
+            }
+        }
+    }
+
     fun onAppPaused() {
         isAppForeground = false
+        idleMonitorJob?.cancel()
+        idleMonitorJob = null
         lastPausedAtMs = System.currentTimeMillis()
         flushPendingFilteredCount()
         flushPendingBlockedUpdates()
@@ -1734,6 +1844,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun onAppResumed() {
         val now = System.currentTimeMillis()
         isAppForeground = true
+        startIdleMonitor()
         webViewPool.setAppForeground(isForeground = true, activeTabId = _uiState.value.activeTabId)
         if (coldStartCompleted && lastPausedAtMs > 0L) {
             val resumeDelta = (now - lastPausedAtMs).coerceIn(1L, 10_000L)
@@ -2198,9 +2309,24 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(securityWarning = warning) }
     }
 
-    override fun onDownloadRequested(url: String, contentDisposition: String?, mimeType: String?, contentLength: Long) {
-        if (!url.startsWith("https://", true) && !url.startsWith("http://", true)) {
-            showToast("Unsupported download link")
+    override fun onDownloadRequested(
+        url: String,
+        contentDisposition: String?,
+        mimeType: String?,
+        contentLength: Long,
+        userAgent: String?,
+        referer: String?,
+        isPrivate: Boolean
+    ) {
+        val isIndo = _uiState.value.settings.language == AppLanguage.INDONESIAN
+        if (!AppDownloadManager.isAllowedDownloadUrl(url)) {
+            val msg = if (url.startsWith("http://", true)) {
+                if (isIndo) "Unduhan HTTP tidak terenkripsi diblokir (wajib HTTPS)"
+                else "Unencrypted HTTP downloads are blocked (HTTPS required)"
+            } else {
+                if (isIndo) "Tautan unduhan tidak didukung" else "Unsupported download link"
+            }
+            showToast(msg)
             return
         }
         val suggested = downloadManager.guessFileName(url, contentDisposition, mimeType)
@@ -2222,7 +2348,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                         suggestedFileName = suggested,
                         contentDisposition = contentDisposition,
                         mimeType = mimeType,
-                        contentLengthBytes = contentLength.coerceAtLeast(0L)
+                        contentLengthBytes = contentLength.coerceAtLeast(0L),
+                        userAgent = userAgent,
+                        referer = referer,
+                        isPrivate = isPrivate
                     )
                 )
             }
@@ -2232,7 +2361,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 contentDisposition = contentDisposition,
                 mimeType = mimeType,
                 targetDirPath = _uiState.value.settings.preferredDownloadStoragePath.ifBlank { null },
-                estimatedSizeBytes = contentLength.coerceAtLeast(0L)
+                estimatedSizeBytes = contentLength.coerceAtLeast(0L),
+                userAgent = userAgent,
+                referer = referer,
+                isPrivate = isPrivate
             )
             if (savedName != null) {
                 showToast("Downloading $savedName")
@@ -2302,7 +2434,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             return
         }
         viewModelScope.launch(Dispatchers.Main.immediate) {
-            if (parentTab != null && !parentTab.isHome && !parentTab.isSuspended) {
+            if (parentTab != null && !parentTab.isHome && !parentTab.isSuspended && !parentTab.isPrivate) {
                 webViewPool.saveLiveTabState(parentTab.id)
                 webViewPool.captureThumbnail(parentTab.id)
             }
@@ -2320,7 +2452,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val parentTab = state.tabs.firstOrNull { it.id == sourceTabId }
         val isPriv = parentTab?.isPrivate ?: state.activeTab.isPrivate
         val group = if (isPriv) "Private" else (parentTab?.groupName ?: "General")
-        if (parentTab != null && !parentTab.isHome && !parentTab.isSuspended) {
+        if (parentTab != null && !parentTab.isHome && !parentTab.isSuspended && !parentTab.isPrivate) {
             webViewPool.saveLiveTabState(parentTab.id)
             webViewPool.captureThumbnail(parentTab.id)
         }
@@ -2447,7 +2579,15 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             )
             return
         }
-        onDownloadRequested(imageUrl, null, null, 0L)
+        val active = _uiState.value.activeTab
+        onDownloadRequested(
+            url = imageUrl,
+            contentDisposition = null,
+            mimeType = null,
+            contentLength = 0L,
+            referer = active.url.takeIf { it.startsWith("https://", true) },
+            isPrivate = active.isPrivate
+        )
     }
 
     fun addActiveTabToHomeScreen() {

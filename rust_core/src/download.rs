@@ -279,6 +279,72 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// Computes smoothed download throughput (bytes/sec) using an EMA (alpha = 0.35).
+pub fn update_ema_speed_bps(prev_bps: u64, delta_bytes: u64, elapsed_ms: u64) -> u64 {
+    if elapsed_ms == 0 {
+        return prev_bps;
+    }
+    let instant_bps = delta_bytes.saturating_mul(1000) / elapsed_ms;
+    if prev_bps == 0 {
+        instant_bps
+    } else {
+        (instant_bps.saturating_mul(35).saturating_add(prev_bps.saturating_mul(65))) / 100
+    }
+}
+
+/// Estimates remaining seconds for a download; returns None if total or speed is unknown.
+pub fn estimate_eta_seconds(
+    downloaded_bytes: u64,
+    total_bytes: u64,
+    speed_bps: u64,
+) -> Option<u64> {
+    if total_bytes == 0 || speed_bps == 0 {
+        return None;
+    }
+    if downloaded_bytes >= total_bytes {
+        return Some(0);
+    }
+    let remaining = total_bytes - downloaded_bytes;
+    Some(remaining.div_ceil(speed_bps))
+}
+
+/// Formats ETA seconds into compact human-readable form (e.g. "45s", "2m 10s", "1h 5m").
+pub fn format_eta_seconds(eta_secs: u64, indonesian: bool) -> String {
+    if eta_secs < 60 {
+        return if indonesian {
+            format!("{eta_secs}d")
+        } else {
+            format!("{eta_secs}s")
+        };
+    }
+    if eta_secs < 3600 {
+        let mins = eta_secs / 60;
+        let secs = eta_secs % 60;
+        return if secs > 0 {
+            if indonesian {
+                format!("{mins}m {secs}d")
+            } else {
+                format!("{mins}m {secs}s")
+            }
+        } else {
+            format!("{mins}m")
+        };
+    }
+    let hours = eta_secs / 3600;
+    let mins = (eta_secs % 3600) / 60;
+    if mins > 0 {
+        if indonesian {
+            format!("{hours}j {mins}m")
+        } else {
+            format!("{hours}h {mins}m")
+        }
+    } else if indonesian {
+        format!("{hours}j")
+    } else {
+        format!("{hours}h")
+    }
+}
+
 /// Pure-Rust FIPS 180-4 SHA-256 implementation (zero external crate bloat).
 pub fn sha256_hex(data: &[u8]) -> String {
     const K: [u32; 64] = [
@@ -397,5 +463,25 @@ mod tests {
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(2048), "2.0 KB");
         assert_eq!(format_bytes(19 * 1024 * 1024), "19.0 MB");
+    }
+
+    #[test]
+    fn computes_ema_speed_and_eta() {
+        assert_eq!(update_ema_speed_bps(0, 500_000, 1000), 500_000);
+        // 35% of 1_000_000 + 65% of 500_000 = 350_000 + 325_000 = 675_000
+        assert_eq!(update_ema_speed_bps(500_000, 1_000_000, 1000), 675_000);
+        assert_eq!(update_ema_speed_bps(500_000, 100, 0), 500_000);
+
+        assert_eq!(estimate_eta_seconds(0, 0, 1000), None);
+        assert_eq!(estimate_eta_seconds(500, 1000, 0), None);
+        assert_eq!(estimate_eta_seconds(1000, 1000, 500), Some(0));
+        assert_eq!(estimate_eta_seconds(250, 1000, 500), Some(2)); // ceil(750/500)
+
+        assert_eq!(format_eta_seconds(45, false), "45s");
+        assert_eq!(format_eta_seconds(45, true), "45d");
+        assert_eq!(format_eta_seconds(130, false), "2m 10s");
+        assert_eq!(format_eta_seconds(130, true), "2m 10d");
+        assert_eq!(format_eta_seconds(3660, false), "1h 1m");
+        assert_eq!(format_eta_seconds(3660, true), "1j 1m");
     }
 }

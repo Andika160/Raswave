@@ -149,12 +149,14 @@ object MemorySaverManager {
             totalRamMb <= 2300L -> "2GB_TIER"
             totalRamMb <= 3400L -> "3GB_TIER"
             totalRamMb <= 5200L -> "4GB_TIER"
+            totalRamMb <= 6800L -> "6GB_TIER"
             else -> "8GB_PLUS_TIER"
         }
         val (tierTabs, tierThumbs, tierFavicons, tierCacheMb) = when (tier) {
             "2GB_TIER" -> listOf(1, 4, 24, 32)
             "3GB_TIER" -> listOf(2, 6, 36, 64)
             "4GB_TIER" -> listOf(3, 10, 48, 96)
+            "6GB_TIER" -> listOf(4, 12, 56, 128)
             else -> listOf(6, 14, 64, 160)
         }
 

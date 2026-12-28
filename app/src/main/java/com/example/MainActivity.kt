@@ -343,6 +343,7 @@ class MainActivity : ComponentActivity() {
 
                 Box(modifier = Modifier.fillMaxSize()) {
                     if (fullscreenView != null) {
+                        val activeFullscreen = fullscreenView!!
                         AndroidView(
                             modifier = Modifier.fillMaxSize(),
                             factory = { ctx ->
@@ -351,9 +352,19 @@ class MainActivity : ComponentActivity() {
                                         ViewGroup.LayoutParams.MATCH_PARENT,
                                         ViewGroup.LayoutParams.MATCH_PARENT
                                     )
-                                    val v = fullscreenView!!
-                                    (v.parent as? ViewGroup)?.removeView(v)
-                                    addView(v)
+                                }
+                            },
+                            update = { container ->
+                                if (container.childCount != 1 || container.getChildAt(0) !== activeFullscreen) {
+                                    container.removeAllViews()
+                                    (activeFullscreen.parent as? ViewGroup)?.removeView(activeFullscreen)
+                                    container.addView(
+                                        activeFullscreen,
+                                        FrameLayout.LayoutParams(
+                                            ViewGroup.LayoutParams.MATCH_PARENT,
+                                            ViewGroup.LayoutParams.MATCH_PARENT
+                                        )
+                                    )
                                 }
                             }
                         )
@@ -432,7 +443,10 @@ class MainActivity : ComponentActivity() {
                                     onRemoveCustomWallpaper = viewModel::removeCustomWallpaper,
                                     onTranslatePage = { targetLang -> viewModel.translateActiveTab(targetLangCode = targetLang) },
                                     onUndoTranslation = { viewModel.undoTabTranslation() },
-                                    onDismissTranslateBar = { viewModel.dismissTranslateBar() }
+                                    onDismissTranslateBar = { viewModel.dismissTranslateBar() },
+                                    onSelectReaderTheme = viewModel::setReaderTheme,
+                                    onAdjustReaderFontSize = viewModel::adjustReaderFontSize,
+                                    onExitReaderMode = viewModel::activateReaderMode
                                 )
                             }
 
@@ -446,7 +460,11 @@ class MainActivity : ComponentActivity() {
                                 onPinTab = viewModel::togglePinTab,
                                 onSuspendTab = viewModel::suspendTab,
                                 onRestoreClosed = viewModel::restoreLastClosedTab,
-                                onCloseAll = viewModel::closeAllTabs
+                                onCloseAll = viewModel::closeAllTabs,
+                                onRestoreClosedById = viewModel::restoreClosedTabById,
+                                onMoveTabToGroup = viewModel::moveTabToGroup,
+                                onRenameTabGroup = viewModel::renameTabGroup,
+                                onNewTabInGroup = viewModel::createNewTabInGroup
                             )
 
                             ScreenRoute.PRIVACY -> {
@@ -502,8 +520,11 @@ class MainActivity : ComponentActivity() {
 
                             ScreenRoute.DOWNLOADS -> {
                                 val downloads by viewModel.downloads.collectAsStateWithLifecycle()
+                                val downloadMetrics by viewModel.downloadManager.downloadMetrics.collectAsStateWithLifecycle()
                                 DownloadsScreen(
                                     downloads = downloads,
+                                    downloadMetrics = downloadMetrics,
+                                    appLanguage = state.settings.language,
                                     onBack = { viewModel.navigateTo(ScreenRoute.BROWSER) },
                                     onPause = viewModel.downloadManager::pause,
                                     onResume = viewModel.downloadManager::resume,
@@ -600,7 +621,7 @@ class MainActivity : ComponentActivity() {
                                     putExtra(Intent.EXTRA_TEXT, shareUrl)
                                     putExtra(Intent.EXTRA_SUBJECT, state.activeTab.title)
                                 }
-                                context.startActivity(Intent.createChooser(send, "Share link"))
+                                context.startActivity(Intent.createChooser(send, appStringsFor(state.settings.language).shareLinkTitle))
                             }
                         }
                     )
@@ -660,15 +681,20 @@ class MainActivity : ComponentActivity() {
                 }
 
                 state.securityWarning?.let { warning ->
+                    val strings = LocalAppStrings.current
                     AlertDialog(
                         onDismissRequest = viewModel::dismissSecurityWarning,
-                        title = { Text(if (warning.isCertificateError) "Connection Not Secure" else "Blocked Threat Domain") },
+                        title = {
+                            Text(
+                                if (warning.isCertificateError) strings.connectionNotSecureTitle else strings.blockedThreatDomainTitle
+                            )
+                        },
                         text = {
                             Text("${warning.host}\n\n${warning.reason}")
                         },
                         confirmButton = {
                             Button(onClick = viewModel::dismissSecurityWarning) {
-                                Text("Go Back Safely")
+                                Text(strings.goBackSafelyLabel)
                             }
                         }
                     )

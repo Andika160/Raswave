@@ -333,7 +333,15 @@ interface WebViewCallbacks {
     fun onParamsStripped(count: Int)
     fun onHttpsNavigation(upgraded: Boolean)
     fun onSecurityWarning(warning: SecurityWarningState)
-    fun onDownloadRequested(url: String, contentDisposition: String?, mimeType: String?, contentLength: Long)
+    fun onDownloadRequested(
+        url: String,
+        contentDisposition: String?,
+        mimeType: String?,
+        contentLength: Long,
+        userAgent: String? = null,
+        referer: String? = null,
+        isPrivate: Boolean = false
+    )
     fun onShowFullscreen(view: View, callback: WebChromeClient.CustomViewCallback)
     fun onHideFullscreen()
     fun onRecordHistory(title: String, url: String)
@@ -380,6 +388,9 @@ class WebViewPool(
     private val pendingMainFrameUrls = ConcurrentHashMap<Long, MutableSet<String>>()
     private val lastMainFrameUrl = ConcurrentHashMap<Long, String>()
     private val recentSubresourceUrls = ConcurrentHashMap<Long, MutableSet<String>>()
+    private val privateVisitedOrigins = ConcurrentHashMap.newKeySet<String>()
+    private val pendingStateSaves = ConcurrentHashMap<Long, Runnable>()
+    private val lastStateSaveMeta = ConcurrentHashMap<Long, Pair<String, Long>>()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val fileChooserLock = Any()
     private var pendingFileChooserCallback: ValueCallback<Array<Uri>>? = null
@@ -411,6 +422,16 @@ class WebViewPool(
         }
         pending.add(norm)
         lastMainFrameUrl[tabId] = norm
+        if (callbacks.isTabPrivate(tabId) && (rawUrl.startsWith("https://", true) || rawUrl.startsWith("http://", true))) {
+            runCatching {
+                val uri = Uri.parse(rawUrl)
+                val scheme = uri.scheme?.lowercase().orEmpty()
+                val authority = uri.encodedAuthority?.lowercase().orEmpty()
+                if (scheme.isNotBlank() && authority.isNotBlank()) {
+                    privateVisitedOrigins.add("$scheme://$authority")
+                }
+            }
+        }
     }
 
     private fun recordSubresourceUrl(tabId: Long, rawUrl: String) {
@@ -629,8 +650,12 @@ class WebViewPool(
             saveFormData = false
         }
 
+        // Do NOT mutate global CookieManager.setAcceptCookie(!isPrivate) here:
+        // Android WebView shares a single CookieManager singleton across all instances,
+        // so flipping it breaks cookies for open normal tabs and leaks state back into private tabs.
+        // Keep third-party cookies strictly blocked on private tabs and honor user preference on normal tabs.
         CookieManager.getInstance().apply {
-            setAcceptCookie(!isPrivate)
+            setAcceptCookie(true)
             setAcceptThirdPartyCookies(wv, !isPrivate && !settings.blockThirdPartyCookies)
         }
 
@@ -719,8 +744,16 @@ class WebViewPool(
             }
         }
 
-        wv.setDownloadListener { url, _, contentDisposition, mimeType, contentLength ->
-            callbacks.onDownloadRequested(url, contentDisposition, mimeType, contentLength)
+        wv.setDownloadListener { url, userAgent, contentDisposition, mimeType, contentLength ->
+            callbacks.onDownloadRequested(
+                url = url,
+                contentDisposition = contentDisposition,
+                mimeType = mimeType,
+                contentLength = contentLength,
+                userAgent = userAgent,
+                referer = wv.url,
+                isPrivate = callbacks.isTabPrivate(tabId)
+            )
         }
 
         wv.webViewClient = object : WebViewClient() {
@@ -1053,9 +1086,7 @@ class WebViewPool(
                 val isRecoveryPage = recoveryShownForTabUrl[tabId] == u
                 if (!isRecoveryPage && !callbacks.isTabPrivate(tabId) && u.startsWith("http")) {
                     callbacks.onRecordHistory(title, u)
-                    if (view != null) {
-                        TabStateStore.saveFromWebView(context, tabId, view)
-                    }
+                    scheduleStateSave(tabId, u)
                 }
             }
 
@@ -1176,6 +1207,7 @@ class WebViewPool(
             }
 
             override fun onReceivedIcon(view: WebView?, icon: android.graphics.Bitmap?) {
+                if (callbacks.isTabPrivate(tabId)) return
                 val host = currentPageHosts[tabId].orEmpty()
                 if (host.isNotBlank() && icon != null) {
                     VisualCache.saveFavicon(context, host, icon)
@@ -1200,8 +1232,12 @@ class WebViewPool(
                 val allowedResources = resources.filter { res ->
                     when (res) {
                         PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID -> {
-                            NativeBridge.evaluateSitePermission(origin, "PROTECTED_MEDIA", isPrivate)?.allowed
-                                ?: origin.startsWith("https://", true)
+                            if (isPrivate) {
+                                false
+                            } else {
+                                NativeBridge.evaluateSitePermission(origin, "PROTECTED_MEDIA", isPrivate = false)?.allowed
+                                    ?: false
+                            }
                         }
                         else -> {
                             val code = when (res) {
@@ -1315,18 +1351,42 @@ class WebViewPool(
         }
     }
 
+    private fun scheduleStateSave(tabId: Long, url: String) {
+        val now = System.currentTimeMillis()
+        val prev = lastStateSaveMeta[tabId]
+        if (prev != null && prev.first == url && (now - prev.second) < 30_000L) {
+            return
+        }
+        pendingStateSaves.remove(tabId)?.let { mainHandler.removeCallbacks(it) }
+        val task = Runnable {
+            pendingStateSaves.remove(tabId)
+            if (callbacks.isTabPrivate(tabId)) return@Runnable
+            val liveWv = pool[tabId] ?: return@Runnable
+            TabStateStore.saveFromWebView(context, tabId, liveWv)?.let { snap ->
+                lastStateSaveMeta[tabId] = snap.url to System.currentTimeMillis()
+            }
+        }
+        pendingStateSaves[tabId] = task
+        mainHandler.postDelayed(task, 1_200L)
+    }
+
     fun saveLiveTabState(tabId: Long): LiveTabSnapshot? {
+        pendingStateSaves.remove(tabId)?.let { mainHandler.removeCallbacks(it) }
         if (callbacks.isTabPrivate(tabId)) return null
         val wv = pool[tabId] ?: return null
-        return TabStateStore.saveFromWebView(context, tabId, wv)
+        return TabStateStore.saveFromWebView(context, tabId, wv)?.also { snap ->
+            lastStateSaveMeta[tabId] = snap.url to System.currentTimeMillis()
+        }
     }
 
     fun saveAllLiveStates(tabs: List<TabItem>): Map<Long, LiveTabSnapshot> {
         val result = mutableMapOf<Long, LiveTabSnapshot>()
         tabs.forEach { tab ->
+            pendingStateSaves.remove(tab.id)?.let { mainHandler.removeCallbacks(it) }
             if (!tab.isPrivate && !tab.isHome && !tab.isSuspended) {
                 val wv = pool[tab.id] ?: return@forEach
                 TabStateStore.saveFromWebView(context, tab.id, wv)?.let { snap ->
+                    lastStateSaveMeta[tab.id] = snap.url to System.currentTimeMillis()
                     result[tab.id] = snap
                 }
             }
@@ -1403,6 +1463,8 @@ class WebViewPool(
     }
 
     private fun injectMatchingExtensions(wv: WebView, url: String, phase: ExtensionRunAt) {
+        val host = UrlSanitizer.extractHost(url)
+        if (isAuthHost(host)) return
         val active = callbacks.getEnabledExtensions()
         if (active.isEmpty()) return
         active.forEach { ext ->
@@ -1833,6 +1895,8 @@ class WebViewPool(
     }
 
     fun suspendTab(tabId: Long) {
+        pendingStateSaves.remove(tabId)?.let { mainHandler.removeCallbacks(it) }
+        lastStateSaveMeta.remove(tabId)
         cancelPendingFileChooser(onlyForTabId = tabId)
         clearTabUrlTracking(tabId)
         currentPageHosts.remove(tabId)
@@ -1864,11 +1928,25 @@ class WebViewPool(
             }
             suspendTab(id)
         }
-        if (!hasRemainingNormalTabs) {
-            runCatching {
-                WebStorage.getInstance().deleteAllData()
+        val originsToWipe = privateVisitedOrigins.toList()
+        privateVisitedOrigins.clear()
+        runCatching {
+            val storage = WebStorage.getInstance()
+            if (!hasRemainingNormalTabs) {
+                storage.deleteAllData()
                 CookieManager.getInstance().removeSessionCookies(null)
                 CookieManager.getInstance().flush()
+            } else {
+                val activeNormalHosts = pool.keys
+                    .filterNot { callbacks.isTabPrivate(it) }
+                    .mapNotNull { currentPageHosts[it]?.takeIf(String::isNotBlank) }
+                    .toSet()
+                originsToWipe.forEach { origin ->
+                    val originHost = UrlSanitizer.extractHost(origin)
+                    if (originHost.isBlank() || originHost !in activeNormalHosts) {
+                        storage.deleteOrigin(origin)
+                    }
+                }
             }
         }
     }
