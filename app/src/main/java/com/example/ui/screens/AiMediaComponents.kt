@@ -57,17 +57,39 @@ import java.util.Locale
 
 class AiSpeechController(
     private val context: Context,
-    private val onSpeakingChanged: (Long?) -> Unit
+    private val onSpeakingChanged: (Long?) -> Unit,
+    private val onSpeechError: () -> Unit = {}
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var ready = false
+    private var initFailed = false
     private var tts: TextToSpeech? = null
     private var currentMessageId: Long? = null
+    private var pendingSpeak: Triple<Long, String, AppLanguage>? = null
 
     init {
         tts = runCatching {
             TextToSpeech(context.applicationContext) { status ->
-                ready = status == TextToSpeech.SUCCESS
+                mainHandler.post {
+                    if (status == TextToSpeech.SUCCESS) {
+                        ready = true
+                        initFailed = false
+                        val pending = pendingSpeak
+                        pendingSpeak = null
+                        val engine = tts
+                        if (pending != null && engine != null) {
+                            speakInternal(engine, pending.first, pending.second, pending.third)
+                        }
+                    } else {
+                        ready = false
+                        initFailed = true
+                        val hadPending = pendingSpeak != null
+                        pendingSpeak = null
+                        currentMessageId = null
+                        onSpeakingChanged(null)
+                        if (hadPending) onSpeechError()
+                    }
+                }
             }.apply {
                 setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {}
@@ -83,6 +105,7 @@ class AiSpeechController(
                         mainHandler.post {
                             currentMessageId = null
                             onSpeakingChanged(null)
+                            onSpeechError()
                         }
                     }
 
@@ -90,39 +113,67 @@ class AiSpeechController(
                         mainHandler.post {
                             currentMessageId = null
                             onSpeakingChanged(null)
+                            onSpeechError()
                         }
                     }
                 })
             }
         }.getOrNull()
+        if (tts == null) {
+            initFailed = true
+        }
     }
 
     fun toggleSpeak(messageId: Long, rawText: String, language: AppLanguage) {
-        val engine = tts ?: return
         if (currentMessageId == messageId) {
             stop()
             return
         }
         val cleanText = AiMediaHelper.stripMarkdownForSpeech(rawText)
         if (cleanText.isBlank()) return
-        if (!ready) {
+        val engine = tts
+        if (engine == null || initFailed) {
+            onSpeechError()
             return
         }
+        if (!ready) {
+            pendingSpeak = Triple(messageId, cleanText, language)
+            return
+        }
+        speakInternal(engine, messageId, cleanText, language)
+    }
+
+    private fun speakInternal(
+        engine: TextToSpeech,
+        messageId: Long,
+        cleanText: String,
+        language: AppLanguage
+    ) {
         val targetLocale = if (language == AppLanguage.INDONESIAN) {
             Locale("id", "ID")
         } else {
             Locale.US
         }
-        val langResult = engine.isLanguageAvailable(targetLocale)
-        if (langResult >= TextToSpeech.LANG_AVAILABLE) {
-            engine.language = targetLocale
+        runCatching {
+            val langResult = engine.isLanguageAvailable(targetLocale)
+            if (langResult >= TextToSpeech.LANG_AVAILABLE) {
+                engine.language = targetLocale
+            }
         }
         currentMessageId = messageId
         onSpeakingChanged(messageId)
-        engine.speak(cleanText.take(3_900), TextToSpeech.QUEUE_FLUSH, null, "ai_msg_$messageId")
+        val result = runCatching {
+            engine.speak(cleanText.take(3_900), TextToSpeech.QUEUE_FLUSH, null, "ai_msg_$messageId")
+        }.getOrDefault(TextToSpeech.ERROR)
+        if (result == TextToSpeech.ERROR) {
+            currentMessageId = null
+            onSpeakingChanged(null)
+            onSpeechError()
+        }
     }
 
     fun stop() {
+        pendingSpeak = null
         runCatching { tts?.stop() }
         currentMessageId = null
         onSpeakingChanged(null)
@@ -136,11 +187,17 @@ class AiSpeechController(
 }
 
 @Composable
-fun rememberAiSpeechController(): Pair<AiSpeechController, Long?> {
+fun rememberAiSpeechController(
+    onSpeechError: () -> Unit = {}
+): Pair<AiSpeechController, Long?> {
     val context = LocalContext.current
     var speakingMessageId by remember { mutableStateOf<Long?>(null) }
     val controller = remember(context) {
-        AiSpeechController(context) { id -> speakingMessageId = id }
+        AiSpeechController(
+            context = context,
+            onSpeakingChanged = { id -> speakingMessageId = id },
+            onSpeechError = onSpeechError
+        )
     }
     DisposableEffect(controller) {
         onDispose { controller.release() }

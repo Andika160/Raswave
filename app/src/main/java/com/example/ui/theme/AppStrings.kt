@@ -379,6 +379,7 @@ interface AppStrings {
     val aiImageUnsupported: String
     val aiReadAloudDesc: String
     val aiStopSpeakingDesc: String
+    val aiTtsNotAvailable: String
     val aiPhotoAttachedLabel: String
     val aiPreparingImage: String
 }
@@ -724,6 +725,7 @@ object EnglishStrings : AppStrings {
     override val aiImageUnsupported = "Unsupported image format. Choose JPG, PNG, or WebP."
     override val aiReadAloudDesc = "Read answer aloud"
     override val aiStopSpeakingDesc = "Stop speaking"
+    override val aiTtsNotAvailable = "Text-to-speech engine is not available on this device."
     override val aiPhotoAttachedLabel = "Photo attached"
     override val aiPreparingImage = "Preparing photo..."
 }
@@ -1069,6 +1071,7 @@ object IndonesianStrings : AppStrings {
     override val aiImageUnsupported = "Format gambar tidak didukung. Pilih JPG, PNG, atau WebP."
     override val aiReadAloudDesc = "Bacakan jawaban"
     override val aiStopSpeakingDesc = "Hentikan suara"
+    override val aiTtsNotAvailable = "Mesin Text-to-Speech tidak tersedia di perangkat ini."
     override val aiPhotoAttachedLabel = "Foto terlampir"
     override val aiPreparingImage = "Menyiapkan foto..."
 }

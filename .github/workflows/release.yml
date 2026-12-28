@@ -41,15 +41,33 @@ jobs:
           ls -lh app/src/main/jniLibs/arm64-v8a/librustlight_core.so app/src/main/jniLibs/armeabi-v7a/librustlight_core.so
       - name: Verify Firebase configuration
         env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
           GOOGLE_SERVICES_JSON_B64: ${{ secrets.GOOGLE_SERVICES_JSON_B64 }}
         run: |
-          if [ ! -f app/google-services.json ] && [ -n "${GOOGLE_SERVICES_JSON_B64:-}" ]; then
-            echo "$GOOGLE_SERVICES_JSON_B64" | tr -d '[:space:]' | base64 -d > app/google-services.json
+          if [ ! -s app/google-services.json ]; then
+            if [ -n "${GOOGLE_SERVICES_JSON:-}" ]; then
+              printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
+            elif [ -n "${GOOGLE_SERVICES_JSON_B64:-}" ]; then
+              printf '%s' "$GOOGLE_SERVICES_JSON_B64" | tr -d '[:space:]' | base64 -d > app/google-services.json
+            fi
           fi
           if [ ! -s app/google-services.json ]; then
-            echo "::error::app/google-services.json tidak ditemukan. Commit app/google-services.json atau tambahkan secret GOOGLE_SERVICES_JSON_B64 agar Firebase AI Mode aktif di APK rilis."
+            echo "::error::app/google-services.json tidak ditemukan. Simpan isi JSON dari app/google-services.json ke GitHub Secret GOOGLE_SERVICES_JSON (atau GOOGLE_SERVICES_JSON_B64), atau unggah app/google-services.json ke repo agar Firebase AI Mode aktif di APK rilis."
             exit 1
           fi
+          python3 - <<'PY'
+          import json, sys
+          with open("app/google-services.json", "r", encoding="utf-8") as f:
+              data = json.load(f)
+          pkgs = [
+              c.get("client_info", {}).get("android_client_info", {}).get("package_name")
+              for c in data.get("client", [])
+          ]
+          if "com.diz.raswave" not in pkgs:
+              print("::error::app/google-services.json tidak berisi package com.diz.raswave", file=sys.stderr)
+              sys.exit(1)
+          print("Firebase configuration verified for com.diz.raswave")
+          PY
       - run: echo "${{ secrets.KEYSTORE_B64 }}" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/rilis.jks"
       - run: |
           export VERSION_NAME=$(tr -d '[:space:]' < version.txt)

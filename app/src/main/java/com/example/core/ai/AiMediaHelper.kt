@@ -115,7 +115,8 @@ object AiMediaHelper {
         fallbackThumbnail: Bitmap?,
         fallbackLabel: String = "Photo",
         maxDimensionPx: Int = MAX_DIMENSION_PX,
-        maxBytes: Int = AiCoreEngine.MAX_IMAGE_BYTES.toInt()
+        maxBytes: Int = AiCoreEngine.MAX_IMAGE_BYTES.toInt(),
+        fallbackDataUri: Uri? = null
     ): AiImagePrepareResult = withContext(Dispatchers.IO) {
         try {
             // 1. Prefer reading directly from the File we own (avoids OEM ContentResolver revocation issues).
@@ -153,7 +154,21 @@ object AiMediaHelper {
                 }
             }
 
-            // 3. Last-resort fallback if an OEM camera returned a thumbnail Bitmap in Intent extras instead of writing EXTRA_OUTPUT.
+            // 3. Fallback to any MediaStore / content URI returned by OEM camera apps in intent.data.
+            if (fallbackDataUri != null && fallbackDataUri != uri) {
+                val dataUriResult = decodeAndCompressImage(
+                    context = context,
+                    uri = fallbackDataUri,
+                    fallbackLabel = fallbackLabel,
+                    maxDimensionPx = maxDimensionPx,
+                    maxBytes = maxBytes
+                )
+                if (dataUriResult is AiImagePrepareResult.Success) {
+                    return@withContext dataUriResult
+                }
+            }
+
+            // 4. Last-resort fallback if an OEM camera returned a thumbnail Bitmap in Intent extras instead of writing EXTRA_OUTPUT.
             if (fallbackThumbnail != null && !fallbackThumbnail.isRecycled) {
                 return@withContext compressAndValidateBitmap(
                     source = fallbackThumbnail,
@@ -240,15 +255,13 @@ object AiMediaHelper {
     ): AiImagePrepareResult = withContext(Dispatchers.IO) {
         try {
             val resolver = context.contentResolver
-            val rawMime = resolver.getType(uri)?.lowercase().orEmpty()
-            val normalizedMime = if (rawMime.isBlank() || rawMime == "application/octet-stream" || rawMime == "image/*") {
-                "image/jpeg"
-            } else {
-                rawMime
-            }
-            val mimeCheck = AiCoreEngine.validateImageAttachment(normalizedMime, 1L)
-            if (mimeCheck == "UNSUPPORTED_IMAGE_TYPE") {
-                return@withContext AiImagePrepareResult.UnsupportedType
+            val rawMime = resolver.getType(uri)?.lowercase()?.trim().orEmpty()
+            // Allow any image/* format (AVIF, BMP, GIF, HEIC, etc.) to be decoded and re-encoded to JPEG;
+            // reject explicitly non-image MIME types (e.g. application/pdf, video/*) upfront via Rust Core.
+            if (rawMime.isNotBlank() && rawMime != "application/octet-stream" && !rawMime.startsWith("image/")) {
+                if (AiCoreEngine.validateImageAttachment(rawMime, 1L) == "UNSUPPORTED_IMAGE_TYPE") {
+                    return@withContext AiImagePrepareResult.UnsupportedType
+                }
             }
 
             val decoded = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {

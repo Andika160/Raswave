@@ -609,9 +609,9 @@ class AiModeTest {
     }
 
     @Test
-    fun `app version is bumped to 1_19_1 following Raswave versioning scheme`() {
-        assertEquals("1.19.1", BuildConfig.VERSION_NAME)
-        assertEquals(1_019_001, BuildConfig.VERSION_CODE)
+    fun `app version is bumped to 1_19_2 following Raswave versioning scheme`() {
+        assertEquals("1.19.2", BuildConfig.VERSION_NAME)
+        assertEquals(1_019_002, BuildConfig.VERSION_CODE)
     }
 
     @Test
@@ -822,7 +822,24 @@ class AiModeTest {
         assertEquals("image/jpeg", (fileResult as AiImagePrepareResult.Success).attachment.mimeType)
         tempFile.delete()
 
-        // 3. Fallback thumbnail succeeds if OEM camera returned empty file + Intent extra bitmap
+        // 3. Fallback data URI (OEM camera returning URI in intent.data instead of writing EXTRA_OUTPUT) succeeds
+        val oemDataFile = File(ctx.cacheDir, "test_oem_data_${System.nanoTime()}.png")
+        FileOutputStream(oemDataFile).use { out ->
+            sampleBmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+        }
+        val oemDataResult = AiMediaHelper.decodeAndCompressCameraResult(
+            context = ctx,
+            filePath = null,
+            uri = null,
+            fallbackThumbnail = null,
+            fallbackLabel = "Foto OEM",
+            fallbackDataUri = android.net.Uri.fromFile(oemDataFile)
+        )
+        assertTrue(oemDataResult is AiImagePrepareResult.Success)
+        assertEquals("image/jpeg", (oemDataResult as AiImagePrepareResult.Success).attachment.mimeType)
+        oemDataFile.delete()
+
+        // 4. Fallback thumbnail succeeds if OEM camera returned empty file + Intent extra bitmap
         val thumbResult = AiMediaHelper.decodeAndCompressCameraResult(
             context = ctx,
             filePath = null,
@@ -832,7 +849,7 @@ class AiModeTest {
         )
         assertTrue(thumbResult is AiImagePrepareResult.Success)
 
-        // 4. Missing file + no thumbnail returns Failed with diagnostic detail
+        // 5. Missing file + no thumbnail returns Failed with diagnostic detail
         val emptyResult = AiMediaHelper.decodeAndCompressCameraResult(
             context = ctx,
             filePath = null,

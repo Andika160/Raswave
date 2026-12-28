@@ -198,7 +198,9 @@ fun AiModeScreen(
     var pendingCameraUriString by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingCameraFilePath by rememberSaveable { mutableStateOf<String?>(null) }
     val listState = rememberLazyListState()
-    val (speechController, speakingMessageId) = rememberAiSpeechController()
+    val (speechController, speakingMessageId) = rememberAiSpeechController(
+        onSpeechError = { onShowStatusNote(strings.aiTtsNotAvailable) }
+    )
 
     val isIndonesian = settings.language == AppLanguage.INDONESIAN
     val selectedModel = remember(settings.aiModelId) {
@@ -259,6 +261,9 @@ fun AiModeScreen(
             f.exists() && f.length() > 0L
         }.getOrDefault(false)
 
+        val returnedDataUri = activityResult.data?.data
+            ?: activityResult.data?.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
+
         val extraThumb: Bitmap? = activityResult.data?.let { data ->
             runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -270,7 +275,7 @@ fun AiModeScreen(
             }.getOrNull()
         }
 
-        if (activityResult.resultCode == Activity.RESULT_OK || fileHasData || extraThumb != null) {
+        if (activityResult.resultCode == Activity.RESULT_OK || fileHasData || returnedDataUri != null || extraThumb != null) {
             isPreparingImage = true
             uiScope.launch {
                 val result = AiMediaHelper.decodeAndCompressCameraResult(
@@ -278,7 +283,8 @@ fun AiModeScreen(
                     filePath = filePath,
                     uri = uri,
                     fallbackThumbnail = extraThumb,
-                    fallbackLabel = if (isIndonesian) "Foto Kamera" else "Camera Photo"
+                    fallbackLabel = if (isIndonesian) "Foto Kamera" else "Camera Photo",
+                    fallbackDataUri = returnedDataUri
                 )
                 handleImagePrepareResult(result)
             }
@@ -399,7 +405,7 @@ fun AiModeScreen(
 
     val sendCurrentPrompt: () -> Unit = {
         val text = promptInput.trim()
-        if ((text.isNotEmpty() || aiState.attachedImage != null) && !aiState.isBusy) {
+        if ((text.isNotEmpty() || aiState.attachedImage != null) && !aiState.isBusy && !isPreparingImage) {
             speechController.stop()
             promptInput = ""
             onSubmitPrompt(text)
@@ -945,9 +951,13 @@ fun AiModeScreen(
             onDismiss = onDismissAttachmentSheet,
             onPickImages = {
                 onDismissAttachmentSheet()
-                photoPickerLauncher.launch(
-                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                )
+                runCatching {
+                    photoPickerLauncher.launch(
+                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                    )
+                }.onFailure { err ->
+                    onShowStatusNote("${strings.aiImageLoadFailed} (${err.javaClass.simpleName})")
+                }
             },
             onTakePhoto = launchCameraWithPermission
         )
@@ -1995,7 +2005,7 @@ private fun AiPromptInputBar(
                         cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                         maxLines = 4,
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                        keyboardActions = KeyboardActions(onSend = { if (!isBusy && hasContentOrImage) onSend() }),
+                        keyboardActions = KeyboardActions(onSend = { if (!isBusy && !isPreparingImage && hasContentOrImage) onSend() }),
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("ai_prompt_input")
