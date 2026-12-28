@@ -40,7 +40,9 @@ object AiCoreEngine {
         val mimeOk = normalized == "image/jpeg" ||
             normalized == "image/jpg" ||
             normalized == "image/png" ||
-            normalized == "image/webp"
+            normalized == "image/webp" ||
+            normalized == "image/heic" ||
+            normalized == "image/heif"
         if (!mimeOk) return "UNSUPPORTED_IMAGE_TYPE"
         if (sizeBytes <= 0L) return "EMPTY_IMAGE"
         if (sizeBytes > MAX_IMAGE_BYTES) return "IMAGE_TOO_LARGE"

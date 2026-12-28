@@ -89,7 +89,7 @@ pub extern "system" fn Java_com_example_core_NativeBridge_nativeEngineVersion(
     env: JNIEnv,
     _class: JClass,
 ) -> jstring {
-    string_to_jstring(&env, "rustlight_core 1.19.0-core (Rust JNI)")
+    string_to_jstring(&env, "rustlight_core 1.19.1-core (Rust JNI)")
 }
 
 #[no_mangle]

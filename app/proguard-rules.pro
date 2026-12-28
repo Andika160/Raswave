@@ -29,6 +29,15 @@
     native <methods>;
 }
 
+# Keep Firebase initialization, options, App Check, and AI Logic components intact under R8
+-keep class com.google.firebase.provider.FirebaseInitProvider { *; }
+-keep class com.google.firebase.FirebaseApp { *; }
+-keep class com.google.firebase.FirebaseOptions { *; }
+-keep class com.google.firebase.FirebaseOptions$Builder { *; }
+-keep class * implements com.google.firebase.components.ComponentRegistrar { *; }
+-keep class com.google.firebase.appcheck.** { *; }
+-keep class com.google.firebase.ai.** { *; }
+
 # Silence optional OkHttp/Conscrypt platform warnings under R8
 -dontwarn okhttp3.**
 -dontwarn okio.**

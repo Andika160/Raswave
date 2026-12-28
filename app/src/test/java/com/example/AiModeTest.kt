@@ -12,8 +12,11 @@ import com.example.core.ai.AiChatMessage
 import com.example.core.ai.AiCoreEngine
 import com.example.core.ai.AiGenerationStatus
 import com.example.core.ai.AiImageAttachment
+import com.example.core.ai.AiImagePrepareResult
 import com.example.core.ai.AiInferenceBackend
 import com.example.core.ai.AiMediaHelper
+import java.io.File
+import java.io.FileOutputStream
 import com.example.core.ai.AiMode
 import com.example.core.ai.AiModeController
 import com.example.core.ai.AiServerQuotaStatus
@@ -606,9 +609,9 @@ class AiModeTest {
     }
 
     @Test
-    fun `app version is bumped to 1_19_0 following Raswave versioning scheme`() {
-        assertEquals("1.19.0", BuildConfig.VERSION_NAME)
-        assertEquals(1_019_000, BuildConfig.VERSION_CODE)
+    fun `app version is bumped to 1_19_1 following Raswave versioning scheme`() {
+        assertEquals("1.19.1", BuildConfig.VERSION_NAME)
+        assertEquals(1_019_001, BuildConfig.VERSION_CODE)
     }
 
     @Test
@@ -793,5 +796,79 @@ class AiModeTest {
         assertEquals("sample.jpg", controller.state.value.messages.first().attachmentLabel)
         assertEquals("Ini adalah foto uji.", controller.state.value.messages.last().content)
         assertTrue(controller.state.value.statusNote.orEmpty().contains("Vision"))
+    }
+
+    @Test
+    fun `heic validation, camera file decode, fallback thumbnail, and firebase uninitialized message work cleanly`() = runBlocking {
+        // 1. HEIC/HEIF allowed before JPEG re-encode
+        assertEquals("OK", AiCoreEngine.validateImageAttachment("image/heic", 1024L))
+        assertEquals("OK", AiCoreEngine.validateImageAttachment("IMAGE/HEIF", 2048L))
+
+        // 2. Direct camera File decode succeeds even without ContentResolver URI
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val tempFile = File(ctx.cacheDir, "test_cam_${System.nanoTime()}.jpg")
+        val sampleBmp = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888)
+        FileOutputStream(tempFile).use { out ->
+            sampleBmp.compress(Bitmap.CompressFormat.JPEG, 90, out)
+        }
+        val fileResult = AiMediaHelper.decodeAndCompressCameraResult(
+            context = ctx,
+            filePath = tempFile.absolutePath,
+            uri = null,
+            fallbackThumbnail = null,
+            fallbackLabel = "Foto Kamera"
+        )
+        assertTrue(fileResult is AiImagePrepareResult.Success)
+        assertEquals("image/jpeg", (fileResult as AiImagePrepareResult.Success).attachment.mimeType)
+        tempFile.delete()
+
+        // 3. Fallback thumbnail succeeds if OEM camera returned empty file + Intent extra bitmap
+        val thumbResult = AiMediaHelper.decodeAndCompressCameraResult(
+            context = ctx,
+            filePath = null,
+            uri = null,
+            fallbackThumbnail = sampleBmp,
+            fallbackLabel = "Foto Kamera"
+        )
+        assertTrue(thumbResult is AiImagePrepareResult.Success)
+
+        // 4. Missing file + no thumbnail returns Failed with diagnostic detail
+        val emptyResult = AiMediaHelper.decodeAndCompressCameraResult(
+            context = ctx,
+            filePath = null,
+            uri = null,
+            fallbackThumbnail = null
+        )
+        assertTrue(emptyResult is AiImagePrepareResult.Failed)
+        assertTrue((emptyResult as AiImagePrepareResult.Failed).detail.isNotBlank())
+
+        // 5. ensureCloudReady=false shows clear Indonesian guidance instead of cryptic crash message
+        var backendCalls = 0
+        val controller = AiModeController(
+            scope = testScope,
+            dao = db.aiConversationDao(),
+            inferenceBackend = object : AiInferenceBackend {
+                override suspend fun streamAnswer(
+                    prompt: String,
+                    history: List<AiChatMessage>,
+                    modelOption: GeminiModelOption,
+                    groundingEnabled: Boolean,
+                    systemInstructionText: String,
+                    attachedImage: AiImageAttachment?,
+                    onChunk: (String, String, List<AiSource>) -> Unit
+                ): GeminiStreamResult {
+                    backendCalls++
+                    return GeminiStreamResult("ok", GroundingStatus.GROUNDING_UNAVAILABLE, emptyList(), emptyList(), modelOption.modelId)
+                }
+            },
+            settingsProvider = { BrowserSettings(language = AppLanguage.INDONESIAN) },
+            pageExtractor = { tab -> ExtractedPageContext(tab.title, tab.url, "", "", "", tab.isPrivate) },
+            ensureCloudReady = { false }
+        )
+        controller.submitSearchPrompt("tes firebase")
+        delay(80)
+        assertEquals(0, backendCalls)
+        assertTrue(controller.state.value.messages.last().isError)
+        assertTrue(controller.state.value.messages.last().content.contains("google-services.json"))
     }
 }

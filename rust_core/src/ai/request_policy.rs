@@ -118,7 +118,7 @@ pub fn validate_image_attachment(mime_type: &str, size_bytes: u64) -> &'static s
     let normalized = mime_type.trim().to_ascii_lowercase();
     let mime_ok = matches!(
         normalized.as_str(),
-        "image/jpeg" | "image/jpg" | "image/png" | "image/webp"
+        "image/jpeg" | "image/jpg" | "image/png" | "image/webp" | "image/heic" | "image/heif"
     );
     if !mime_ok {
         return "UNSUPPORTED_IMAGE_TYPE";
@@ -397,6 +397,8 @@ mod tests {
         assert_eq!(validate_image_attachment("IMAGE/PNG", 2048), "OK");
         assert_eq!(validate_image_attachment("image/webp", DEFAULT_MAX_IMAGE_BYTES), "OK");
         assert_eq!(validate_image_attachment("image/jpg", 512), "OK");
+        assert_eq!(validate_image_attachment("image/heic", 1024), "OK");
+        assert_eq!(validate_image_attachment("image/heif", 1024), "OK");
         assert_eq!(validate_image_attachment("application/pdf", 1024), "UNSUPPORTED_IMAGE_TYPE");
         assert_eq!(validate_image_attachment("image/svg+xml", 1024), "UNSUPPORTED_IMAGE_TYPE");
         assert_eq!(validate_image_attachment("image/jpeg", 0), "EMPTY_IMAGE");

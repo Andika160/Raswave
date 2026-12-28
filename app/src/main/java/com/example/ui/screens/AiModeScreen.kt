@@ -4,7 +4,9 @@ import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.net.Uri
+import android.os.Build
 import android.speech.RecognizerIntent
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -108,6 +110,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -192,7 +195,8 @@ fun AiModeScreen(
     var promptInput by remember { mutableStateOf("") }
     var showClearHistoryConfirm by remember { mutableStateOf(false) }
     var isPreparingImage by remember { mutableStateOf(false) }
-    var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
+    var pendingCameraUriString by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingCameraFilePath by rememberSaveable { mutableStateOf<String?>(null) }
     val listState = rememberLazyListState()
     val (speechController, speakingMessageId) = rememberAiSpeechController()
 
@@ -204,6 +208,23 @@ fun AiModeScreen(
         allTabs.filter { !it.isHome && !it.isPrivate && it.url.isNotBlank() }
     }
 
+    val handleImagePrepareResult: (AiImagePrepareResult) -> Unit = { result ->
+        isPreparingImage = false
+        when (result) {
+            is AiImagePrepareResult.Success -> onImageSelected(result.attachment)
+            AiImagePrepareResult.TooLarge -> onShowStatusNote(strings.aiImageTooLarge)
+            AiImagePrepareResult.UnsupportedType -> onShowStatusNote(strings.aiImageUnsupported)
+            is AiImagePrepareResult.Failed -> {
+                val msg = if (result.detail.isNotBlank()) {
+                    "${strings.aiImageLoadFailed} (${result.detail})"
+                } else {
+                    strings.aiImageLoadFailed
+                }
+                onShowStatusNote(msg)
+            }
+        }
+    }
+
     val handlePickedImageUri: (Uri) -> Unit = { uri ->
         isPreparingImage = true
         uiScope.launch {
@@ -212,13 +233,7 @@ fun AiModeScreen(
                 uri = uri,
                 fallbackLabel = if (isIndonesian) "Foto" else "Photo"
             )
-            isPreparingImage = false
-            when (result) {
-                is AiImagePrepareResult.Success -> onImageSelected(result.attachment)
-                AiImagePrepareResult.TooLarge -> onShowStatusNote(strings.aiImageTooLarge)
-                AiImagePrepareResult.UnsupportedType -> onShowStatusNote(strings.aiImageUnsupported)
-                AiImagePrepareResult.Failed -> onShowStatusNote(strings.aiImageLoadFailed)
-            }
+            handleImagePrepareResult(result)
         }
     }
 
@@ -231,24 +246,57 @@ fun AiModeScreen(
     }
 
     val cameraLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.TakePicture()
-    ) { success ->
-        val uri = pendingCameraUri
-        pendingCameraUri = null
-        if (success && uri != null) {
-            handlePickedImageUri(uri)
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { activityResult ->
+        val filePath = pendingCameraFilePath
+        val uri = pendingCameraUriString?.let { runCatching { Uri.parse(it) }.getOrNull() }
+        pendingCameraFilePath = null
+        pendingCameraUriString = null
+        AiMediaHelper.revokeCameraUriGrants(context, uri)
+
+        val fileHasData = !filePath.isNullOrBlank() && runCatching {
+            val f = java.io.File(filePath)
+            f.exists() && f.length() > 0L
+        }.getOrDefault(false)
+
+        val extraThumb: Bitmap? = activityResult.data?.let { data ->
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    data.getParcelableExtra("data", Bitmap::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    data.getParcelableExtra<Bitmap>("data")
+                }
+            }.getOrNull()
+        }
+
+        if (activityResult.resultCode == Activity.RESULT_OK || fileHasData || extraThumb != null) {
+            isPreparingImage = true
+            uiScope.launch {
+                val result = AiMediaHelper.decodeAndCompressCameraResult(
+                    context = context,
+                    filePath = filePath,
+                    uri = uri,
+                    fallbackThumbnail = extraThumb,
+                    fallbackLabel = if (isIndonesian) "Foto Kamera" else "Camera Photo"
+                )
+                handleImagePrepareResult(result)
+            }
         }
     }
 
     val startCameraCapture: () -> Unit = {
         onDismissAttachmentSheet()
         runCatching {
-            val captureUri = AiMediaHelper.createTempCameraCaptureUri(context)
-            pendingCameraUri = captureUri
-            cameraLauncher.launch(captureUri)
-        }.onFailure {
-            pendingCameraUri = null
-            onShowStatusNote(strings.aiImageLoadFailed)
+            val target = AiMediaHelper.createCameraCaptureTarget(context)
+            pendingCameraFilePath = target.file.absolutePath
+            pendingCameraUriString = target.uri.toString()
+            val intent = AiMediaHelper.createCameraCaptureIntent(context, target.uri)
+            cameraLauncher.launch(intent)
+        }.onFailure { err ->
+            pendingCameraFilePath = null
+            pendingCameraUriString = null
+            onShowStatusNote("${strings.aiImageLoadFailed} (${err.javaClass.simpleName})")
         }
     }
 

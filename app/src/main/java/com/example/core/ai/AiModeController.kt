@@ -32,7 +32,8 @@ class AiModeController(
     private val settingsProvider: () -> BrowserSettings,
     private val pageExtractor: suspend (TabItem) -> ExtractedPageContext,
     private val usageStore: AiUsageStore? = null,
-    private val nanoEngine: OnDeviceNanoEngine = MlKitGeminiNanoClient()
+    private val nanoEngine: OnDeviceNanoEngine = MlKitGeminiNanoClient(),
+    private val ensureCloudReady: () -> Boolean = { true }
 ) {
     private val _state = MutableStateFlow(
         AiModeUiState(
@@ -566,6 +567,9 @@ class AiModeController(
                     } else {
                         "Image analysis requires cloud Vision; automatically routed to Gemini 3.5 Flash-Lite."
                     }
+                    if (!ensureCloudReady()) {
+                        throw IllegalStateException("Default FirebaseApp is not initialized")
+                    }
                     recordRequestAttempt(groundingUsed = groundingEnabled, onDevice = false)
                     inferenceBackend.streamAnswer(
                         prompt = effectivePrompt,
@@ -648,6 +652,9 @@ class AiModeController(
                             } else {
                                 "Gemini Nano failed on-device; automatically routed to Gemini 3.5 Flash-Lite (cloud)."
                             }
+                            if (!ensureCloudReady()) {
+                                throw IllegalStateException("Default FirebaseApp is not initialized")
+                            }
                             recordRequestAttempt(groundingUsed = groundingEnabled, onDevice = false)
                             inferenceBackend.streamAnswer(
                                 prompt = effectivePrompt,
@@ -685,6 +692,9 @@ class AiModeController(
                         } else {
                             "Gemini Nano is unavailable on this device; automatically routed to Gemini 3.5 Flash-Lite (cloud)."
                         }
+                        if (!ensureCloudReady()) {
+                            throw IllegalStateException("Default FirebaseApp is not initialized")
+                        }
                         recordRequestAttempt(groundingUsed = groundingEnabled, onDevice = false)
                         inferenceBackend.streamAnswer(
                             prompt = effectivePrompt,
@@ -717,6 +727,9 @@ class AiModeController(
                         )
                     }
                 } else {
+                    if (!ensureCloudReady()) {
+                        throw IllegalStateException("Default FirebaseApp is not initialized")
+                    }
                     recordRequestAttempt(groundingUsed = groundingEnabled, onDevice = false)
                     inferenceBackend.streamAnswer(
                         prompt = effectivePrompt,
@@ -974,6 +987,11 @@ class AiModeController(
         val raw = e.localizedMessage.orEmpty()
         val lower = raw.lowercase()
         return when {
+            "firebaseapp is not initialized" in lower || "default firebaseapp" in lower -> if (lang == AppLanguage.INDONESIAN) {
+                "Firebase belum terinisialisasi di APK ini. Pastikan file app/google-services.json ikut terpaket pada build (bukan terhapus oleh R8/CI) lalu instal ulang pembaruan."
+            } else {
+                "Firebase is not initialized in this build. Make sure app/google-services.json is bundled and not stripped by R8/CI, then reinstall the updated build."
+            }
             "403" in lower || "app check" in lower -> if (lang == AppLanguage.INDONESIAN) {
                 "Verifikasi App Check gagal (HTTP 403). Pastikan penyiapan Firebase AI Logic aktif."
             } else {

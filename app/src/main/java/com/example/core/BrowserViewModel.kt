@@ -139,7 +139,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             override suspend fun loadUsage() = repository.loadAiUsage()
             override suspend fun saveUsage(usage: com.example.core.ai.PersistedAiUsage) = repository.saveAiUsage(usage)
             override suspend fun resetUsage() = repository.resetAiUsage()
-        }
+        },
+        ensureCloudReady = { com.example.core.ai.ensureFirebaseInitialized(app) }
     )
 
     private val _fullscreenView = MutableStateFlow<View?>(null)
