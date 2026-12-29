@@ -232,16 +232,43 @@ data class PrivacyStatsSnapshot(
     val dataSaverEstimatedBytesSaved: Long = 0L
 )
 
+enum class DeepFreezeState(val code: String) {
+    ACTIVE("ACTIVE"),
+    SOFT_SUSPENDED("SOFT_SUSPENDED"),
+    DEEP_FROZEN("DEEP_FROZEN"),
+    RESTORING("RESTORING");
+
+    companion object {
+        fun fromCode(code: String): DeepFreezeState =
+            entries.firstOrNull { it.code.equals(code.trim(), ignoreCase = true) } ?: ACTIVE
+    }
+}
+
 data class DeviceMemorySnapshot(
     val totalRamMb: Long = 0L,
     val availableRamMb: Long = 0L,
     val isLowMemory: Boolean = false,
+    val appProcessPssMb: Double = 0.0,
+    val appProcessRssMb: Double = 0.0,
     val appHeapUsedMb: Double = 0.0,
     val appHeapMaxMb: Double = 0.0,
-    val webViewCacheMb: Double = 0.0,
+    val nativeHeapAllocatedMb: Double = 0.0,
+    val rendererProcessPssMb: Double = 0.0,
+    val rendererProcessRssMb: Double = 0.0,
+    val rendererProcessCount: Int = 0,
+    val rendererMeasurementAvailable: Boolean = false,
+    val activeWebViewCount: Int = 0,
     val liveTabCount: Int = 0,
-    val suspendedTabCount: Int = 0
-)
+    val suspendedTabCount: Int = 0,
+    val frozenTabCount: Int = 0,
+    val deepFreezeActive: Boolean = false,
+    val deepFreezeState: DeepFreezeState = DeepFreezeState.ACTIVE,
+    val deepFreezeReason: String = "",
+    val diskCacheMb: Double = 0.0,
+    val bitmapCacheMb: Double = 0.0
+) {
+    val webViewCacheMb: Double get() = diskCacheMb
+}
 
 data class SitePermissionEntry(
     val host: String,

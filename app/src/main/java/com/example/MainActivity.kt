@@ -42,6 +42,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -50,6 +51,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -499,6 +501,7 @@ class MainActivity : ComponentActivity() {
                                 onSelectMode = { mode -> viewModel.updateSettings { it.copy(memoryMode = mode) } },
                                 onToggleLowRam = { low -> viewModel.updateSettings { it.copy(lowRamMode = low) } },
                                 onOptimizeNow = viewModel::optimizeMemoryNow,
+                                onDeepFreezeNow = { viewModel.triggerDeepFreezeNow(true) },
                                 onRefresh = viewModel::refreshMemorySnapshot
                             )
 
@@ -743,6 +746,7 @@ class MainActivity : ComponentActivity() {
                 state.securityWarning?.let { warning ->
                     val strings = LocalAppStrings.current
                     AlertDialog(
+                        modifier = Modifier.testTag("security_warning_dialog"),
                         onDismissRequest = viewModel::dismissSecurityWarning,
                         title = {
                             Text(
@@ -753,9 +757,24 @@ class MainActivity : ComponentActivity() {
                             Text("${warning.host}\n\n${warning.reason}")
                         },
                         confirmButton = {
-                            Button(onClick = viewModel::dismissSecurityWarning) {
+                            Button(
+                                onClick = viewModel::dismissSecurityWarning,
+                                modifier = Modifier.testTag("security_warning_go_back_button")
+                            ) {
                                 Text(strings.goBackSafelyLabel)
                             }
+                        },
+                        dismissButton = if (!warning.isCertificateError && com.example.core.UrlSanitizer.isSafeWebUrl(warning.url)) {
+                            {
+                                TextButton(
+                                    onClick = viewModel::proceedAnywayFromSecurityWarning,
+                                    modifier = Modifier.testTag("security_warning_proceed_button")
+                                ) {
+                                    Text(strings.proceedAnywayLabel)
+                                }
+                            }
+                        } else {
+                            null
                         }
                     )
                 }

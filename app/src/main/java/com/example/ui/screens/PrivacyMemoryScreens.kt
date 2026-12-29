@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AcUnit
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.Delete
@@ -33,6 +35,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -468,12 +471,27 @@ fun MemorySaverScreen(
     onSelectMode: (MemoryMode) -> Unit,
     onToggleLowRam: (Boolean) -> Unit,
     onOptimizeNow: () -> Unit,
+    onDeepFreezeNow: () -> Unit = {},
     onRefresh: () -> Unit
 ) {
     val mem = state.deviceMemory
+    val strings = com.example.ui.theme.LocalAppStrings.current
     val usedPct = if (mem.totalRamMb > 0L) {
         ((mem.totalRamMb - mem.availableRamMb).toFloat() / mem.totalRamMb.toFloat()).coerceIn(0f, 1f)
     } else 0f
+
+    val deepFreezeBadgeLabel = when (mem.deepFreezeState) {
+        com.example.core.DeepFreezeState.DEEP_FROZEN -> strings.deepFreezeActiveBadge
+        com.example.core.DeepFreezeState.SOFT_SUSPENDED -> strings.deepFreezeSoftBadge
+        com.example.core.DeepFreezeState.RESTORING -> strings.deepFreezeRestoringBadge
+        com.example.core.DeepFreezeState.ACTIVE -> strings.deepFreezeStandbyBadge
+    }
+    val deepFreezeBadgeColor = when (mem.deepFreezeState) {
+        com.example.core.DeepFreezeState.DEEP_FROZEN -> ShieldGreenDark
+        com.example.core.DeepFreezeState.SOFT_SUSPENDED -> WarnAmberDark
+        com.example.core.DeepFreezeState.RESTORING -> MaterialTheme.colorScheme.primary
+        com.example.core.DeepFreezeState.ACTIVE -> MaterialTheme.colorScheme.primary
+    }
 
     Box(
         modifier = Modifier
@@ -484,7 +502,7 @@ fun MemorySaverScreen(
         Column(modifier = Modifier.fillMaxSize().widthIn(max = 700.dp)) {
             TopScreenHeader(
                 title = "Memory Saver",
-                subtitle = "Low-RAM Android optimization",
+                subtitle = "Deep Freeze & Low-RAM telemetry",
                 onBack = onBack,
                 trailing = {
                     IconButton(onClick = onRefresh) {
@@ -527,14 +545,93 @@ fun MemorySaverScreen(
                                 trackColor = MaterialTheme.colorScheme.surfaceVariant
                             )
                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                MetricTile("Heap", String.format(Locale.US, "%.1f MB", mem.appHeapUsedMb), MaterialTheme.colorScheme.onSurface, Modifier.weight(1f))
-                                MetricTile("Cache", String.format(Locale.US, "%.1f MB", mem.webViewCacheMb), WarnAmberDark, Modifier.weight(1f))
-                                MetricTile("Tabs", "${mem.liveTabCount}/${mem.suspendedTabCount}", MaterialTheme.colorScheme.primary, Modifier.weight(1f), "live / paused")
+                                MetricTile(
+                                    "App PSS",
+                                    String.format(Locale.US, "%.1f MB", mem.appProcessPssMb),
+                                    MaterialTheme.colorScheme.onSurface,
+                                    Modifier.weight(1f)
+                                )
+                                MetricTile(
+                                    "WebViews",
+                                    "${mem.activeWebViewCount}/${mem.frozenTabCount}",
+                                    if (mem.activeWebViewCount == 0) ShieldGreenDark else MaterialTheme.colorScheme.primary,
+                                    Modifier.weight(1f),
+                                    "live / frozen"
+                                )
+                                MetricTile(
+                                    "Disk Cache",
+                                    String.format(Locale.US, "%.1f MB", mem.diskCacheMb),
+                                    WarnAmberDark,
+                                    Modifier.weight(1f)
+                                )
                             }
+
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = deepFreezeBadgeColor.copy(alpha = 0.12f),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("deep_freeze_status_card")
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.AcUnit,
+                                                contentDescription = null,
+                                                tint = deepFreezeBadgeColor,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                            Text(
+                                                text = strings.deepFreezeTitle,
+                                                style = MaterialTheme.typography.titleSmall,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                        }
+                                        Text(
+                                            text = deepFreezeBadgeLabel,
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                            color = deepFreezeBadgeColor
+                                        )
+                                    }
+                                    Text(
+                                        text = strings.deepFreezeSubtitle,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+
                             Button(
+                                onClick = onDeepFreezeNow,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("deep_freeze_button")
+                            ) {
+                                Icon(Icons.Default.AcUnit, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text(strings.deepFreezeButtonLabel)
+                            }
+
+                            OutlinedButton(
                                 onClick = onOptimizeNow,
                                 shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier.fillMaxWidth().testTag("optimize_memory_button")
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("optimize_memory_button")
                             ) {
                                 Icon(Icons.Default.CleaningServices, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(8.dp))
@@ -545,11 +642,50 @@ fun MemorySaverScreen(
                 }
 
                 item {
+                    val rendererValue = when {
+                        mem.rendererMeasurementAvailable && mem.rendererProcessCount == 0 -> "0.0 MB (0 proc)"
+                        mem.rendererMeasurementAvailable -> String.format(
+                            Locale.US,
+                            "%.1f / %.1f MB (%d)",
+                            mem.rendererProcessPssMb,
+                            mem.rendererProcessRssMb,
+                            mem.rendererProcessCount
+                        )
+                        else -> strings.rendererOsRestrictedLabel
+                    }
+                    InsetGroupedSection(
+                        header = strings.memoryBreakdownHeader,
+                        footer = "PSS & RSS are distinct OS process totals; Heap, Native, and Bitmap caches are not summed on top of PSS."
+                    ) {
+                        TelemetryRow(strings.appPssLabel, String.format(Locale.US, "%.2f MB", mem.appProcessPssMb))
+                        GroupedSeparator()
+                        TelemetryRow(strings.appRssLabel, String.format(Locale.US, "%.2f MB", mem.appProcessRssMb))
+                        GroupedSeparator()
+                        TelemetryRow(
+                            strings.javaHeapLabel,
+                            String.format(Locale.US, "%.2f / %.0f MB", mem.appHeapUsedMb, mem.appHeapMaxMb)
+                        )
+                        GroupedSeparator()
+                        TelemetryRow(strings.nativeHeapLabel, String.format(Locale.US, "%.2f MB", mem.nativeHeapAllocatedMb))
+                        GroupedSeparator()
+                        TelemetryRow(strings.rendererMemoryLabel, rendererValue)
+                        GroupedSeparator()
+                        TelemetryRow(strings.activeWebViewsLabel, "${mem.activeWebViewCount}")
+                        GroupedSeparator()
+                        TelemetryRow(strings.frozenTabsLabel, "${mem.frozenTabCount}")
+                        GroupedSeparator()
+                        TelemetryRow(strings.bitmapCacheLabel, String.format(Locale.US, "%.2f MB", mem.bitmapCacheMb))
+                        GroupedSeparator()
+                        TelemetryRow(strings.diskCacheLabel, String.format(Locale.US, "%.2f MB", mem.diskCacheMb))
+                    }
+                }
+
+                item {
                     InsetGroupedSection(
                         header = "Optimization Mode",
-                        footer = "Active and pinned tabs are never suspended automatically."
+                        footer = "Active and pinned tabs stay live until Deep Freeze is triggered."
                     ) {
-                        MemoryMode.entries.forEachIndexed { idx, mode ->
+                        MemoryMode.entries.forEach { mode ->
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -580,5 +716,28 @@ fun MemorySaverScreen(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun TelemetryRow(label: String, value: String) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 11.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.weight(1f)
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
     }
 }

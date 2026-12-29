@@ -2,6 +2,9 @@ package com.example.core
 
 import android.app.ActivityManager
 import android.content.Context
+import android.os.Build
+import android.os.Debug
+import android.os.Process
 import java.io.File
 
 enum class MemoryPressureLevel(val code: String) {
@@ -30,35 +33,280 @@ data class MemoryPlan(
     val reason: String
 )
 
+data class DeepFreezeDecision(
+    val state: DeepFreezeState,
+    val shouldDestroyAllWebViews: Boolean,
+    val shouldTrimBitmaps: Boolean,
+    val shouldPauseIdleJobs: Boolean,
+    val freezeTabIds: List<Long>,
+    val reason: String
+)
+
 /**
- * Memory-aware tab suspension engine & real device RAM telemetry reader.
- * Safely prioritizes low-RAM (2 GB / 3 GB) Android devices without dropping active, pinned, or dirty tabs.
+ * Memory-aware tab suspension & Deep Freeze telemetry engine.
+ * Reports distinct OS memory metrics without double-counting shared pages or mistaking disk cacheDir for RAM.
  */
 object MemorySaverManager {
 
-    fun snapshot(context: Context, tabs: List<TabItem>): DeviceMemorySnapshot {
+    private fun readSelfVmRssMb(): Double = runCatching {
+        val status = File("/proc/self/status")
+        if (!status.exists()) return@runCatching 0.0
+        status.useLines { lines ->
+            for (line in lines) {
+                if (line.startsWith("VmRSS:")) {
+                    val kb = line.substringAfter("VmRSS:").trim().takeWhile(Char::isDigit).toLongOrNull()
+                    if (kb != null && kb > 0L) return@useLines kb / 1024.0
+                }
+            }
+            0.0
+        }
+    }.getOrDefault(0.0)
+
+    private data class RendererProcessMemory(
+        val pssMb: Double,
+        val rssMb: Double,
+        val processCount: Int,
+        val available: Boolean
+    )
+
+    private fun measureRendererProcesses(
+        am: ActivityManager,
+        activeWebViewCount: Int
+    ): RendererProcessMemory {
+        val myUid = Process.myUid()
+        val myPid = Process.myPid()
+        val running = runCatching { am.runningAppProcesses }.getOrNull().orEmpty()
+        val rendererPids = running.filter { proc ->
+            proc.uid == myUid &&
+                proc.pid != myPid &&
+                (proc.processName.contains("sandboxed_process", ignoreCase = true) ||
+                    proc.processName.contains("webview", ignoreCase = true) ||
+                    proc.processName.contains("privileged_process", ignoreCase = true))
+        }.map { it.pid }
+
+        if (rendererPids.isEmpty()) {
+            return RendererProcessMemory(
+                pssMb = 0.0,
+                rssMb = 0.0,
+                processCount = 0,
+                // When no WebView is active, 0 renderer processes is expected and accurate;
+                // if activeWebViewCount > 0, isolated renderer stats are hidden by Android OS sandbox.
+                available = activeWebViewCount == 0
+            )
+        }
+
+        val infos = runCatching { am.getProcessMemoryInfo(rendererPids.toIntArray()) }.getOrNull().orEmpty()
+        var totalPssKb = 0L
+        var totalRssKb = 0L
+        for (mi in infos) {
+            totalPssKb += mi.totalPss.coerceAtLeast(0).toLong()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val rss = runCatching { mi.getMemoryStat("summary.total-rss")?.toLongOrNull() }.getOrNull()
+                if (rss != null && rss > 0L) {
+                    totalRssKb += rss
+                }
+            }
+        }
+        return RendererProcessMemory(
+            pssMb = totalPssKb / 1024.0,
+            rssMb = totalRssKb / 1024.0,
+            processCount = rendererPids.size,
+            available = infos.isNotEmpty()
+        )
+    }
+
+    fun snapshot(
+        context: Context,
+        tabs: List<TabItem>,
+        activeWebViewCount: Int = tabs.count { !it.isHome && !it.isSuspended },
+        deepFreezeState: DeepFreezeState = if (tabs.none { !it.isHome && !it.isSuspended } && activeWebViewCount == 0) {
+            DeepFreezeState.DEEP_FROZEN
+        } else {
+            DeepFreezeState.ACTIVE
+        },
+        deepFreezeReason: String = ""
+    ): DeviceMemorySnapshot {
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         val info = ActivityManager.MemoryInfo()
-        am.getMemoryInfo(info)
+        runCatching { am.getMemoryInfo(info) }
 
         val rt = Runtime.getRuntime()
-        val heapUsedMb = (rt.totalMemory() - rt.freeMemory()) / (1024.0 * 1024.0)
-        val heapMaxMb = rt.maxMemory() / (1024.0 * 1024.0)
+        val heapUsedMb = (rt.totalMemory() - rt.freeMemory()).coerceAtLeast(0L) / (1024.0 * 1024.0)
+        val heapMaxMb = rt.maxMemory().coerceAtLeast(0L) / (1024.0 * 1024.0)
+        val nativeHeapAllocatedMb = Debug.getNativeHeapAllocatedSize().coerceAtLeast(0L) / (1024.0 * 1024.0)
 
-        val cacheBytes = dirSizeBytes(context.cacheDir)
+        val selfMemInfo = Debug.MemoryInfo().also { mi ->
+            val ok = runCatching { Debug.getMemoryInfo(mi); true }.getOrDefault(false)
+            if (!ok) {
+                runCatching { am.getProcessMemoryInfo(intArrayOf(Process.myPid())).firstOrNull() }
+                    .getOrNull()?.let { fallbackMi ->
+                        // Copy totalPss indirectly via fallback below if Debug.getMemoryInfo failed
+                        mi.dalvikPss = fallbackMi.dalvikPss
+                        mi.nativePss = fallbackMi.nativePss
+                        mi.otherPss = fallbackMi.otherPss
+                    }
+            }
+        }
+        val appPssKb = selfMemInfo.totalPss.coerceAtLeast(0)
+        val appPssMb = if (appPssKb > 0) {
+            appPssKb / 1024.0
+        } else {
+            runCatching {
+                am.getProcessMemoryInfo(intArrayOf(Process.myPid())).firstOrNull()?.totalPss?.coerceAtLeast(0) ?: 0
+            }.getOrDefault(0) / 1024.0
+        }
+
+        val apiRssKb = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            runCatching { selfMemInfo.getMemoryStat("summary.total-rss")?.toLongOrNull() }.getOrNull() ?: 0L
+        } else {
+            0L
+        }
+        val appRssMb = if (apiRssKb > 0L) apiRssKb / 1024.0 else readSelfVmRssMb()
+
+        val renderer = measureRendererProcesses(am, activeWebViewCount)
+        val diskCacheBytes = dirSizeBytes(context.cacheDir)
+        val bitmapCacheBytes = VisualCache.memoryCacheBytes()
 
         val live = tabs.count { !it.isHome && !it.isSuspended }
         val suspended = tabs.count { it.isSuspended }
+        val frozen = tabs.count { !it.isHome && it.isSuspended }
 
         return DeviceMemorySnapshot(
             totalRamMb = info.totalMem / (1024L * 1024L),
             availableRamMb = info.availMem / (1024L * 1024L),
             isLowMemory = info.lowMemory,
+            appProcessPssMb = appPssMb,
+            appProcessRssMb = appRssMb,
             appHeapUsedMb = heapUsedMb,
             appHeapMaxMb = heapMaxMb,
-            webViewCacheMb = cacheBytes / (1024.0 * 1024.0),
+            nativeHeapAllocatedMb = nativeHeapAllocatedMb,
+            rendererProcessPssMb = renderer.pssMb,
+            rendererProcessRssMb = renderer.rssMb,
+            rendererProcessCount = renderer.processCount,
+            rendererMeasurementAvailable = renderer.available,
+            activeWebViewCount = activeWebViewCount,
             liveTabCount = live,
-            suspendedTabCount = suspended
+            suspendedTabCount = suspended,
+            frozenTabCount = frozen,
+            deepFreezeActive = deepFreezeState == DeepFreezeState.DEEP_FROZEN,
+            deepFreezeState = deepFreezeState,
+            deepFreezeReason = deepFreezeReason,
+            diskCacheMb = diskCacheBytes / (1024.0 * 1024.0),
+            bitmapCacheMb = bitmapCacheBytes / (1024.0 * 1024.0)
+        )
+    }
+
+    fun evaluateDeepFreeze(
+        tabs: List<TabItem>,
+        activeTabId: Long,
+        isForeground: Boolean,
+        pressureLevel: MemoryPressureLevel,
+        activeWebViewCount: Int,
+        idleSecs: Long = 0L,
+        forceDeepFreeze: Boolean = false,
+        protectPinnedAndDirty: Boolean = true
+    ): DeepFreezeDecision {
+        NativeBridge.evaluateDeepFreeze(
+            tabs = tabs,
+            activeTabId = activeTabId,
+            isForeground = isForeground,
+            pressureLevelCode = pressureLevel.code,
+            activeWebViewCount = activeWebViewCount,
+            idleSecs = idleSecs,
+            forceDeepFreeze = forceDeepFreeze,
+            protectPinnedAndDirty = protectPinnedAndDirty
+        )?.let { native ->
+            return DeepFreezeDecision(
+                state = DeepFreezeState.fromCode(native.stateCode),
+                shouldDestroyAllWebViews = native.shouldDestroyAllWebViews,
+                shouldTrimBitmaps = native.shouldTrimBitmaps,
+                shouldPauseIdleJobs = native.shouldPauseIdleJobs,
+                freezeTabIds = native.freezeTabIds,
+                reason = native.reason
+            )
+        }
+
+        val liveWebTabs = tabs
+            .filter { !it.isHome && !it.isSuspended }
+            .sortedBy { it.lastActiveAt }
+
+        if (forceDeepFreeze) {
+            return DeepFreezeDecision(
+                state = DeepFreezeState.DEEP_FROZEN,
+                shouldDestroyAllWebViews = true,
+                shouldTrimBitmaps = true,
+                shouldPauseIdleJobs = true,
+                freezeTabIds = liveWebTabs.map { it.id },
+                reason = "explicit_deep_freeze"
+            )
+        }
+
+        if (liveWebTabs.isEmpty()) {
+            return DeepFreezeDecision(
+                state = DeepFreezeState.DEEP_FROZEN,
+                shouldDestroyAllWebViews = true,
+                shouldTrimBitmaps = true,
+                shouldPauseIdleJobs = true,
+                freezeTabIds = emptyList(),
+                reason = if (activeWebViewCount > 0) "orphan_webview_cleanup" else "no_active_web_tabs"
+            )
+        }
+
+        if (!isForeground) {
+            val aggressiveBgFreeze = pressureLevel == MemoryPressureLevel.CRITICAL ||
+                (pressureLevel == MemoryPressureLevel.ELEVATED && idleSecs >= 30L) ||
+                idleSecs >= 180L
+
+            if (aggressiveBgFreeze) {
+                val freezeIds = liveWebTabs
+                    .filter { t ->
+                        if (protectPinnedAndDirty) !t.hasUnsavedForm && !t.isPinned
+                        else !t.hasUnsavedForm
+                    }
+                    .map { it.id }
+
+                if (freezeIds.size == liveWebTabs.size) {
+                    return DeepFreezeDecision(
+                        state = DeepFreezeState.DEEP_FROZEN,
+                        shouldDestroyAllWebViews = true,
+                        shouldTrimBitmaps = true,
+                        shouldPauseIdleJobs = true,
+                        freezeTabIds = freezeIds,
+                        reason = "background_deep_freeze"
+                    )
+                }
+                return DeepFreezeDecision(
+                    state = DeepFreezeState.SOFT_SUSPENDED,
+                    shouldDestroyAllWebViews = false,
+                    shouldTrimBitmaps = true,
+                    shouldPauseIdleJobs = true,
+                    freezeTabIds = freezeIds,
+                    reason = "background_partial_suspend"
+                )
+            }
+
+            return DeepFreezeDecision(
+                state = DeepFreezeState.SOFT_SUSPENDED,
+                shouldDestroyAllWebViews = false,
+                shouldTrimBitmaps = pressureLevel >= MemoryPressureLevel.ELEVATED,
+                shouldPauseIdleJobs = true,
+                freezeTabIds = emptyList(),
+                reason = "background_idle_grace"
+            )
+        }
+
+        val hasSuspended = tabs.any { !it.isHome && it.isSuspended }
+        return DeepFreezeDecision(
+            state = if (hasSuspended && pressureLevel >= MemoryPressureLevel.ELEVATED) {
+                DeepFreezeState.SOFT_SUSPENDED
+            } else {
+                DeepFreezeState.ACTIVE
+            },
+            shouldDestroyAllWebViews = false,
+            shouldTrimBitmaps = pressureLevel >= MemoryPressureLevel.ELEVATED,
+            shouldPauseIdleJobs = false,
+            freezeTabIds = emptyList(),
+            reason = if (hasSuspended) "foreground_mixed_tabs" else "foreground_active"
         )
     }
 
@@ -69,9 +317,18 @@ object MemorySaverManager {
         mode: MemoryMode,
         forceLowRam: Boolean,
         trimLevel: Int = 0,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        activeWebViewCount: Int = tabs.count { !it.isHome && !it.isSuspended },
+        deepFreezeState: DeepFreezeState = DeepFreezeState.ACTIVE,
+        deepFreezeReason: String = ""
     ): Pair<DeviceMemorySnapshot, MemoryPlan> {
-        val snap = snapshot(context, tabs)
+        val snap = snapshot(
+            context = context,
+            tabs = tabs,
+            activeWebViewCount = activeWebViewCount,
+            deepFreezeState = deepFreezeState,
+            deepFreezeReason = deepFreezeReason
+        )
         val plan = computeMemoryPlan(
             tabs = tabs,
             activeTabId = activeTabId,

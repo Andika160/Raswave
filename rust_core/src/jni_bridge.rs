@@ -24,7 +24,8 @@ use crate::extension::{matches_any_pattern, parse_user_script};
 use crate::favicon::{extract_icon_candidates, parse_search_suggestions};
 use crate::idle_scheduler::plan_idle_maintenance;
 use crate::memory::{
-    compute_unified_memory_plan, parse_tab_snapshots_tsv, select_tabs_to_suspend, MemoryMode,
+    compute_unified_memory_plan, evaluate_deep_freeze_policy, parse_tab_snapshots_tsv,
+    select_tabs_to_suspend, MemoryMode,
 };
 use crate::memory_pressure::{MemoryPressureEngine, MemoryTelemetryInput, PressureLevel};
 use crate::network_engine::NetworkEngine;
@@ -89,7 +90,7 @@ pub extern "system" fn Java_com_example_core_NativeBridge_nativeEngineVersion(
     env: JNIEnv,
     _class: JClass,
 ) -> jstring {
-    string_to_jstring(&env, "rustlight_core 1.21.1-core (Rust JNI)")
+    string_to_jstring(&env, "rustlight_core 1.22.1-core (Rust JNI)")
 }
 
 #[no_mangle]
@@ -1309,4 +1310,46 @@ pub extern "system" fn Java_com_example_core_NativeBridge_nativeAiStripMarkdownF
     let input = jstring_to_string(&mut env, &raw_text);
     let out = strip_markdown_for_speech(&input);
     string_to_jstring(&env, out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeEvaluateDeepFreeze(
+    mut env: JNIEnv,
+    _class: JClass,
+    tabs_tsv: JString,
+    is_foreground: jboolean,
+    pressure_level_code: JString,
+    active_webview_count: jint,
+    idle_secs: jlong,
+    force_deep_freeze: jboolean,
+    protect_pinned_and_dirty: jboolean,
+) -> jstring {
+    let raw_tabs = jstring_to_string(&mut env, &tabs_tsv);
+    let tabs = parse_tab_snapshots_tsv(&raw_tabs);
+    let pressure_code = jstring_to_string(&mut env, &pressure_level_code);
+    let decision = evaluate_deep_freeze_policy(
+        &tabs,
+        is_foreground != JNI_FALSE,
+        PressureLevel::from_code(&pressure_code),
+        active_webview_count.max(0) as usize,
+        idle_secs.max(0) as u64,
+        force_deep_freeze != JNI_FALSE,
+        protect_pinned_and_dirty != JNI_FALSE,
+    );
+    let freeze_csv = decision
+        .freeze_tab_ids
+        .iter()
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let payload = format!(
+        "{}|{}|{}|{}|{}|{}",
+        decision.state.code(),
+        if decision.should_destroy_all_webviews { 1 } else { 0 },
+        if decision.should_trim_bitmaps { 1 } else { 0 },
+        if decision.should_pause_idle_jobs { 1 } else { 0 },
+        freeze_csv,
+        decision.reason
+    );
+    string_to_jstring(&env, payload)
 }

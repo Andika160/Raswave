@@ -529,7 +529,9 @@ fun BrowserScreen(
 
                         androidx.compose.runtime.DisposableEffect(activeTab.id) {
                             onDispose {
-                                (webViewPool.getExisting(activeTab.id) as? PullAwareWebView)?.clearPullListeners()
+                                val existing = webViewPool.getExisting(activeTab.id)
+                                (existing as? PullAwareWebView)?.clearPullListeners()
+                                (existing?.parent as? ViewGroup)?.removeView(existing)
                                 webViewPool.detachHostContext(activeTab.id)
                             }
                         }
@@ -562,6 +564,10 @@ fun BrowserScreen(
                                         pullToRefreshEnabled = !isEditing
                                         isRefreshing = activeTab.isLoading && pullTriggeredRefresh
                                     }
+                                },
+                                onRelease = { wv ->
+                                    (wv as? PullAwareWebView)?.clearPullListeners()
+                                    (wv.parent as? ViewGroup)?.removeView(wv)
                                 }
                             )
 

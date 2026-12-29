@@ -55,8 +55,9 @@ pub use extension::{
 pub use favicon::{extract_icon_candidates, parse_search_suggestions};
 pub use idle_scheduler::{plan_idle_maintenance, IdleMaintenancePlan};
 pub use memory::{
-    compute_unified_memory_plan, parse_tab_snapshots_tsv, select_tabs_to_suspend, MemoryMode,
-    MemoryPlan, MemoryPolicy, TabSnapshot,
+    compute_unified_memory_plan, evaluate_deep_freeze_policy, parse_tab_snapshots_tsv,
+    select_tabs_to_suspend, DeepFreezeDecision, DeepFreezeState, MemoryMode, MemoryPlan,
+    MemoryPolicy, TabSnapshot,
 };
 pub use memory_budget::{compute_memory_budget, DeviceRamTier, MemoryBudget};
 pub use memory_pressure::{

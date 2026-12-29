@@ -351,13 +351,44 @@ object VisualCache {
         thumbMem.evictAll()
         faviconMem.evictAll()
         failedFetchTimestamps.clear()
+        inFlightFavicons.clear()
         _thumbnailVersion.value++
         _faviconVersion.value++
     }
 
+    /**
+     * Releases transient thumbnail bitmaps, unused favicon bitmaps, and transient network tracking
+     * when Raswave enters Deep Freeze idle mode without deleting persisted disk favicons.
+     */
+    fun enterDeepFreezeCleanup(retainFaviconKb: Int = 128) {
+        runCatching {
+            thumbMem.evictAll()
+            faviconMem.trimToSize(retainFaviconKb.coerceAtLeast(0))
+            failedFetchTimestamps.clear()
+            inFlightFavicons.clear()
+            _thumbnailVersion.value++
+            _faviconVersion.value++
+        }
+    }
+
+    fun thumbnailCacheBytes(): Long = runCatching {
+        thumbMem.snapshot().values.sumOf { bmp ->
+            if (!bmp.isRecycled) bmp.allocationByteCount.toLong() else 0L
+        }
+    }.getOrDefault(0L)
+
+    fun faviconMemoryCacheBytes(): Long = runCatching {
+        faviconMem.snapshot().values.sumOf { bmp ->
+            if (!bmp.isRecycled) bmp.allocationByteCount.toLong() else 0L
+        }
+    }.getOrDefault(0L)
+
+    fun memoryCacheBytes(): Long = thumbnailCacheBytes() + faviconMemoryCacheBytes()
+
+    fun thumbnailCount(): Int = runCatching { thumbMem.snapshot().size }.getOrDefault(0)
+
     fun clearAllCaches(context: Context) {
         clearMemoryCaches()
-        inFlightFavicons.clear()
         val appContext = context.applicationContext
         diskExecutor.execute {
             runCatching {

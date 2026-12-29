@@ -604,9 +604,9 @@ class AiModeTest {
     }
 
     @Test
-    fun `app version is bumped to 1_21_1 following Raswave versioning scheme`() {
-        assertEquals("1.21.1", BuildConfig.VERSION_NAME)
-        assertEquals(1_021_001, BuildConfig.VERSION_CODE)
+    fun `app version is bumped to 1_22_1 following Raswave versioning scheme`() {
+        assertEquals("1.22.1", BuildConfig.VERSION_NAME)
+        assertEquals(1_022_001, BuildConfig.VERSION_CODE)
     }
 
     @Test

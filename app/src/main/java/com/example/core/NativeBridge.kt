@@ -459,6 +459,64 @@ object NativeBridge {
         )
     }
 
+    data class NativeDeepFreezeDecision(
+        val stateCode: String,
+        val shouldDestroyAllWebViews: Boolean,
+        val shouldTrimBitmaps: Boolean,
+        val shouldPauseIdleJobs: Boolean,
+        val freezeTabIds: List<Long>,
+        val reason: String
+    )
+
+    fun evaluateDeepFreeze(
+        tabs: List<TabItem>,
+        activeTabId: Long,
+        isForeground: Boolean,
+        pressureLevelCode: String,
+        activeWebViewCount: Int,
+        idleSecs: Long,
+        forceDeepFreeze: Boolean,
+        protectPinnedAndDirty: Boolean
+    ): NativeDeepFreezeDecision? {
+        if (!isRustNativeLoaded) return null
+        val tsv = tabs
+            .filter { !it.isHome }
+            .joinToString("\n") { t ->
+                val active = if (t.id == activeTabId) "1" else "0"
+                val pinned = if (t.isPinned) "1" else "0"
+                val suspended = if (t.isSuspended) "1" else "0"
+                val dirty = if (t.hasUnsavedForm) "1" else "0"
+                val lastSecs = (t.lastActiveAt / 1000L).coerceAtLeast(0L)
+                "${t.id}\t$active\t$pinned\t$suspended\t$dirty\t$lastSecs"
+            }
+        val raw = runCatching {
+            nativeEvaluateDeepFreeze(
+                tabsTsv = tsv,
+                isForeground = isForeground,
+                pressureLevelCode = pressureLevelCode,
+                activeWebViewCount = activeWebViewCount.coerceAtLeast(0),
+                idleSecs = idleSecs.coerceAtLeast(0L),
+                forceDeepFreeze = forceDeepFreeze,
+                protectPinnedAndDirty = protectPinnedAndDirty
+            )
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: return null
+        val parts = raw.split('|', limit = 6)
+        if (parts.size < 6) return null
+        val freezeIds = if (parts[4].isBlank()) {
+            emptyList()
+        } else {
+            parts[4].split(',').mapNotNull { it.trim().toLongOrNull() }
+        }
+        return NativeDeepFreezeDecision(
+            stateCode = parts[0],
+            shouldDestroyAllWebViews = parts[1] == "1",
+            shouldTrimBitmaps = parts[2] == "1",
+            shouldPauseIdleJobs = parts[3] == "1",
+            freezeTabIds = freezeIds,
+            reason = parts[5]
+        )
+    }
+
     fun recordDiagnosticEvent(
         category: String,
         message: String,
@@ -1163,4 +1221,13 @@ object NativeBridge {
     private external fun nativeAiGetLocalQuotaSnapshot(nowMs: Long): String
     private external fun nativeAiValidateImageAttachment(mimeType: String, sizeBytes: Long): String
     private external fun nativeAiStripMarkdownForSpeech(rawText: String): String
+    private external fun nativeEvaluateDeepFreeze(
+        tabsTsv: String,
+        isForeground: Boolean,
+        pressureLevelCode: String,
+        activeWebViewCount: Int,
+        idleSecs: Long,
+        forceDeepFreeze: Boolean,
+        protectPinnedAndDirty: Boolean
+    ): String
 }

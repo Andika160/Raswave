@@ -34,10 +34,14 @@ import android.webkit.WebViewClient
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewFeature
 import java.io.ByteArrayInputStream
+import java.io.File
+import java.lang.ref.WeakReference
 import java.net.URI
 import java.util.Collections
 import java.util.LinkedHashMap
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 
 data class WebFileChooserRequest(
@@ -391,6 +395,12 @@ class WebViewPool(
     private val privateVisitedOrigins = ConcurrentHashMap.newKeySet<String>()
     private val pendingStateSaves = ConcurrentHashMap<Long, Runnable>()
     private val lastStateSaveMeta = ConcurrentHashMap<Long, Pair<String, Long>>()
+    private val destroyedIdentityHashes = Collections.synchronizedSet(HashSet<Int>())
+    private val destroyedCount = AtomicLong(0L)
+    private val rendererGoneCount = AtomicLong(0L)
+    private val pendingCacheClearOnNextWebView = AtomicBoolean(false)
+    @Volatile
+    private var activeFullscreenTabId: Long? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private val fileChooserLock = Any()
     private var pendingFileChooserCallback: ValueCallback<Array<Uri>>? = null
@@ -494,9 +504,21 @@ class WebViewPool(
             ByteArrayInputStream(ByteArray(0))
         )
 
-    fun getExisting(tabId: Long): WebView? = pool[tabId]
+    fun getExisting(tabId: Long): WebView? = pool[tabId]?.takeUnless { isInstanceDestroyed(it) }
 
     fun activeCount(): Int = pool.size
+
+    fun hasActiveWebViews(): Boolean = pool.isNotEmpty()
+
+    fun destroyedWebViewCount(): Long = destroyedCount.get()
+
+    fun rendererGoneCount(): Long = rendererGoneCount.get()
+
+    fun isInstanceDestroyed(wv: WebView?): Boolean =
+        wv == null || destroyedIdentityHashes.contains(System.identityHashCode(wv))
+
+    fun isWebViewAlive(tabId: Long, wv: WebView?): Boolean =
+        wv != null && pool[tabId] === wv && !isInstanceDestroyed(wv)
 
     fun attachHostContext(tabId: Long, hostContext: Context) {
         contextWrappers[tabId]?.let { wrapper ->
@@ -572,12 +594,16 @@ class WebViewPool(
 
     fun getOrCreate(tab: TabItem, hostContext: Context = context): WebView {
         pool[tab.id]?.let { existing ->
-            attachHostContext(tab.id, hostContext)
-            applySettings(existing, tab, callbacks.getCurrentSettings())
-            applyRendererPriority(existing, isActive = true)
-            return existing
+            if (!isInstanceDestroyed(existing)) {
+                attachHostContext(tab.id, hostContext)
+                applySettings(existing, tab, callbacks.getCurrentSettings())
+                applyRendererPriority(existing, isActive = true)
+                return existing
+            }
+            pool.remove(tab.id, existing)
         }
 
+        val wasEmpty = pool.isEmpty()
         val wrapper = MutableContextWrapper(context.applicationContext).apply {
             if (hostContext !== context.applicationContext) {
                 baseContext = hostContext
@@ -599,6 +625,12 @@ class WebViewPool(
                 android.view.ViewGroup.LayoutParams.MATCH_PARENT
             )
             applyRendererPriority(this, isActive = true)
+        }
+        if (wasEmpty) {
+            runCatching { wv.resumeTimers() }
+            if (pendingCacheClearOnNextWebView.getAndSet(false)) {
+                runCatching { wv.clearCache(true) }
+            }
         }
         configureWebView(wv, tab)
         pool[tab.id] = wv
@@ -874,7 +906,13 @@ class WebViewPool(
                         retriedWithTunnel.remove(tabId)
                         recoveryShownForTabUrl.remove(tabId)
                         val headers = buildPrivacyHeaders(callbacks.getCurrentSettings())
-                        view?.post { view.loadUrl(action.url, headers) }
+                        val wvRef = WeakReference(view)
+                        view?.post {
+                            val targetWv = wvRef.get()
+                            if (isWebViewAlive(tabId, targetWv)) {
+                                targetWv?.loadUrl(action.url, headers)
+                            }
+                        }
                         return true
                     }
                     is RecoveryAction.SwitchAndSearch -> {
@@ -1050,14 +1088,17 @@ class WebViewPool(
                 val scrollTarget = pendingScrollRestore.remove(tabId)
                 if (view != null && scrollTarget != null && (scrollTarget.first > 0 || scrollTarget.second > 0)) {
                     val (sx, sy) = scrollTarget
+                    val viewRef = WeakReference(view)
                     view.post {
-                        if (view.scrollX == 0 && view.scrollY == 0) {
-                            view.scrollTo(sx, sy)
+                        val targetWv = viewRef.get()
+                        if (isWebViewAlive(tabId, targetWv) && targetWv!!.scrollX == 0 && targetWv.scrollY == 0) {
+                            targetWv.scrollTo(sx, sy)
                         }
                     }
                     view.postDelayed({
-                        if (view.scrollX == 0 && view.scrollY == 0) {
-                            view.scrollTo(sx, sy)
+                        val targetWv = viewRef.get()
+                        if (isWebViewAlive(tabId, targetWv) && targetWv!!.scrollX == 0 && targetWv.scrollY == 0) {
+                            targetWv.scrollTo(sx, sy)
                         }
                     }, 220L)
                 }
@@ -1115,7 +1156,13 @@ class WebViewPool(
                     DohWebTunnel.markForceTunnel(host)
                     retriedWithTunnel[tabId] = failedUrl
                     val headers = buildPrivacyHeaders(settings)
-                    view?.post { view.loadUrl(failedUrl, headers) }
+                    val viewRef = WeakReference(view)
+                    view?.post {
+                        val targetWv = viewRef.get()
+                        if (isWebViewAlive(tabId, targetWv)) {
+                            targetWv?.loadUrl(failedUrl, headers)
+                        }
+                    }
                     return
                 }
 
@@ -1128,8 +1175,12 @@ class WebViewPool(
                         isIndonesian = settings.language == AppLanguage.INDONESIAN,
                         isDarkTheme = isDarkThemeActive(settings)
                     )
+                    val viewRef = WeakReference(view)
                     view?.post {
-                        view.loadDataWithBaseURL(failedUrl, html, "text/html", "UTF-8", failedUrl)
+                        val targetWv = viewRef.get()
+                        if (isWebViewAlive(tabId, targetWv)) {
+                            targetWv?.loadDataWithBaseURL(failedUrl, html, "text/html", "UTF-8", failedUrl)
+                        }
                     }
                 }
             }
@@ -1172,19 +1223,16 @@ class WebViewPool(
                 view: WebView?,
                 detail: RenderProcessGoneDetail?
             ): Boolean {
-                // Recover gracefully without crashing the entire browser process.
-                cancelPendingFileChooser(onlyForTabId = tabId)
-                clearTabUrlTracking(tabId)
-                themedWrappers.remove(tabId)
-                currentPageHosts.remove(tabId)
-                VisualCache.removeThumbnail(tabId)
+                // Recover gracefully without crashing the entire browser process and release all refs.
+                rendererGoneCount.incrementAndGet()
                 val removed = pool.remove(tabId) ?: view
-                runCatching {
-                    (removed as? PullAwareWebView)?.clearPullListeners()
-                    removed?.stopLoading()
-                    (removed?.parent as? android.view.ViewGroup)?.removeView(removed)
-                    removed?.destroy()
+                clearTabRuntimeMaps(tabId)
+                VisualCache.removeThumbnail(tabId)
+                if (activeFullscreenTabId == tabId) {
+                    activeFullscreenTabId = null
+                    callbacks.onHideFullscreen()
                 }
+                destroyWebViewInstance(removed)
                 val didCrash = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     detail?.didCrash() ?: false
                 } else {
@@ -1197,17 +1245,19 @@ class WebViewPool(
 
         wv.webChromeClient = object : WebChromeClient() {
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                if (!isWebViewAlive(tabId, view)) return
                 callbacks.onProgressChanged(tabId, newProgress)
             }
 
             override fun onReceivedTitle(view: WebView?, title: String?) {
+                if (!isWebViewAlive(tabId, view)) return
                 if (!title.isNullOrBlank()) {
                     callbacks.onTitleChanged(tabId, title)
                 }
             }
 
             override fun onReceivedIcon(view: WebView?, icon: android.graphics.Bitmap?) {
-                if (callbacks.isTabPrivate(tabId)) return
+                if (!isWebViewAlive(tabId, view) || callbacks.isTabPrivate(tabId)) return
                 val host = currentPageHosts[tabId].orEmpty()
                 if (host.isNotBlank() && icon != null) {
                     VisualCache.saveFavicon(context, host, icon)
@@ -1215,12 +1265,17 @@ class WebViewPool(
             }
 
             override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                if (!pool.containsKey(tabId)) return
                 if (view != null && callback != null) {
+                    activeFullscreenTabId = tabId
                     callbacks.onShowFullscreen(view, callback)
                 }
             }
 
             override fun onHideCustomView() {
+                if (activeFullscreenTabId == tabId) {
+                    activeFullscreenTabId = null
+                }
                 callbacks.onHideFullscreen()
             }
 
@@ -1370,11 +1425,22 @@ class WebViewPool(
         mainHandler.postDelayed(task, 1_200L)
     }
 
-    fun saveLiveTabState(tabId: Long): LiveTabSnapshot? {
+    fun saveLiveTabState(tabId: Long, fallbackUrl: String = ""): LiveTabSnapshot? {
         pendingStateSaves.remove(tabId)?.let { mainHandler.removeCallbacks(it) }
         if (callbacks.isTabPrivate(tabId)) return null
         val wv = pool[tabId] ?: return null
-        return TabStateStore.saveFromWebView(context, tabId, wv)?.also { snap ->
+        val pendingScroll = pendingScrollRestore[tabId]
+        val resolvedFallbackUrl = fallbackUrl.ifBlank {
+            lastMainFrameUrl[tabId].orEmpty()
+        }
+        return TabStateStore.saveFromWebView(
+            context = context,
+            tabId = tabId,
+            webView = wv,
+            fallbackUrl = resolvedFallbackUrl,
+            fallbackScrollX = pendingScroll?.first ?: 0,
+            fallbackScrollY = pendingScroll?.second ?: 0
+        )?.also { snap ->
             lastStateSaveMeta[tabId] = snap.url to System.currentTimeMillis()
         }
     }
@@ -1385,7 +1451,15 @@ class WebViewPool(
             pendingStateSaves.remove(tab.id)?.let { mainHandler.removeCallbacks(it) }
             if (!tab.isPrivate && !tab.isHome && !tab.isSuspended) {
                 val wv = pool[tab.id] ?: return@forEach
-                TabStateStore.saveFromWebView(context, tab.id, wv)?.let { snap ->
+                val pendingScroll = pendingScrollRestore[tab.id]
+                TabStateStore.saveFromWebView(
+                    context = context,
+                    tabId = tab.id,
+                    webView = wv,
+                    fallbackUrl = tab.url,
+                    fallbackScrollX = pendingScroll?.first ?: 0,
+                    fallbackScrollY = pendingScroll?.second ?: 0
+                )?.let { snap ->
                     lastStateSaveMeta[tab.id] = snap.url to System.currentTimeMillis()
                     result[tab.id] = snap
                 }
@@ -1527,7 +1601,13 @@ class WebViewPool(
 
                 val fallbackUrl = parsed.getStringExtra("browser_fallback_url")
                 if (!fallbackUrl.isNullOrBlank() && UrlSanitizer.isSafeWebUrl(fallbackUrl)) {
-                    fallbackWebView?.post { fallbackWebView.loadUrl(fallbackUrl) }
+                    val wvRef = WeakReference(fallbackWebView)
+                    fallbackWebView?.post {
+                        val targetWv = wvRef.get()
+                        if (targetWv != null && !isInstanceDestroyed(targetWv)) {
+                            targetWv.loadUrl(fallbackUrl)
+                        }
+                    }
                     return true
                 }
                 false
@@ -1894,7 +1974,7 @@ class WebViewPool(
         }
     }
 
-    fun suspendTab(tabId: Long) {
+    private fun clearTabRuntimeMaps(tabId: Long) {
         pendingStateSaves.remove(tabId)?.let { mainHandler.removeCallbacks(it) }
         lastStateSaveMeta.remove(tabId)
         cancelPendingFileChooser(onlyForTabId = tabId)
@@ -1904,17 +1984,75 @@ class WebViewPool(
         lastInteractionAt.remove(tabId)
         retriedWithTunnel.remove(tabId)
         recoveryShownForTabUrl.remove(tabId)
+        pendingScrollRestore.remove(tabId)
+        continueCacheModeOverride.remove(tabId)
         contextWrappers.remove(tabId)?.baseContext = context.applicationContext
         themedWrappers.remove(tabId)
-        val wv = pool.remove(tabId) ?: return
+    }
+
+    private fun destroyWebViewInstance(wv: WebView?, pauseGlobalTimersIfLast: Boolean = false) {
+        if (wv == null) return
+        val identity = System.identityHashCode(wv)
+        if (!destroyedIdentityHashes.add(identity)) {
+            return
+        }
+        destroyedCount.incrementAndGet()
         runCatching {
             (wv as? PullAwareWebView)?.clearPullListeners()
             wv.stopLoading()
             wv.onPause()
+            if (pauseGlobalTimersIfLast && pool.isEmpty()) {
+                wv.pauseTimers()
+            }
             applyRendererPriority(wv, isActive = false)
+            wv.setDownloadListener(null)
+            wv.setOnTouchListener(null)
+            wv.setOnLongClickListener(null)
+            wv.webChromeClient = null
+            wv.webViewClient = WebViewClient()
             (wv.parent as? android.view.ViewGroup)?.removeView(wv)
+            wv.removeAllViews()
             wv.destroy()
         }
+    }
+
+    fun suspendTab(tabId: Long) {
+        val wv = pool.remove(tabId)
+        clearTabRuntimeMaps(tabId)
+        if (activeFullscreenTabId == tabId) {
+            activeFullscreenTabId = null
+            callbacks.onHideFullscreen()
+        }
+        if (wv != null) {
+            destroyWebViewInstance(wv, pauseGlobalTimersIfLast = pool.isEmpty())
+        }
+    }
+
+    /**
+     * Deep Freeze teardown: persists live non-private tab states, then destroys every active
+     * WebView instance and detaches all Activity/ViewGroup/observer references cleanly.
+     */
+    fun freezeAllWebViews(
+        tabs: List<TabItem>,
+        saveStates: Boolean = true,
+        flushStatesToDisk: Boolean = false
+    ): Map<Long, LiveTabSnapshot> {
+        val savedSnapshots = if (saveStates) {
+            saveAllLiveStates(tabs)
+        } else {
+            emptyMap()
+        }
+        val ids = pool.keys.toList()
+        ids.forEach { suspendTab(it) }
+        // Defensive sweep of any stray wrapper entries whose tabId wasn't in pool
+        contextWrappers.keys.toList().forEach { id ->
+            contextWrappers.remove(id)?.baseContext = context.applicationContext
+        }
+        themedWrappers.clear()
+        if (flushStatesToDisk && savedSnapshots.isNotEmpty()) {
+            TabStateStore.awaitPendingWrites()
+        }
+        return savedSnapshots
     }
 
     fun destroyAllPrivate(privateTabIds: Set<Long>, hasRemainingNormalTabs: Boolean = true) {
@@ -1956,12 +2094,16 @@ class WebViewPool(
             pool.values.forEach { wv ->
                 runCatching { wv.clearCache(true) }
             }
+            pendingCacheClearOnNextWebView.set(false)
         } else {
+            // Do NOT instantiate a WebView just to clear caches when Deep Freeze / idle has 0 WebViews:
+            // spawning WebView launches a Chromium renderer process unnecessarily. Clear HTTP disk cache safely
+            // if present and schedule clearCache(true) for when a real WebView is next created.
+            pendingCacheClearOnNextWebView.set(true)
             runCatching {
-                WebView(context.applicationContext).apply {
-                    clearCache(true)
-                    destroy()
-                }
+                File(context.cacheDir, "WebView/Default/HTTP Cache")
+                    .takeIf { it.exists() && it.isDirectory }
+                    ?.deleteRecursively()
             }
         }
     }
@@ -1970,5 +2112,9 @@ class WebViewPool(
         cancelPendingFileChooser()
         val ids = pool.keys.toList()
         ids.forEach { suspendTab(it) }
+        contextWrappers.keys.toList().forEach { id ->
+            contextWrappers.remove(id)?.baseContext = context.applicationContext
+        }
+        themedWrappers.clear()
     }
 }

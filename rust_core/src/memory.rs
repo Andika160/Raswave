@@ -160,6 +160,145 @@ pub fn compute_unified_memory_plan(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeepFreezeState {
+    Active,
+    SoftSuspended,
+    DeepFrozen,
+    Restoring,
+}
+
+impl DeepFreezeState {
+    pub fn code(&self) -> &'static str {
+        match self {
+            DeepFreezeState::Active => "ACTIVE",
+            DeepFreezeState::SoftSuspended => "SOFT_SUSPENDED",
+            DeepFreezeState::DeepFrozen => "DEEP_FROZEN",
+            DeepFreezeState::Restoring => "RESTORING",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeepFreezeDecision {
+    pub state: DeepFreezeState,
+    pub should_destroy_all_webviews: bool,
+    pub should_trim_bitmaps: bool,
+    pub should_pause_idle_jobs: bool,
+    pub freeze_tab_ids: Vec<u64>,
+    pub reason: &'static str,
+}
+
+/// Evaluates whether the browser should enter or remain in Deep Freeze Mode
+/// (destroying all WebView instances and releasing idle memory/caches while preserving tab state).
+pub fn evaluate_deep_freeze_policy(
+    tabs: &[TabSnapshot],
+    is_foreground: bool,
+    pressure_level: crate::memory_pressure::PressureLevel,
+    active_webview_count: usize,
+    idle_secs: u64,
+    force_deep_freeze: bool,
+    protect_pinned_and_dirty: bool,
+) -> DeepFreezeDecision {
+    use crate::memory_pressure::PressureLevel;
+
+    let mut live_tabs: Vec<&TabSnapshot> = tabs.iter().filter(|t| !t.is_suspended).collect();
+    live_tabs.sort_by_key(|t| t.last_active_epoch_secs);
+
+    if force_deep_freeze {
+        let freeze_ids = live_tabs.iter().map(|t| t.id).collect();
+        return DeepFreezeDecision {
+            state: DeepFreezeState::DeepFrozen,
+            should_destroy_all_webviews: true,
+            should_trim_bitmaps: true,
+            should_pause_idle_jobs: true,
+            freeze_tab_ids: freeze_ids,
+            reason: "explicit_deep_freeze",
+        };
+    }
+
+    if live_tabs.is_empty() {
+        return DeepFreezeDecision {
+            state: DeepFreezeState::DeepFrozen,
+            should_destroy_all_webviews: true,
+            should_trim_bitmaps: true,
+            should_pause_idle_jobs: true,
+            freeze_tab_ids: Vec::new(),
+            reason: if active_webview_count > 0 {
+                "orphan_webview_cleanup"
+            } else {
+                "no_active_web_tabs"
+            },
+        };
+    }
+
+    if !is_foreground {
+        let aggressive_bg_freeze = matches!(pressure_level, PressureLevel::Critical)
+            || (matches!(pressure_level, PressureLevel::Elevated) && idle_secs >= 30)
+            || idle_secs >= 180;
+
+        if aggressive_bg_freeze {
+            let freeze_ids: Vec<u64> = live_tabs
+                .iter()
+                .filter(|t| {
+                    if protect_pinned_and_dirty {
+                        !t.has_unsaved_form && !t.is_pinned
+                    } else {
+                        !t.has_unsaved_form
+                    }
+                })
+                .map(|t| t.id)
+                .collect();
+
+            if freeze_ids.len() == live_tabs.len() {
+                return DeepFreezeDecision {
+                    state: DeepFreezeState::DeepFrozen,
+                    should_destroy_all_webviews: true,
+                    should_trim_bitmaps: true,
+                    should_pause_idle_jobs: true,
+                    freeze_tab_ids: freeze_ids,
+                    reason: "background_deep_freeze",
+                };
+            }
+            return DeepFreezeDecision {
+                state: DeepFreezeState::SoftSuspended,
+                should_destroy_all_webviews: false,
+                should_trim_bitmaps: true,
+                should_pause_idle_jobs: true,
+                freeze_tab_ids: freeze_ids,
+                reason: "background_partial_suspend",
+            };
+        }
+
+        return DeepFreezeDecision {
+            state: DeepFreezeState::SoftSuspended,
+            should_destroy_all_webviews: false,
+            should_trim_bitmaps: pressure_level >= PressureLevel::Elevated,
+            should_pause_idle_jobs: true,
+            freeze_tab_ids: Vec::new(),
+            reason: "background_idle_grace",
+        };
+    }
+
+    let has_suspended = tabs.iter().any(|t| t.is_suspended);
+    DeepFreezeDecision {
+        state: if has_suspended && pressure_level >= PressureLevel::Elevated {
+            DeepFreezeState::SoftSuspended
+        } else {
+            DeepFreezeState::Active
+        },
+        should_destroy_all_webviews: false,
+        should_trim_bitmaps: pressure_level >= PressureLevel::Elevated,
+        should_pause_idle_jobs: false,
+        freeze_tab_ids: Vec::new(),
+        reason: if has_suspended {
+            "foreground_mixed_tabs"
+        } else {
+            "foreground_active"
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,5 +347,55 @@ mod tests {
         assert!(plan.assessment.should_trim_caches);
         assert_eq!(plan.budget.max_live_tabs, 1);
         assert_eq!(plan.suspend_tab_ids, vec![12, 11]);
+    }
+
+    #[test]
+    fn deep_freeze_activates_when_no_live_tabs_or_orphan_webview_exists() {
+        let decision = evaluate_deep_freeze_policy(
+            &[],
+            true,
+            PressureLevel::Normal,
+            0,
+            0,
+            false,
+            true,
+        );
+        assert_eq!(decision.state, DeepFreezeState::DeepFrozen);
+        assert!(decision.should_destroy_all_webviews);
+        assert!(decision.should_pause_idle_jobs);
+        assert_eq!(decision.reason, "no_active_web_tabs");
+
+        let orphan = evaluate_deep_freeze_policy(
+            &[],
+            true,
+            PressureLevel::Normal,
+            2,
+            0,
+            false,
+            true,
+        );
+        assert_eq!(orphan.state, DeepFreezeState::DeepFrozen);
+        assert!(orphan.should_destroy_all_webviews);
+        assert_eq!(orphan.reason, "orphan_webview_cleanup");
+    }
+
+    #[test]
+    fn deep_freeze_background_critical_freezes_clean_tabs() {
+        let tabs = vec![
+            TabSnapshot { id: 1, is_active: true, is_pinned: false, is_suspended: false, has_unsaved_form: false, last_active_epoch_secs: 200 },
+            TabSnapshot { id: 2, is_active: false, is_pinned: false, is_suspended: false, has_unsaved_form: false, last_active_epoch_secs: 100 },
+        ];
+        let decision = evaluate_deep_freeze_policy(
+            &tabs,
+            false,
+            PressureLevel::Critical,
+            2,
+            40,
+            false,
+            true,
+        );
+        assert_eq!(decision.state, DeepFreezeState::DeepFrozen);
+        assert!(decision.should_destroy_all_webviews);
+        assert_eq!(decision.freeze_tab_ids, vec![2, 1]);
     }
 }

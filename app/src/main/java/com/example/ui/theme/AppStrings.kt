@@ -227,6 +227,7 @@ interface AppStrings {
     val connectionNotSecureTitle: String
     val blockedThreatDomainTitle: String
     val goBackSafelyLabel: String
+    val proceedAnywayLabel: String
     val downloadsSubtitle: String
     val clearFinishedDesc: String
     val noDownloadsTitle: String
@@ -376,6 +377,24 @@ interface AppStrings {
     val aiVoiceStopDesc: String
     val aiVoiceCancelDesc: String
     val aiTtsSynthesizingDesc: String
+    val deepFreezeTitle: String
+    val deepFreezeButtonLabel: String
+    val deepFreezeActiveBadge: String
+    val deepFreezeStandbyBadge: String
+    val deepFreezeSoftBadge: String
+    val deepFreezeRestoringBadge: String
+    val deepFreezeSubtitle: String
+    val memoryBreakdownHeader: String
+    val appPssLabel: String
+    val appRssLabel: String
+    val javaHeapLabel: String
+    val nativeHeapLabel: String
+    val rendererMemoryLabel: String
+    val rendererOsRestrictedLabel: String
+    val activeWebViewsLabel: String
+    val frozenTabsLabel: String
+    val diskCacheLabel: String
+    val bitmapCacheLabel: String
 }
 
 object EnglishStrings : AppStrings {
@@ -575,6 +594,7 @@ object EnglishStrings : AppStrings {
     override val connectionNotSecureTitle = "Connection Not Secure"
     override val blockedThreatDomainTitle = "Blocked Threat Domain"
     override val goBackSafelyLabel = "Go Back Safely"
+    override val proceedAnywayLabel = "Proceed Anyway"
     override val downloadsSubtitle = "Pause/resume & SHA-256 verification"
     override val clearFinishedDesc = "Clear finished"
     override val noDownloadsTitle = "No downloads"
@@ -716,6 +736,24 @@ object EnglishStrings : AppStrings {
     override val aiVoiceStopDesc = "Finish recording"
     override val aiVoiceCancelDesc = "Cancel recording"
     override val aiTtsSynthesizingDesc = "Preparing AI voice..."
+    override val deepFreezeTitle = "Deep Freeze Mode"
+    override val deepFreezeButtonLabel = "Deep Freeze All Tabs"
+    override val deepFreezeActiveBadge = "DEEP FROZEN · 0 WEBVIEWS"
+    override val deepFreezeStandbyBadge = "ACTIVE BROWSING"
+    override val deepFreezeSoftBadge = "SOFT SUSPENDED"
+    override val deepFreezeRestoringBadge = "RESTORING TAB"
+    override val deepFreezeSubtitle = "Destroys all idle WebViews and trims unused bitmaps & background jobs while keeping tabs, history, and scroll positions intact."
+    override val memoryBreakdownHeader = "Process & Cache Telemetry"
+    override val appPssLabel = "App Process PSS"
+    override val appRssLabel = "App Process RSS"
+    override val javaHeapLabel = "Java Heap (used / max)"
+    override val nativeHeapLabel = "Native Heap"
+    override val rendererMemoryLabel = "WebView Renderer PSS / RSS"
+    override val rendererOsRestrictedLabel = "OS-sandboxed (unavailable)"
+    override val activeWebViewsLabel = "Active WebViews"
+    override val frozenTabsLabel = "Frozen Tabs"
+    override val diskCacheLabel = "Disk Cache (storage)"
+    override val bitmapCacheLabel = "Bitmap Cache (RAM)"
 }
 
 object IndonesianStrings : AppStrings {
@@ -915,6 +953,7 @@ object IndonesianStrings : AppStrings {
     override val connectionNotSecureTitle = "Koneksi Tidak Aman"
     override val blockedThreatDomainTitle = "Domain Berbahaya Diblokir"
     override val goBackSafelyLabel = "Kembali dengan Aman"
+    override val proceedAnywayLabel = "Lanjutkan Tetap"
     override val downloadsSubtitle = "Jeda/lanjutkan & verifikasi SHA-256"
     override val clearFinishedDesc = "Bersihkan selesai"
     override val noDownloadsTitle = "Belum ada unduhan"
@@ -1056,6 +1095,24 @@ object IndonesianStrings : AppStrings {
     override val aiVoiceStopDesc = "Selesai rekam"
     override val aiVoiceCancelDesc = "Batal rekam"
     override val aiTtsSynthesizingDesc = "Menyiapkan suara AI..."
+    override val deepFreezeTitle = "Mode Deep Freeze"
+    override val deepFreezeButtonLabel = "Deep Freeze Semua Tab"
+    override val deepFreezeActiveBadge = "DEEP FROZEN · 0 WEBVIEW"
+    override val deepFreezeStandbyBadge = "AKTIF MENJELAJAH"
+    override val deepFreezeSoftBadge = "TERJEDA SEBAGIAN"
+    override val deepFreezeRestoringBadge = "MEMULIHKAN TAB"
+    override val deepFreezeSubtitle = "Menghancurkan seluruh WebView idle serta melepas bitmap & job latar tanpa menghapus tab, riwayat, atau posisi scroll."
+    override val memoryBreakdownHeader = "Telemetri Proses & Cache"
+    override val appPssLabel = "PSS Proses Aplikasi"
+    override val appRssLabel = "RSS Proses Aplikasi"
+    override val javaHeapLabel = "Java Heap (pakai / maks)"
+    override val nativeHeapLabel = "Native Heap"
+    override val rendererMemoryLabel = "Renderer WebView PSS / RSS"
+    override val rendererOsRestrictedLabel = "Dibatasi sandbox OS"
+    override val activeWebViewsLabel = "WebView Aktif"
+    override val frozenTabsLabel = "Tab Frozen"
+    override val diskCacheLabel = "Cache Disk (penyimpanan)"
+    override val bitmapCacheLabel = "Cache Bitmap (RAM)"
 }
 
 fun appStringsFor(language: AppLanguage): AppStrings = when (language) {

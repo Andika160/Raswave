@@ -189,7 +189,15 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private var lastMaintenanceMs: Long = 0L
     @Volatile
     private var releaseChannelFetchedThisSession: Boolean = false
+    @Volatile
+    private var currentDeepFreezeState: DeepFreezeState = DeepFreezeState.DEEP_FROZEN
+    @Volatile
+    private var currentDeepFreezeReason: String = "initial_idle"
     private val popupParents = java.util.concurrent.ConcurrentHashMap<Long, Long>()
+
+    fun isIdleMonitorRunning(): Boolean = idleMonitorJob?.isActive == true
+
+    fun currentDeepFreezeState(): DeepFreezeState = currentDeepFreezeState
 
     init {
         viewModelScope.launch {
@@ -259,7 +267,29 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             val elapsed = (System.currentTimeMillis() - coldStartTimestamp).coerceAtLeast(1L)
             NativeBridge.recordStartupMetric(elapsedMs = elapsed, rulesLoadMs = rulesLoadMs, isCold = true)
 
-            val initialMemory = MemorySaverManager.snapshot(app, initialTabs)
+            val initialDecision = MemorySaverManager.evaluateDeepFreeze(
+                tabs = initialTabs,
+                activeTabId = initialActiveId,
+                isForeground = isAppForeground,
+                pressureLevel = MemoryPressureLevel.NORMAL,
+                activeWebViewCount = webViewPool.activeCount(),
+                idleSecs = 0L,
+                forceDeepFreeze = false,
+                protectPinnedAndDirty = true
+            )
+            currentDeepFreezeState = initialDecision.state
+            currentDeepFreezeReason = initialDecision.reason
+            if (initialDecision.shouldTrimBitmaps) {
+                VisualCache.enterDeepFreezeCleanup()
+            }
+
+            val initialMemory = MemorySaverManager.snapshot(
+                context = app,
+                tabs = initialTabs,
+                activeWebViewCount = webViewPool.activeCount(),
+                deepFreezeState = currentDeepFreezeState,
+                deepFreezeReason = currentDeepFreezeReason
+            )
             _uiState.update {
                 it.copy(
                     tabs = initialTabs,
@@ -277,8 +307,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 persistNormalTabs()
             }
 
-            // Start foreground-only periodic idle check
-            if (isAppForeground) {
+            // Start foreground idle monitor only when at least one non-home live web tab exists
+            if (isAppForeground && !initialDecision.shouldPauseIdleJobs && initialTabs.any { !it.isHome && !it.isSuspended }) {
                 startIdleMonitor()
             }
 
@@ -433,7 +463,35 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun dismissSecurityWarning() {
+        val warning = _uiState.value.securityWarning
         _uiState.update { it.copy(securityWarning = null) }
+        if (warning != null) {
+            val active = _uiState.value.activeTab
+            webViewPool.getExisting(active.id)?.stopLoading()
+            val warnedHost = UrlSanitizer.normalizeHost(warning.host)
+            val activeHost = UrlSanitizer.normalizeHost(UrlSanitizer.extractHost(active.url))
+            if (!active.isHome && (active.url == warning.url || (warnedHost.isNotBlank() && activeHost == warnedHost))) {
+                if (active.isLoading) {
+                    replaceTab(active.copy(isLoading = false, loadProgress = 0))
+                }
+                goBack()
+            } else if (active.isLoading) {
+                replaceTab(active.copy(isLoading = false, loadProgress = 0))
+            }
+        }
+    }
+
+    fun proceedAnywayFromSecurityWarning() {
+        val warning = _uiState.value.securityWarning ?: return
+        _uiState.update { it.copy(securityWarning = null) }
+        if (warning.isCertificateError) return
+        val host = warning.host.ifBlank { UrlSanitizer.extractHost(warning.url) }
+        if (host.isNotBlank()) {
+            adBlockEngine.allowThreatDomainOnce(host)
+        }
+        if (UrlSanitizer.isSafeWebUrl(warning.url)) {
+            loadUrlInActiveTab(warning.url)
+        }
     }
 
     fun updateOmniboxQuery(query: String) {
@@ -523,10 +581,15 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         webViewPool.setPendingRestoreMode(updated.id, useSavedState = false)
         TabStateStore.delete(app, updated.id)
         clearTranslationForTab(updated.id)
+        currentDeepFreezeState = DeepFreezeState.ACTIVE
+        currentDeepFreezeReason = "active_navigation"
         replaceTab(updated)
         _uiState.update { it.copy(currentRoute = ScreenRoute.BROWSER) }
         if (webViewPool.getExisting(updated.id) != null) {
             webViewPool.loadUrl(updated, url)
+        }
+        if (isAppForeground && idleMonitorJob?.isActive != true) {
+            startIdleMonitor()
         }
         enforceMemoryPolicy()
         persistNormalTabs()
@@ -587,6 +650,11 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         if (url.isNotBlank()) {
             webViewPool.setPendingRestoreMode(newTab.id, useSavedState = false)
             TabStateStore.delete(app, newTab.id)
+            currentDeepFreezeState = DeepFreezeState.ACTIVE
+            currentDeepFreezeReason = "new_web_tab"
+            if (isAppForeground && idleMonitorJob?.isActive != true) {
+                startIdleMonitor()
+            }
         }
         _uiState.update {
             it.copy(
@@ -613,6 +681,13 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             webViewPool.setPendingRestoreMode(tabId, useSavedState = true)
         }
         val restored = target.copy(isSuspended = false, lastActiveAt = System.currentTimeMillis())
+        if (!restored.isHome) {
+            currentDeepFreezeState = if (target.isSuspended) DeepFreezeState.RESTORING else DeepFreezeState.ACTIVE
+            currentDeepFreezeReason = if (target.isSuspended) "restoring_frozen_tab" else "foreground_active"
+            if (isAppForeground && idleMonitorJob?.isActive != true) {
+                startIdleMonitor()
+            }
+        }
         replaceTab(restored)
         _uiState.update { it.copy(activeTabId = tabId, currentRoute = ScreenRoute.BROWSER) }
         webViewPool.syncActiveWebView(tabId)
@@ -623,14 +698,26 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val tab = _uiState.value.activeTab
         if (tab.url.isBlank()) return
         webViewPool.setPendingRestoreMode(tab.id, useSavedState = true)
+        currentDeepFreezeState = DeepFreezeState.RESTORING
+        currentDeepFreezeReason = "restoring_frozen_tab"
+        if (isAppForeground && idleMonitorJob?.isActive != true) {
+            startIdleMonitor()
+        }
         replaceTab(tab.copy(isSuspended = false, isLoading = true, loadProgress = 15, lastActiveAt = System.currentTimeMillis()))
+        refreshMemorySnapshot()
     }
 
     fun reloadSuspendedTab() {
         val tab = _uiState.value.activeTab
         if (tab.url.isBlank()) return
         webViewPool.setPendingRestoreMode(tab.id, useSavedState = false)
+        currentDeepFreezeState = DeepFreezeState.RESTORING
+        currentDeepFreezeReason = "reloading_frozen_tab"
+        if (isAppForeground && idleMonitorJob?.isActive != true) {
+            startIdleMonitor()
+        }
         replaceTab(tab.copy(isSuspended = false, isLoading = true, loadProgress = 10, lastActiveAt = System.currentTimeMillis()))
+        refreshMemorySnapshot()
     }
 
     fun resumeActiveTab() = continueActiveTab()
@@ -684,11 +771,15 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         if (tab.isHome || tab.isPinned) return
         clearTranslationForTab(tabId)
         if (!tab.isPrivate) {
-            webViewPool.saveLiveTabState(tabId)
+            val saved = webViewPool.saveLiveTabState(tabId)
+            if (saved == null && tab.url.isNotBlank()) {
+                TabStateStore.saveMetadataFallback(app, tabId, tab.url)
+            }
             webViewPool.captureThumbnail(tabId)
         }
         webViewPool.suspendTab(tabId)
         replaceTab(tab.copy(isSuspended = true, isLoading = false, loadProgress = 0))
+        syncDeepFreezeAfterMutation()
         refreshMemorySnapshot()
     }
 
@@ -737,6 +828,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             }
         }
         persistNormalTabs()
+        syncDeepFreezeAfterMutation()
         refreshMemorySnapshot()
     }
 
@@ -788,6 +880,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             )
         }
         persistNormalTabs()
+        syncDeepFreezeAfterMutation()
         refreshMemorySnapshot()
     }
 
@@ -821,6 +914,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             )
         }
         persistNormalTabs()
+        syncDeepFreezeAfterMutation()
         refreshMemorySnapshot()
     }
 
@@ -869,6 +963,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 )
             )
             persistNormalTabs()
+            syncDeepFreezeAfterMutation()
+            refreshMemorySnapshot()
         }
     }
 
@@ -914,6 +1010,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 )
             }
             persistNormalTabs()
+            syncDeepFreezeAfterMutation()
+            refreshMemorySnapshot()
         }
     }
 
@@ -1719,8 +1817,148 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         VisualCache.trimMemoryCaches(maxThumbnails = 2, maxFavicons = 16)
         dohResolver.clearCache()
         NativeBridge.trimMemory(15)
+        syncDeepFreezeAfterMutation()
         refreshMemorySnapshot()
         showToast("Suspended ${toSuspend.size} tab(s), trimmed RAM")
+    }
+
+    /**
+     * Explicit Deep Freeze Mode:
+     * Saves URL, navigation metadata, history Bundle, scroll position, and tab ordering for all tabs,
+     * destroys all live WebViews on the main thread, cancels idle coroutines/polling/animations,
+     * and releases unused bitmap & thumbnail caches while keeping user history and tabs intact.
+     */
+    fun triggerDeepFreezeNow(userInitiated: Boolean = true) {
+        val stateSnapshot = _uiState.value
+        val liveSnapshots = webViewPool.freezeAllWebViews(
+            tabs = stateSnapshot.tabs,
+            saveStates = true,
+            flushStatesToDisk = false
+        )
+        var frozenCount = 0
+        val frozenTabs = stateSnapshot.tabs.map { tab ->
+            if (!tab.isHome) {
+                if (!tab.isPrivate && liveSnapshots[tab.id] == null && tab.url.isNotBlank()) {
+                    TabStateStore.saveMetadataFallback(app, tab.id, tab.url)
+                }
+                if (!tab.isSuspended) frozenCount++
+                val snap = liveSnapshots[tab.id]
+                val resolvedUrl = snap?.url?.takeIf { it.isNotBlank() && !it.startsWith("about:") } ?: tab.url
+                tab.copy(
+                    url = resolvedUrl,
+                    title = snap?.title?.takeIf { it.isNotBlank() } ?: tab.title,
+                    canGoBack = snap?.canGoBack ?: tab.canGoBack,
+                    canGoForward = snap?.canGoForward ?: tab.canGoForward,
+                    isHttps = resolvedUrl.startsWith("https://", true),
+                    isSuspended = true,
+                    isLoading = false,
+                    loadProgress = 0
+                )
+            } else {
+                tab.copy(isLoading = false, loadProgress = 0)
+            }
+        }
+        pauseIdleCoroutinesForDeepFreeze()
+        VisualCache.enterDeepFreezeCleanup(retainFaviconKb = 128)
+        dohResolver.clearCache()
+        NativeBridge.trimMemory(if (userInitiated) 80 else 40)
+        currentDeepFreezeState = DeepFreezeState.DEEP_FROZEN
+        currentDeepFreezeReason = if (userInitiated) "manual_deep_freeze" else "idle_deep_freeze"
+
+        val updatedMemory = MemorySaverManager.snapshot(
+            context = app,
+            tabs = frozenTabs,
+            activeWebViewCount = webViewPool.activeCount(),
+            deepFreezeState = currentDeepFreezeState,
+            deepFreezeReason = currentDeepFreezeReason
+        )
+        _uiState.update { st ->
+            st.copy(
+                tabs = frozenTabs,
+                deviceMemory = updatedMemory,
+                findInPageVisible = false,
+                findInPageQuery = ""
+            )
+        }
+        persistNormalTabs()
+        NativeBridge.recordDiagnosticEvent(
+            category = "MEMORY",
+            message = "deep_freeze frozen=$frozenCount activeWebViews=${webViewPool.activeCount()} reason=$currentDeepFreezeReason"
+        )
+        if (userInitiated) {
+            val isIndo = stateSnapshot.settings.language == AppLanguage.INDONESIAN
+            val msg = if (isIndo) {
+                "Deep Freeze aktif · $frozenCount tab dibekukan, 0 WebView aktif"
+            } else {
+                "Deep Freeze active · $frozenCount tab(s) frozen, 0 active WebViews"
+            }
+            showToast(msg)
+        }
+    }
+
+    private fun pauseIdleCoroutinesForDeepFreeze() {
+        idleMonitorJob?.cancel()
+        idleMonitorJob = null
+        suggestJob?.cancel()
+        suggestJob = null
+        translateJobs.values.forEach { it.cancel() }
+        translateJobs.clear()
+        flushPendingFilteredCount()
+        flushPendingBlockedUpdates()
+    }
+
+    private fun syncDeepFreezeAfterMutation(idleSecs: Long = 0L, trimLevel: Int = 0) {
+        val st = _uiState.value
+        val decision = MemorySaverManager.evaluateDeepFreeze(
+            tabs = st.tabs,
+            activeTabId = st.activeTabId,
+            isForeground = isAppForeground,
+            pressureLevel = if (st.deviceMemory.isLowMemory) MemoryPressureLevel.CRITICAL else MemoryPressureLevel.NORMAL,
+            activeWebViewCount = webViewPool.activeCount(),
+            idleSecs = idleSecs,
+            forceDeepFreeze = false,
+            protectPinnedAndDirty = true
+        )
+        applyDeepFreezeDecision(decision)
+    }
+
+    private fun applyDeepFreezeDecision(decision: DeepFreezeDecision) {
+        currentDeepFreezeState = decision.state
+        currentDeepFreezeReason = decision.reason
+        if (decision.freezeTabIds.isNotEmpty()) {
+            val frozenSet = decision.freezeTabIds.toSet()
+            _uiState.value.tabs.forEach { tab ->
+                if (tab.id in frozenSet && !tab.isPrivate) {
+                    val saved = webViewPool.saveLiveTabState(tab.id, tab.url)
+                    if (saved == null && tab.url.isNotBlank()) {
+                        TabStateStore.saveMetadataFallback(app, tab.id, tab.url)
+                    }
+                }
+            }
+            frozenSet.forEach { tabId ->
+                clearTranslationForTab(tabId)
+                webViewPool.suspendTab(tabId)
+            }
+            _uiState.update { st ->
+                st.copy(
+                    tabs = st.tabs.map { tab ->
+                        if (tab.id in frozenSet) tab.copy(isSuspended = true, isLoading = false, loadProgress = 0)
+                        else tab
+                    }
+                )
+            }
+        }
+        if (decision.shouldDestroyAllWebViews && webViewPool.hasActiveWebViews()) {
+            webViewPool.freezeAllWebViews(_uiState.value.tabs, saveStates = true)
+        }
+        if (decision.shouldTrimBitmaps) {
+            VisualCache.enterDeepFreezeCleanup(retainFaviconKb = if (decision.state == DeepFreezeState.DEEP_FROZEN) 128 else 512)
+        }
+        if (decision.shouldPauseIdleJobs || decision.state == DeepFreezeState.DEEP_FROZEN) {
+            pauseIdleCoroutinesForDeepFreeze()
+        } else if (isAppForeground && idleMonitorJob?.isActive != true) {
+            startIdleMonitor()
+        }
     }
 
     fun clearAppCacheOnly() {
@@ -1813,9 +2051,28 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun refreshMemorySnapshot() {
         val health = NativeBridge.getNativeHealthSummary()
         val audit = NativeBridge.getSecurityAuditSummary()
+        val currentState = _uiState.value
+        val decision = MemorySaverManager.evaluateDeepFreeze(
+            tabs = currentState.tabs,
+            activeTabId = currentState.activeTabId,
+            isForeground = isAppForeground,
+            pressureLevel = if (currentState.deviceMemory.isLowMemory) MemoryPressureLevel.CRITICAL else MemoryPressureLevel.NORMAL,
+            activeWebViewCount = webViewPool.activeCount(),
+            idleSecs = if (!isAppForeground && lastPausedAtMs > 0L) ((System.currentTimeMillis() - lastPausedAtMs) / 1000L).coerceAtLeast(0L) else 0L,
+            forceDeepFreeze = false,
+            protectPinnedAndDirty = true
+        )
+        currentDeepFreezeState = decision.state
+        currentDeepFreezeReason = decision.reason
         _uiState.update {
             it.copy(
-                deviceMemory = MemorySaverManager.snapshot(app, it.tabs),
+                deviceMemory = MemorySaverManager.snapshot(
+                    context = app,
+                    tabs = it.tabs,
+                    activeWebViewCount = webViewPool.activeCount(),
+                    deepFreezeState = currentDeepFreezeState,
+                    deepFreezeReason = currentDeepFreezeReason
+                ),
                 nativeHealthSummary = health,
                 securityAuditSummary = audit
             )
@@ -1852,36 +2109,52 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun startIdleMonitor() {
+        val hasLiveWeb = _uiState.value.tabs.any { !it.isHome && !it.isSuspended }
+        if (!hasLiveWeb && !webViewPool.hasActiveWebViews()) {
+            idleMonitorJob?.cancel()
+            idleMonitorJob = null
+            return
+        }
         idleMonitorJob?.cancel()
         idleMonitorJob = viewModelScope.launch {
             while (isAppForeground) {
                 delay(30_000L)
-                if (isAppForeground) {
-                    enforceMemoryPolicyWithProbe()
+                if (!isAppForeground) break
+                if (_uiState.value.tabs.none { !it.isHome && !it.isSuspended } && !webViewPool.hasActiveWebViews()) {
+                    syncDeepFreezeAfterMutation()
+                    break
                 }
+                enforceMemoryPolicyWithProbe()
             }
         }
     }
 
     fun onAppPaused() {
         isAppForeground = false
-        idleMonitorJob?.cancel()
-        idleMonitorJob = null
+        pauseIdleCoroutinesForDeepFreeze()
         lastPausedAtMs = System.currentTimeMillis()
-        flushPendingFilteredCount()
-        flushPendingBlockedUpdates()
+        saveSessionOnBackground()
         webViewPool.setAppForeground(isForeground = false, activeTabId = _uiState.value.activeTabId)
+        syncDeepFreezeAfterMutation(idleSecs = 0L, trimLevel = 20)
         runIdleStorageAndBatteryMaintenance(isForeground = false)
+        refreshMemorySnapshot()
     }
 
     fun onAppResumed() {
         val now = System.currentTimeMillis()
+        val idleSecs = if (lastPausedAtMs > 0L) ((now - lastPausedAtMs) / 1000L).coerceAtLeast(0L) else 0L
         isAppForeground = true
-        startIdleMonitor()
         webViewPool.setAppForeground(isForeground = true, activeTabId = _uiState.value.activeTabId)
+        syncDeepFreezeAfterMutation(idleSecs = 0L)
+        if (_uiState.value.tabs.any { !it.isHome && !it.isSuspended }) {
+            startIdleMonitor()
+        }
+        refreshMemorySnapshot()
         if (coldStartCompleted && lastPausedAtMs > 0L) {
             val resumeDelta = (now - lastPausedAtMs).coerceIn(1L, 10_000L)
             NativeBridge.recordStartupMetric(elapsedMs = resumeDelta, rulesLoadMs = 0L, isCold = false)
+            lastPausedAtMs = 0L
+        } else if (idleSecs > 0L) {
             lastPausedAtMs = 0L
         }
     }
@@ -1979,12 +2252,19 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             activeTabId = state.activeTabId,
             mode = state.settings.memoryMode,
             forceLowRam = forceLow,
-            trimLevel = trimLevel
+            trimLevel = trimLevel,
+            activeWebViewCount = webViewPool.activeCount(),
+            deepFreezeState = currentDeepFreezeState,
+            deepFreezeReason = currentDeepFreezeReason
         )
         val protectedParentIds = popupParents.values.toSet()
         val suspendSet = plan.suspendTabIds.filterNot { it in protectedParentIds }.toSet()
         suspendSet.forEach { tabId ->
-            webViewPool.saveLiveTabState(tabId)
+            val tab = state.tabs.firstOrNull { it.id == tabId }
+            val saved = webViewPool.saveLiveTabState(tabId)
+            if (saved == null && tab != null && !tab.isPrivate && tab.url.isNotBlank()) {
+                TabStateStore.saveMetadataFallback(app, tabId, tab.url)
+            }
             webViewPool.suspendTab(tabId)
         }
         if (plan.shouldPauseTimers) {
@@ -1997,12 +2277,25 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         } else {
             VisualCache.trimMemoryCaches(plan.maxThumbnails, plan.maxFavicons)
         }
+        val updatedTabs = if (suspendSet.isEmpty()) state.tabs else {
+            state.tabs.map { if (it.id in suspendSet) it.copy(isSuspended = true, isLoading = false, loadProgress = 0) else it }
+        }
+        val idleSecs = if (!isAppForeground && lastPausedAtMs > 0L) ((System.currentTimeMillis() - lastPausedAtMs) / 1000L).coerceAtLeast(0L) else 0L
+        val dfDecision = MemorySaverManager.evaluateDeepFreeze(
+            tabs = updatedTabs,
+            activeTabId = state.activeTabId,
+            isForeground = isAppForeground,
+            pressureLevel = plan.pressureLevel,
+            activeWebViewCount = webViewPool.activeCount(),
+            idleSecs = idleSecs,
+            forceDeepFreeze = false,
+            protectPinnedAndDirty = true
+        )
         _uiState.update { st ->
-            val updatedTabs = if (suspendSet.isEmpty()) st.tabs else {
-                st.tabs.map { if (it.id in suspendSet) it.copy(isSuspended = true, isLoading = false) else it }
-            }
             st.copy(tabs = updatedTabs, deviceMemory = mem)
         }
+        applyDeepFreezeDecision(dfDecision)
+        refreshMemorySnapshot()
     }
 
     private fun replaceTab(updated: TabItem) {
@@ -2444,6 +2737,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 }
             )
         }
+        syncDeepFreezeAfterMutation()
         refreshMemorySnapshot()
     }
 
@@ -2650,6 +2944,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         filteredFlushJob?.cancel()
         blockedFlushJob?.cancel()
         suggestJob?.cancel()
+        translateJobs.values.forEach { it.cancel() }
+        translateJobs.clear()
         aiController.release()
         fullscreenCallback = null
         _fullscreenView.value = null

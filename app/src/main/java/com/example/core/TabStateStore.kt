@@ -35,6 +35,7 @@ object TabStateStore {
 
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val deletedTabIds = java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
+    private val inFlightStates = java.util.concurrent.ConcurrentHashMap<Long, SavedTabWebState>()
 
     private fun stateDir(context: Context): File = File(context.filesDir, DIR_NAME)
 
@@ -45,29 +46,78 @@ object TabStateStore {
      * Must be invoked on the Main thread because it reads WebView state.
      * Marshals the Bundle synchronously and writes bytes asynchronously on a dedicated IO thread.
      */
-    fun saveFromWebView(context: Context, tabId: Long, webView: WebView): LiveTabSnapshot? {
-        val currentUrl = webView.url.orEmpty()
+    fun saveFromWebView(
+        context: Context,
+        tabId: Long,
+        webView: WebView,
+        fallbackUrl: String = "",
+        fallbackScrollX: Int = 0,
+        fallbackScrollY: Int = 0
+    ): LiveTabSnapshot? {
+        val wvUrl = webView.url?.takeIf { it.isNotBlank() && it != "about:blank" }.orEmpty()
+        val candidateUrl = wvUrl.ifBlank {
+            fallbackUrl.takeIf { it.isNotBlank() && it != "about:blank" }.orEmpty()
+        }
         val currentTitle = webView.title.orEmpty()
         val canBack = webView.canGoBack()
         val canFwd = webView.canGoForward()
 
         val webBundle = Bundle()
         val history = runCatching { webView.saveState(webBundle) }.getOrNull()
-        val wrapper = Bundle().apply {
-            if (history != null && history.size > 0) {
-                putBundle(KEY_WEB_BUNDLE, webBundle)
-            }
-            putInt(KEY_SCROLL_X, webView.scrollX)
-            putInt(KEY_SCROLL_Y, webView.scrollY)
-            putString(KEY_URL, currentUrl)
+        val hasNewHistory = history != null && history.size > 0
+        val existing = if (!hasNewHistory || candidateUrl.isBlank() || (webView.scrollX == 0 && webView.scrollY == 0)) {
+            load(context, tabId)
+        } else {
+            null
         }
 
-        val bytes = marshalBundle(wrapper)
-        if (bytes != null) {
-            deletedTabIds.remove(tabId)
-            val appCtx = context.applicationContext
-            ioExecutor.execute {
-                writeBytesAtomic(stateDir(appCtx), stateFile(appCtx, tabId), bytes)
+        val currentUrl = candidateUrl.ifBlank { existing?.url.orEmpty() }
+        val sameUrlAsExisting = existing != null &&
+            (existing.url == currentUrl || existing.url.isBlank() || currentUrl.isBlank())
+        val resolvedScrollX = when {
+            webView.scrollX != 0 -> webView.scrollX
+            fallbackScrollX != 0 -> fallbackScrollX
+            sameUrlAsExisting -> existing.scrollX
+            else -> 0
+        }
+        val resolvedScrollY = when {
+            webView.scrollY != 0 -> webView.scrollY
+            fallbackScrollY != 0 -> fallbackScrollY
+            sameUrlAsExisting -> existing.scrollY
+            else -> 0
+        }
+        val resolvedBundle = when {
+            hasNewHistory -> webBundle
+            sameUrlAsExisting -> existing.webViewBundle
+            else -> null
+        }
+
+        if (currentUrl.isNotBlank() || resolvedBundle != null || resolvedScrollX != 0 || resolvedScrollY != 0) {
+            val wrapper = Bundle().apply {
+                resolvedBundle?.let { putBundle(KEY_WEB_BUNDLE, it) }
+                putInt(KEY_SCROLL_X, resolvedScrollX)
+                putInt(KEY_SCROLL_Y, resolvedScrollY)
+                putString(KEY_URL, currentUrl)
+            }
+
+            val state = SavedTabWebState(
+                webViewBundle = resolvedBundle,
+                scrollX = resolvedScrollX,
+                scrollY = resolvedScrollY,
+                url = currentUrl
+            )
+            val bytes = marshalBundle(wrapper)
+            if (bytes != null) {
+                deletedTabIds.remove(tabId)
+                inFlightStates[tabId] = state
+                val appCtx = context.applicationContext
+                ioExecutor.execute {
+                    try {
+                        writeBytesAtomic(stateDir(appCtx), stateFile(appCtx, tabId), bytes)
+                    } finally {
+                        inFlightStates.remove(tabId, state)
+                    }
+                }
             }
         }
 
@@ -79,8 +129,46 @@ object TabStateStore {
         )
     }
 
+    fun saveMetadataFallback(context: Context, tabId: Long, url: String, scrollX: Int = 0, scrollY: Int = 0) {
+        if (url.isBlank() || url == "about:blank") return
+        val existing = load(context, tabId)
+        val sameUrl = existing != null && (existing.url == url || existing.url.isBlank())
+        val resolvedScrollX = if (scrollX != 0) scrollX else if (sameUrl) existing.scrollX else 0
+        val resolvedScrollY = if (scrollY != 0) scrollY else if (sameUrl) existing.scrollY else 0
+        val resolvedBundle = if (sameUrl) existing.webViewBundle else null
+        val wrapper = Bundle().apply {
+            resolvedBundle?.let { putBundle(KEY_WEB_BUNDLE, it) }
+            putInt(KEY_SCROLL_X, resolvedScrollX)
+            putInt(KEY_SCROLL_Y, resolvedScrollY)
+            putString(KEY_URL, url)
+        }
+        val state = SavedTabWebState(
+            webViewBundle = resolvedBundle,
+            scrollX = resolvedScrollX,
+            scrollY = resolvedScrollY,
+            url = url
+        )
+        val bytes = marshalBundle(wrapper) ?: return
+        deletedTabIds.remove(tabId)
+        inFlightStates[tabId] = state
+        val appCtx = context.applicationContext
+        ioExecutor.execute {
+            try {
+                writeBytesAtomic(stateDir(appCtx), stateFile(appCtx, tabId), bytes)
+            } finally {
+                inFlightStates.remove(tabId, state)
+            }
+        }
+    }
+
+    fun awaitPendingWrites(timeoutMs: Long = 1_500L): Boolean = runCatching {
+        ioExecutor.submit {}.get(timeoutMs.coerceAtLeast(50L), java.util.concurrent.TimeUnit.MILLISECONDS)
+        true
+    }.getOrDefault(false)
+
     fun load(context: Context, tabId: Long): SavedTabWebState? {
         if (deletedTabIds.contains(tabId)) return null
+        inFlightStates[tabId]?.let { return it }
         val file = stateFile(context, tabId)
         if (!file.exists()) return null
         return runCatching {
@@ -100,6 +188,7 @@ object TabStateStore {
 
     fun delete(context: Context, tabId: Long) {
         deletedTabIds.add(tabId)
+        inFlightStates.remove(tabId)
         val appCtx = context.applicationContext
         ioExecutor.execute {
             runCatching { stateFile(appCtx, tabId).delete() }
@@ -109,6 +198,7 @@ object TabStateStore {
     fun clearAll(context: Context) {
         val appCtx = context.applicationContext
         deletedTabIds.clear()
+        inFlightStates.clear()
         ioExecutor.execute {
             runCatching {
                 stateDir(appCtx).listFiles()?.forEach { it.delete() }

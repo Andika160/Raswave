@@ -821,5 +821,48 @@ class ExampleRobolectricTest {
             "Expected Light OFF switch thumb vs track contrast >= 3.0, got $lightThumbVsTrackContrast"
         }
     }
+
+    @Test
+    fun `linkvertise and link shorteners are not threat-blocked and threat warning allows proceed anyway`() {
+        val app = ApplicationProvider.getApplicationContext<android.app.Application>()
+        val coreRules = app.assets.open("filters/core_filters.txt").bufferedReader().use { it.readText() }
+        val engine = com.example.core.AdBlockEngine()
+        engine.clearAllAndReload(coreRules, emptyList())
+
+        listOf("linkvertise.com", "publisher.linkvertise.com", "ouo.io", "adf.ly", "shorte.st", "bc.vc", "za.gl").forEach { host ->
+            assertEquals(false, engine.isKnownThreatDomain(host))
+        }
+        assertEquals(true, engine.isKnownThreatDomain("coinhive.com"))
+        assertEquals(true, engine.isKnownThreatDomain("malware-check.disconnect.me"))
+
+        engine.allowThreatDomainOnce("malware-check.disconnect.me")
+        assertEquals(false, engine.isKnownThreatDomain("malware-check.disconnect.me"))
+        assertEquals(false, engine.isKnownThreatDomain("sub.malware-check.disconnect.me"))
+
+        val vm = com.example.core.BrowserViewModel(app)
+        try {
+            repeat(40) {
+                org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+                if (vm.uiState.value.coldStartMs > 0L) return@repeat
+                Thread.sleep(20L)
+            }
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+
+            vm.loadUrlInActiveTab("https://linkvertise.com")
+            assertEquals(null, vm.uiState.value.securityWarning)
+            assertEquals("https://linkvertise.com", vm.uiState.value.activeTab.url)
+
+            vm.loadUrlInActiveTab("https://bad-domain.test/check")
+            assertEquals("bad-domain.test", vm.uiState.value.securityWarning?.host)
+
+            vm.proceedAnywayFromSecurityWarning()
+            assertEquals(null, vm.uiState.value.securityWarning)
+            assertEquals("https://bad-domain.test/check", vm.uiState.value.activeTab.url)
+            assertEquals(false, vm.adBlockEngine.isKnownThreatDomain("bad-domain.test"))
+        } finally {
+            vm.triggerDeepFreezeNow(userInitiated = false)
+            vm.webViewPool.destroyAll()
+        }
+    }
 }
 

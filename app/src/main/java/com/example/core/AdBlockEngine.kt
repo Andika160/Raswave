@@ -15,6 +15,7 @@ class AdBlockEngine {
     private val domainRules = ConcurrentHashMap<String, FilterCategory>()
     private val exceptionDomains = ConcurrentHashMap.newKeySet<String>()
     private val whitelistedHosts = ConcurrentHashMap.newKeySet<String>()
+    private val bypassedThreatHosts = ConcurrentHashMap.newKeySet<String>()
     private val customDomainRules = ConcurrentHashMap<String, FilterCategory>()
 
     @Volatile
@@ -250,14 +251,24 @@ class AdBlockEngine {
         return allow()
     }
 
+    fun allowThreatDomainOnce(host: String) {
+        val norm = UrlSanitizer.normalizeHost(host)
+        if (norm.isNotBlank()) {
+            bypassedThreatHosts.add(norm)
+        }
+    }
+
     fun isKnownThreatDomain(host: String): Boolean {
         val norm = UrlSanitizer.normalizeHost(host)
         if (norm.isBlank()) return false
+        if (matchesHostSet(norm, bypassedThreatHosts) ||
+            matchesHostSet(norm, whitelistedHosts) ||
+            matchesHostSet(norm, exceptionDomains)
+        ) {
+            return false
+        }
         if (NativeBridge.isRustNativeLoaded) {
             NativeBridge.isKnownThreatDomain(norm)?.let { return it }
-        }
-        if (matchesHostSet(norm, whitelistedHosts) || matchesHostSet(norm, exceptionDomains)) {
-            return false
         }
         var candidate = norm
         while (candidate.isNotEmpty()) {
