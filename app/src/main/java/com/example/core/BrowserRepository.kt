@@ -275,8 +275,30 @@ class BrowserRepository(
             showRecentlyVisited = map["showRecentlyVisited"]?.toBooleanStrictOrNull() ?: true,
             showReadingList = map["showReadingList"]?.toBooleanStrictOrNull() ?: true,
             showPrivacyReport = map["showPrivacyReport"]?.toBooleanStrictOrNull() ?: true,
+            hiddenDefaultFavorites = map["hiddenDefaultFavorites"]
+                ?.split(',')
+                ?.map { it.trim().lowercase() }
+                ?.filter { it.isNotEmpty() }
+                ?.toSet()
+                ?: emptySet(),
             startPageBackground = runCatching { StartPageBackground.valueOf(map["startPageBackground"] ?: "CLEAN") }.getOrDefault(StartPageBackground.CLEAN),
             customWallpaperPath = map["customWallpaperPath"] ?: "",
+            wallpaperSource = run {
+                val raw = map["wallpaperSource"]
+                val legacyCustom = map["customWallpaperPath"].orEmpty()
+                when {
+                    !raw.isNullOrBlank() -> runCatching { WallpaperSourceType.valueOf(raw) }.getOrDefault(WallpaperSourceType.NONE)
+                    legacyCustom.isNotBlank() -> WallpaperSourceType.CUSTOM
+                    else -> WallpaperSourceType.NONE
+                }
+            },
+            builtinWallpaperId = map["builtinWallpaperId"] ?: "",
+            wallpaperBlurDp = (map["wallpaperBlurDp"]?.toFloatOrNull() ?: 0f).coerceIn(WallpaperConfig.MIN_BLUR_DP, WallpaperConfig.MAX_BLUR_DP),
+            wallpaperBrightness = (map["wallpaperBrightness"]?.toFloatOrNull() ?: 1.0f).coerceIn(WallpaperConfig.MIN_BRIGHTNESS, WallpaperConfig.MAX_BRIGHTNESS),
+            wallpaperOverlayDarkness = (map["wallpaperOverlayDarkness"]?.toFloatOrNull() ?: 0.35f).coerceIn(WallpaperConfig.MIN_OVERLAY, WallpaperConfig.MAX_OVERLAY),
+            wallpaperOpacity = (map["wallpaperOpacity"]?.toFloatOrNull() ?: 1.0f).coerceIn(WallpaperConfig.MIN_OPACITY, WallpaperConfig.MAX_OPACITY),
+            wallpaperScaleMode = runCatching { WallpaperScaleMode.valueOf(map["wallpaperScaleMode"] ?: "COVER") }.getOrDefault(WallpaperScaleMode.COVER),
+            wallpaperPosition = runCatching { WallpaperPosition.valueOf(map["wallpaperPosition"] ?: "CENTER") }.getOrDefault(WallpaperPosition.CENTER),
             reduceMotion = map["reduceMotion"]?.toBooleanStrictOrNull() ?: false,
             dataSaverEnabled = map["dataSaverEnabled"]?.toBooleanStrictOrNull() ?: false,
             dataSaverBlockImages = map["dataSaverBlockImages"]?.toBooleanStrictOrNull() ?: false,
@@ -297,7 +319,9 @@ class BrowserRepository(
                 it in setOf("gemini-4-hydrogen", "gemini-3.5-flash-lite", "gemini-3.8-flash")
             } ?: "gemini-4-hydrogen",
             aiSearchGroundingEnabled = map["aiSearchGroundingEnabled"]?.toBooleanStrictOrNull() ?: true,
-            aiSaveHistoryEnabled = map["aiSaveHistoryEnabled"]?.toBooleanStrictOrNull() ?: true
+            aiSaveHistoryEnabled = map["aiSaveHistoryEnabled"]?.toBooleanStrictOrNull() ?: true,
+            autoDeepFreezeEnabled = map["autoDeepFreezeEnabled"]?.toBooleanStrictOrNull() ?: true,
+            autoDeepFreezeDelaySecs = map["autoDeepFreezeDelaySecs"]?.toLongOrNull()?.coerceIn(30L, 60L) ?: 45L
         )
     }
 
@@ -332,8 +356,17 @@ class BrowserRepository(
             "showRecentlyVisited" to s.showRecentlyVisited.toString(),
             "showReadingList" to s.showReadingList.toString(),
             "showPrivacyReport" to s.showPrivacyReport.toString(),
+            "hiddenDefaultFavorites" to s.hiddenDefaultFavorites.sorted().joinToString(","),
             "startPageBackground" to s.startPageBackground.name,
             "customWallpaperPath" to s.customWallpaperPath,
+            "wallpaperSource" to s.wallpaperSource.name,
+            "builtinWallpaperId" to s.builtinWallpaperId,
+            "wallpaperBlurDp" to s.wallpaperBlurDp.coerceIn(WallpaperConfig.MIN_BLUR_DP, WallpaperConfig.MAX_BLUR_DP).toString(),
+            "wallpaperBrightness" to s.wallpaperBrightness.coerceIn(WallpaperConfig.MIN_BRIGHTNESS, WallpaperConfig.MAX_BRIGHTNESS).toString(),
+            "wallpaperOverlayDarkness" to s.wallpaperOverlayDarkness.coerceIn(WallpaperConfig.MIN_OVERLAY, WallpaperConfig.MAX_OVERLAY).toString(),
+            "wallpaperOpacity" to s.wallpaperOpacity.coerceIn(WallpaperConfig.MIN_OPACITY, WallpaperConfig.MAX_OPACITY).toString(),
+            "wallpaperScaleMode" to s.wallpaperScaleMode.name,
+            "wallpaperPosition" to s.wallpaperPosition.name,
             "reduceMotion" to s.reduceMotion.toString(),
             "dataSaverEnabled" to s.dataSaverEnabled.toString(),
             "dataSaverBlockImages" to s.dataSaverBlockImages.toString(),
@@ -352,7 +385,9 @@ class BrowserRepository(
             "readerFontSizeSp" to s.readerFontSizeSp.coerceIn(14, 28).toString(),
             "aiModelId" to s.aiModelId,
             "aiSearchGroundingEnabled" to s.aiSearchGroundingEnabled.toString(),
-            "aiSaveHistoryEnabled" to s.aiSaveHistoryEnabled.toString()
+            "aiSaveHistoryEnabled" to s.aiSaveHistoryEnabled.toString(),
+            "autoDeepFreezeEnabled" to s.autoDeepFreezeEnabled.toString(),
+            "autoDeepFreezeDelaySecs" to s.autoDeepFreezeDelaySecs.coerceIn(30L, 60L).toString()
         ).map { KvSettingEntity(it.first, it.second) }
         db.kvSettingDao().putAll(pairs)
     }
@@ -455,5 +490,22 @@ class BrowserRepository(
     suspend fun resetAiUsage() = withContext(Dispatchers.IO) {
         val fresh = com.example.core.ai.PersistedAiUsage()
         saveAiUsage(fresh)
+    }
+
+    suspend fun loadOnboardingCompleted(): Boolean = withContext(Dispatchers.IO) {
+        db.kvSettingDao().get(OnboardingManager.PREF_KEY_COMPLETED) == "true"
+    }
+
+    suspend fun saveOnboardingCompleted(completed: Boolean) = withContext(Dispatchers.IO) {
+        db.kvSettingDao().put(
+            KvSettingEntity(OnboardingManager.PREF_KEY_COMPLETED, completed.toString())
+        )
+    }
+
+    suspend fun hasExistingUserData(): Boolean = withContext(Dispatchers.IO) {
+        db.kvSettingDao().countAll() > 0 ||
+            db.savedTabDao().countAll() > 0 ||
+            db.historyDao().countAll() > 0 ||
+            db.bookmarkDao().countAll() > 0
     }
 }

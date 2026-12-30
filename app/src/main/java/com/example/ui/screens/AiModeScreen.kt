@@ -368,7 +368,8 @@ fun AiModeScreen(
                         val transcribed = GeminiAiClient.transcribeAudio(
                             audioBytes = audioBytes,
                             mimeType = "audio/mp4",
-                            language = settings.language
+                            language = settings.language,
+                            onAppCheckRefresh = { com.example.core.ai.forceRefreshAppCheckToken(context) }
                         ).trim()
                         if (transcribed.isNotEmpty()) {
                             promptInput = if (promptInput.isBlank()) {

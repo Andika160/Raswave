@@ -170,7 +170,8 @@ fun TabManagerScreen(
     onRestoreClosedById: (Long) -> Unit = { onRestoreClosed() },
     onMoveTabToGroup: (Long, String) -> Unit = { _, _ -> },
     onRenameTabGroup: (String, String) -> Unit = { _, _ -> },
-    onNewTabInGroup: (String) -> Unit = { _ -> }
+    onNewTabInGroup: (String) -> Unit = { _ -> },
+    onDeepFreezeAll: () -> Unit = {}
 ) {
     val strings = LocalAppStrings.current
     var selectedMode by remember { mutableStateOf(if (state.activeTab.isPrivate) "PRIVATE" else "TABS") }
@@ -273,6 +274,20 @@ fun TabManagerScreen(
                             Icon(Icons.Default.Close, contentDescription = strings.clearTextDesc, modifier = Modifier.size(16.dp))
                         }
                     }
+                }
+            }
+
+            val hasLiveWebTabs = state.tabs.any { !it.isHome && !it.isSuspended }
+            if (hasLiveWebTabs) {
+                IconButton(
+                    onClick = onDeepFreezeAll,
+                    modifier = Modifier.testTag("tabs_deep_freeze_button")
+                ) {
+                    Icon(
+                        Icons.Default.AcUnit,
+                        contentDescription = strings.freezeAllTabsNowDesc,
+                        tint = MaterialTheme.colorScheme.primary
+                    )
                 }
             }
 

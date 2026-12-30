@@ -306,7 +306,7 @@ fun SettingToggleRow(
     }
 }
 
-private fun bundledSiteLogoRes(host: String): Int? {
+internal fun bundledSiteLogoRes(host: String): Int? {
     val clean = UrlSanitizer.normalizeHost(host)
     if (clean.isBlank()) return null
     return when {
@@ -326,6 +326,10 @@ private fun bundledSiteLogoRes(host: String): Int? {
         clean == "rust-lang.org" || clean.endsWith(".rust-lang.org") -> R.drawable.ic_site_rust
         clean == "eff.org" || clean.endsWith(".eff.org") -> R.drawable.ic_site_eff
         clean == "search.brave.com" || clean == "brave.com" || clean.endsWith(".brave.com") -> R.drawable.ic_site_brave
+        clean == "bing.com" || clean.endsWith(".bing.com") -> R.drawable.ic_site_bing
+        clean == "startpage.com" || clean.endsWith(".startpage.com") -> R.drawable.ic_site_startpage
+        clean == "yahoo.com" || clean.endsWith(".yahoo.com") -> R.drawable.ic_site_yahoo
+        clean == "yandex.com" || clean.endsWith(".yandex.com") || clean == "yandex.ru" || clean.endsWith(".yandex.ru") -> R.drawable.ic_site_yandex
         else -> null
     }
 }

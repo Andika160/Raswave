@@ -9,6 +9,9 @@ import com.google.firebase.FirebaseOptions
 import com.google.firebase.appcheck.FirebaseAppCheck
 import com.google.firebase.appcheck.debug.DebugAppCheckProviderFactory
 import com.google.firebase.appcheck.recaptcha.RecaptchaAppCheckProviderFactory
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
 
 private const val TAG = "AppCheckInit"
 
@@ -16,6 +19,15 @@ private const val DEBUG_TOKEN_EXTRA = "FIREBASE_APPCHECK_DEBUG_TOKEN"
 private const val DEBUG_STORE_PREFIX = "com.google.firebase.appcheck.debug.store."
 private const val DEBUG_SECRET_KEY = "com.google.firebase.appcheck.debug.DEBUG_SECRET"
 private const val RECAPTCHA_SITE_KEY_RES = "recaptcha_site_key"
+private const val ERROR_TOKEN_PREFIX = "eyJlcnJvciI6" // Base64 JSON {"error":...} emitted when attestation fails
+
+@Volatile
+private var appCheckInstalled: Boolean = false
+
+@Volatile
+private var lastAppliedDebugToken: String? = null
+
+fun isAppCheckConfigured(): Boolean = appCheckInstalled
 
 /**
  * Ensures the default [FirebaseApp] is initialized using google-services generated resources.
@@ -75,16 +87,18 @@ private fun readStringResource(context: Context, name: String): String = runCatc
  */
 fun configureAppCheck(context: Context, intent: Intent?) {
     try {
-        if (!ensureFirebaseInitialized(context)) {
+        val appContext = context.applicationContext ?: context
+        if (!ensureFirebaseInitialized(appContext)) {
             Log.e(TAG, "Skipping App Check install because FirebaseApp failed to initialize.")
             return
         }
 
         if (BuildConfig.DEBUG) {
-            val debugToken = intent?.getStringExtra(DEBUG_TOKEN_EXTRA)
+            val debugToken = intent?.getStringExtra(DEBUG_TOKEN_EXTRA)?.trim()
+            val hasNewDebugToken = !debugToken.isNullOrEmpty() && debugToken != lastAppliedDebugToken
             if (!debugToken.isNullOrEmpty()) {
                 val persistenceKey = FirebaseApp.getInstance().persistenceKey
-                val prefs = context.getSharedPreferences(
+                val prefs = appContext.getSharedPreferences(
                     "$DEBUG_STORE_PREFIX$persistenceKey",
                     Context.MODE_PRIVATE
                 )
@@ -92,21 +106,27 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                 prefs.edit()
                     .putString(DEBUG_SECRET_KEY, debugToken)
                     .commit()
+                lastAppliedDebugToken = debugToken
                 Log.d(TAG, "App Check debug secret configured.")
-            } else {
+            } else if (!appCheckInstalled) {
                 Log.w(TAG, "No debug token found in launch Intent extra.")
             }
 
-            FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
-                DebugAppCheckProviderFactory.getInstance()
-            )
-            Log.d(TAG, "DebugAppCheckProviderFactory installed.")
+            if (!appCheckInstalled || hasNewDebugToken) {
+                FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
+                    DebugAppCheckProviderFactory.getInstance()
+                )
+                appCheckInstalled = true
+                Log.d(TAG, "DebugAppCheckProviderFactory installed.")
+            }
         } else {
-            val siteKey = readStringResource(context, RECAPTCHA_SITE_KEY_RES)
+            if (appCheckInstalled) return
+            val siteKey = readStringResource(appContext, RECAPTCHA_SITE_KEY_RES)
             if (siteKey.isNotBlank()) {
                 FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
                     RecaptchaAppCheckProviderFactory.getInstance(siteKey)
                 )
+                appCheckInstalled = true
                 Log.d(TAG, "RecaptchaAppCheckProviderFactory installed.")
             } else {
                 Log.e(TAG, "recaptcha_site_key string resource not found or blank in package.")
@@ -115,4 +135,45 @@ fun configureAppCheck(context: Context, intent: Intent?) {
     } catch (e: Exception) {
         Log.e(TAG, "Failed to initialize Firebase App Check", e)
     }
+}
+
+/**
+ * Forces a fresh App Check attestation token (bypassing any cached stale or dummy error token)
+ * so transient Play Services / reCAPTCHA Enterprise hiccups can recover cleanly.
+ */
+suspend fun forceRefreshAppCheckToken(
+    context: Context,
+    timeoutMs: Long = 8_000L
+): Boolean {
+    val appContext = context.applicationContext ?: context
+    if (!ensureFirebaseInitialized(appContext)) return false
+    if (!appCheckInstalled) {
+        configureAppCheck(appContext, null)
+    }
+    if (!appCheckInstalled) return false
+
+    return runCatching {
+        withTimeoutOrNull(timeoutMs) {
+            suspendCancellableCoroutine { cont ->
+                val task = FirebaseAppCheck.getInstance().getAppCheckToken(true)
+                task.addOnSuccessListener { result ->
+                    if (cont.isActive) {
+                        val token = result?.token?.trim().orEmpty()
+                        val valid = token.isNotEmpty() && !token.startsWith(ERROR_TOKEN_PREFIX)
+                        if (!valid) {
+                            Log.w(TAG, "Force-refreshed App Check token was blank or placeholder error token.")
+                        }
+                        cont.resume(valid)
+                    }
+                }
+                task.addOnFailureListener { err ->
+                    Log.w(TAG, "Force-refreshing App Check token failed: ${err.localizedMessage ?: err.javaClass.simpleName}")
+                    if (cont.isActive) cont.resume(false)
+                }
+                task.addOnCanceledListener {
+                    if (cont.isActive) cont.resume(false)
+                }
+            }
+        } ?: false
+    }.getOrDefault(false)
 }

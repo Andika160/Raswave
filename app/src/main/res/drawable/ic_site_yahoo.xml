@@ -1,0 +1,22 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="64dp"
+    android:height="64dp"
+    android:viewportWidth="64"
+    android:viewportHeight="64">
+    <!-- Yahoo! brand purple background -->
+    <path
+        android:fillColor="#6001D2"
+        android:pathData="M0,0h64v64h-64z" />
+    <!-- Bold white lowercase 'y' -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M11.5,21.5 L20.2,21.5 L25.5,35.5 L30.8,21.5 L39.2,21.5 L25.6,52.5 L17.3,52.5 L21.4,43.5 Z" />
+    <!-- Slanted white exclamation bar -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M45.2,12.5 L53.2,12.5 L45.8,33.5 L38.5,33.5 Z" />
+    <!-- Exclamation dot -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M40.5,36.2 A4.3,4.3 0 1,1 40.49,36.2 Z" />
+</vector>

@@ -36,6 +36,7 @@ import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -156,6 +157,9 @@ import com.example.core.ThemeMode
 import com.example.core.TranslateStatus
 import com.example.core.UrlSanitizer
 import com.example.core.VisualCache
+import com.example.core.WallpaperCatalog
+import com.example.core.WallpaperConfig
+import com.example.core.WallpaperSourceType
 import com.example.core.WallpaperStore
 import com.example.core.WebViewPool
 import com.example.ui.components.FaviconBadge
@@ -213,9 +217,9 @@ import com.example.ui.theme.StartBgSlateGlowLight
 import com.example.ui.theme.StartBgSlateLight
 import com.example.ui.theme.WarnAmberDark
 
-private data class FavoritePreset(val label: String, val url: String, val bookmarkId: Long? = null)
+internal data class FavoritePreset(val label: String, val url: String, val bookmarkId: Long? = null)
 
-private val DefaultFavorites = listOf(
+internal val DefaultFavorites = listOf(
     FavoritePreset("Facebook", "https://www.facebook.com"),
     FavoritePreset("Google", "https://www.google.com"),
     FavoritePreset("Instagram", "https://www.instagram.com"),
@@ -226,8 +230,14 @@ private val DefaultFavorites = listOf(
     FavoritePreset("Gemini", "https://gemini.google.com")
 )
 
-private fun normalizeFavKey(url: String): String =
+internal fun normalizeFavKey(url: String): String =
     url.trim().trimEnd('/').lowercase().replace("://www.", "://")
+
+internal val DefaultFavoriteKeys: Set<String> =
+    DefaultFavorites.map { normalizeFavKey(it.url) }.toSet()
+
+internal fun favoriteTileTag(url: String): String =
+    "favorite_tile_" + normalizeFavKey(url).replace(Regex("[^a-z0-9]+"), "_").trim('_')
 
 @Composable
 fun BrowserScreen(
@@ -273,14 +283,27 @@ fun BrowserScreen(
     var isEditing by remember { mutableStateOf(false) }
     var searchInput by remember { mutableStateOf("") }
     var showEditStartPage by remember { mutableStateOf(false) }
+    var showWallpaperStudio by remember { mutableStateOf(false) }
+    var isImportingWallpaper by remember { mutableStateOf(false) }
     var showTranslateLanguageSheet by remember { mutableStateOf(false) }
     val searchFocusRequester = remember { FocusRequester() }
+
+    LaunchedEffect(state.settings.customWallpaperPath) {
+        if (isImportingWallpaper) isImportingWallpaper = false
+    }
+    LaunchedEffect(isImportingWallpaper) {
+        if (isImportingWallpaper) {
+            delay(8_000L)
+            isImportingWallpaper = false
+        }
+    }
 
     var lastPhotoPickerLaunchMs by remember { mutableStateOf(0L) }
     val openImageDocumentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
+            isImportingWallpaper = true
             onPickCustomWallpaper(uri)
         }
     }
@@ -288,6 +311,7 @@ fun BrowserScreen(
         contract = ActivityResultContracts.GetContent()
     ) { uri ->
         if (uri != null) {
+            isImportingWallpaper = true
             onPickCustomWallpaper(uri)
         }
     }
@@ -308,6 +332,7 @@ fun BrowserScreen(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) {
+            isImportingWallpaper = true
             onPickCustomWallpaper(uri)
         } else {
             val elapsedMs = System.currentTimeMillis() - lastPhotoPickerLaunchMs
@@ -366,26 +391,48 @@ fun BrowserScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    val wallpaperMaxDim = remember(context) {
+    val wallpaperMaxDim = remember(context, state.settings.lowRamMode) {
         val dm = context.resources.displayMetrics
-        maxOf(dm.widthPixels, dm.heightPixels).coerceIn(512, WallpaperStore.DEFAULT_MAX_DIMENSION)
+        WallpaperCatalog.recommendMaxDimension(
+            screenLongestPx = maxOf(dm.widthPixels, dm.heightPixels),
+            isThumbnail = false,
+            lowRamMode = state.settings.lowRamMode
+        )
+    }
+    val wallpaperConfig = remember(
+        state.settings.wallpaperSource,
+        state.settings.builtinWallpaperId,
+        state.settings.customWallpaperPath,
+        state.settings.wallpaperBlurDp,
+        state.settings.wallpaperBrightness,
+        state.settings.wallpaperOverlayDarkness,
+        state.settings.wallpaperOpacity,
+        state.settings.wallpaperScaleMode,
+        state.settings.wallpaperPosition
+    ) {
+        WallpaperCatalog.extractConfig(state.settings)
     }
     val shouldLoadWallpaper = activeTab.isHome &&
         state.currentRoute == ScreenRoute.BROWSER &&
         isAppStarted &&
-        state.settings.customWallpaperPath.isNotBlank()
+        !activeTab.isSuspended &&
+        wallpaperConfig.source != WallpaperSourceType.NONE
 
     val wallpaperBitmap by produceState<Bitmap?>(
         initialValue = null,
-        key1 = state.settings.customWallpaperPath,
-        key2 = shouldLoadWallpaper
+        key1 = wallpaperConfig.source,
+        key2 = wallpaperConfig.builtinId,
+        key3 = "${state.settings.customWallpaperPath}|$shouldLoadWallpaper|$wallpaperMaxDim"
     ) {
         if (!shouldLoadWallpaper) {
             value = null
         } else {
             val loaded = withContext(Dispatchers.IO) {
-                WallpaperStore.loadWallpaperBitmap(
-                    path = state.settings.customWallpaperPath,
+                WallpaperStore.loadActiveWallpaperBitmap(
+                    context = context,
+                    source = wallpaperConfig.source,
+                    builtinId = wallpaperConfig.builtinId,
+                    customPath = state.settings.customWallpaperPath,
                     maxDimension = wallpaperMaxDim
                 )
             }
@@ -421,6 +468,7 @@ fun BrowserScreen(
                 preset = state.settings.startPageBackground,
                 isDark = isDark,
                 wallpaperBitmap = wallpaperBitmap,
+                wallpaperConfig = wallpaperConfig,
                 modifier = Modifier.fillMaxSize()
             )
         }
@@ -497,7 +545,13 @@ fun BrowserScreen(
                         onEditStartPage = { showEditStartPage = true },
                         onExitPrivate = onExitPrivate,
                         onAddFavorite = onAddFavorite,
-                        onDeleteFavorite = onDeleteFavorite
+                        onDeleteFavorite = onDeleteFavorite,
+                        onHideDefaultFavorite = { favKey ->
+                            onUpdateSettings { st ->
+                                if (favKey in st.hiddenDefaultFavorites) st
+                                else st.copy(hiddenDefaultFavorites = st.hiddenDefaultFavorites + favKey)
+                            }
+                        }
                     )
 
                     activeTab.isSuspended -> SuspendedTabRecoveryPanel(
@@ -640,11 +694,14 @@ fun BrowserScreen(
                     exit = fadeOut(tween(animDuration))
                 ) {
                     val overlayInteraction = remember { MutableInteractionSource() }
-                    val quickAccessItems = remember(bookmarks) {
+                    val quickAccessItems = remember(bookmarks, state.settings.hiddenDefaultFavorites) {
                         val userItems = bookmarks
                             .filterNot { it.folder.equals("Reading List", ignoreCase = true) }
                             .map { FavoritePreset(it.title, it.url, bookmarkId = it.id) }
-                        (userItems + DefaultFavorites)
+                        val visibleDefaults = DefaultFavorites.filterNot {
+                            normalizeFavKey(it.url) in state.settings.hiddenDefaultFavorites
+                        }
+                        (userItems + visibleDefaults)
                             .distinctBy { normalizeFavKey(it.url) }
                             .take(4)
                     }
@@ -1314,7 +1371,36 @@ fun BrowserScreen(
             isDark = isDark,
             onDismiss = { showEditStartPage = false },
             onUpdateSettings = onUpdateSettings,
-            onLaunchWallpaperPicker = launchWallpaperPicker,
+            onOpenWallpaperStudio = {
+                showEditStartPage = false
+                showWallpaperStudio = true
+            }
+        )
+    }
+
+    if (showWallpaperStudio) {
+        WallpaperSettingsSheet(
+            settings = state.settings,
+            isDark = isDark,
+            isImportingCustom = isImportingWallpaper,
+            onDismiss = { showWallpaperStudio = false },
+            onApply = { appliedConfig, appliedGradient ->
+                val norm = WallpaperCatalog.normalizeConfig(appliedConfig)
+                onUpdateSettings {
+                    it.copy(
+                        startPageBackground = appliedGradient,
+                        wallpaperSource = norm.source,
+                        builtinWallpaperId = norm.builtinId,
+                        wallpaperBlurDp = norm.blurDp,
+                        wallpaperBrightness = norm.brightness,
+                        wallpaperOverlayDarkness = norm.overlayDarkness,
+                        wallpaperOpacity = norm.opacity,
+                        wallpaperScaleMode = norm.scaleMode,
+                        wallpaperPosition = norm.position
+                    )
+                }
+            },
+            onLaunchCustomPicker = launchWallpaperPicker,
             onRemoveCustomWallpaper = onRemoveCustomWallpaper
         )
     }
@@ -1397,7 +1483,7 @@ private fun SuggestionRow(
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun SafariStartPage(
+internal fun SafariStartPage(
     state: BrowserUiState,
     activeTab: TabItem,
     bookmarks: List<BookmarkEntity>,
@@ -1409,7 +1495,8 @@ private fun SafariStartPage(
     onEditStartPage: () -> Unit,
     onExitPrivate: () -> Unit,
     onAddFavorite: (String, String) -> Unit,
-    onDeleteFavorite: (Long) -> Unit
+    onDeleteFavorite: (Long) -> Unit,
+    onHideDefaultFavorite: (String) -> Unit = {}
 ) {
     val strings = LocalAppStrings.current
     var showAddFavorite by remember { mutableStateOf(false) }
@@ -1547,11 +1634,15 @@ private fun SafariStartPage(
                             style = MaterialTheme.typography.titleMedium.copy(shadow = backdropTextShadow),
                             color = backdropPrimaryColor
                         )
-                        val favs = remember(favoriteBookmarks) {
+                        val favs = remember(favoriteBookmarks, s.hiddenDefaultFavorites) {
                             val userFavs = favoriteBookmarks.map {
                                 FavoritePreset(it.title, it.url, bookmarkId = it.id)
                             }
-                            (DefaultFavorites + userFavs).distinctBy { normalizeFavKey(it.url) }
+                            val userByKey = userFavs.associateBy { normalizeFavKey(it.url) }
+                            val mergedDefaults = DefaultFavorites
+                                .filterNot { normalizeFavKey(it.url) in s.hiddenDefaultFavorites }
+                                .map { def -> userByKey[normalizeFavKey(def.url)] ?: def }
+                            (mergedDefaults + userFavs).distinctBy { normalizeFavKey(it.url) }
                         }
                         val gridEntries: List<FavoritePreset?> = remember(favs) { favs + null }
                         val rows = remember(gridEntries) { gridEntries.chunked(4) }
@@ -1572,13 +1663,10 @@ private fun SafariStartPage(
                                                     .clip(RoundedCornerShape(12.dp))
                                                     .combinedClickable(
                                                         onClick = { onOpenUrl(fav.url) },
-                                                        onLongClick = {
-                                                            if (fav.bookmarkId != null) {
-                                                                pendingDeleteFav = fav
-                                                            }
-                                                        }
+                                                        onLongClick = { pendingDeleteFav = fav }
                                                     )
-                                                    .padding(vertical = 2.dp),
+                                                    .padding(vertical = 2.dp)
+                                                    .testTag(favoriteTileTag(fav.url)),
                                                 horizontalAlignment = Alignment.CenterHorizontally
                                             ) {
                                                 FaviconBadge(
@@ -2037,12 +2125,19 @@ private fun SafariStartPage(
         AlertDialog(
             onDismissRequest = { pendingDeleteFav = null },
             title = { Text(strings.removeFavoriteTitle) },
-            text = { Text("Remove \"${target.label}\" from your Start Page favorites?") },
+            text = { Text(strings.removeFavoriteMessageFormat.format(target.label)) },
             confirmButton = {
-                Button(onClick = {
-                    target.bookmarkId?.let(onDeleteFavorite)
-                    pendingDeleteFav = null
-                }) {
+                Button(
+                    onClick = {
+                        target.bookmarkId?.let(onDeleteFavorite)
+                        val favKey = normalizeFavKey(target.url)
+                        if (favKey in DefaultFavoriteKeys) {
+                            onHideDefaultFavorite(favKey)
+                        }
+                        pendingDeleteFav = null
+                    },
+                    modifier = Modifier.testTag("confirm_delete_favorite_button")
+                ) {
                     Text(strings.delete)
                 }
             },
@@ -2053,7 +2148,7 @@ private fun SafariStartPage(
     }
 }
 
-private data class StartGradientPalette(
+internal data class StartGradientPalette(
     val top: Color,
     val mid: Color,
     val bottom: Color,
@@ -2061,7 +2156,7 @@ private data class StartGradientPalette(
     val glowSecondary: Color
 )
 
-private fun startGradientPalette(
+internal fun startGradientPalette(
     preset: StartPageBackground,
     isDark: Boolean
 ): StartGradientPalette = when (preset) {
@@ -2174,30 +2269,15 @@ private fun StartPageBackdrop(
     preset: StartPageBackground,
     isDark: Boolean,
     wallpaperBitmap: Bitmap?,
+    wallpaperConfig: WallpaperConfig = WallpaperConfig.DEFAULT,
     modifier: Modifier = Modifier
 ) {
-    if (wallpaperBitmap != null && !wallpaperBitmap.isRecycled) {
-        Box(modifier = modifier) {
-            Image(
-                bitmap = wallpaperBitmap.asImageBitmap(),
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize()
-            )
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(
-                                Color(0xFF0A0E16).copy(alpha = 0.44f),
-                                Color(0xFF0A0E16).copy(alpha = 0.28f),
-                                Color(0xFF070A10).copy(alpha = 0.62f)
-                            )
-                        )
-                    )
-            )
-        }
+    if (wallpaperBitmap != null && !wallpaperBitmap.isRecycled && wallpaperConfig.source != WallpaperSourceType.NONE) {
+        WallpaperImageLayer(
+            bitmap = wallpaperBitmap,
+            config = wallpaperConfig,
+            modifier = modifier
+        )
         return
     }
 
@@ -2248,16 +2328,14 @@ private fun StartPageBackdrop(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun EditStartPageSheet(
+internal fun EditStartPageSheet(
     settings: BrowserSettings,
     isDark: Boolean,
     onDismiss: () -> Unit,
     onUpdateSettings: ((BrowserSettings) -> BrowserSettings) -> Unit,
-    onLaunchWallpaperPicker: () -> Unit,
-    onRemoveCustomWallpaper: () -> Unit
+    onOpenWallpaperStudio: () -> Unit
 ) {
     val strings = LocalAppStrings.current
-    val hasCustomWallpaper = settings.customWallpaperPath.isNotBlank()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     ModalBottomSheet(
@@ -2276,134 +2354,62 @@ private fun EditStartPageSheet(
         ) {
             Text(strings.customizeStartPage, style = MaterialTheme.typography.headlineSmall)
 
-            InsetGroupedSection {
-                SettingToggleRow(strings.favorites, null, settings.showFavorites, { v -> onUpdateSettings { it.copy(showFavorites = v) } }, "sp_favs")
-                GroupedSeparator()
-                SettingToggleRow(strings.privacyReport, null, settings.showPrivacyReport, { v -> onUpdateSettings { it.copy(showPrivacyReport = v) } }, "sp_privacy")
-                GroupedSeparator()
-                SettingToggleRow(strings.frequentlyVisited, null, settings.showFrequentlyVisited, { v -> onUpdateSettings { it.copy(showFrequentlyVisited = v) } }, "sp_freq")
-                GroupedSeparator()
-                SettingToggleRow(strings.readingList, null, settings.showReadingList, { v -> onUpdateSettings { it.copy(showReadingList = v) } }, "sp_reading")
-                GroupedSeparator()
-                SettingToggleRow(strings.recentlyVisited, null, settings.showRecentlyVisited, { v -> onUpdateSettings { it.copy(showRecentlyVisited = v) } }, "sp_recent")
-            }
-
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = strings.startPageBackground.uppercase(),
+                    text = strings.wallpaperStudioTitle.uppercase(),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(start = 6.dp)
                 )
-                LazyRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    items(StartPageBackground.entries, key = { it.name }) { preset ->
-                        val palette = startGradientPalette(preset, isDark)
-                        val selected = !hasCustomWallpaper && settings.startPageBackground == preset
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(14.dp))
-                                .clickable {
-                                    onUpdateSettings {
-                                        it.copy(
-                                            startPageBackground = preset,
-                                            customWallpaperPath = ""
-                                        )
-                                    }
-                                }
-                                .padding(4.dp)
-                                .testTag("start_bg_preset_${preset.name.lowercase()}")
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(50.dp)
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(
-                                        Brush.linearGradient(
-                                            colors = listOf(
-                                                palette.top,
-                                                palette.glowPrimary.copy(alpha = if (isDark) 0.42f else 0.28f),
-                                                palette.bottom
-                                            )
-                                        )
-                                    )
-                                    .border(
-                                        width = if (selected) 2.5.dp else 1.dp,
-                                        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
-                                        shape = RoundedCornerShape(14.dp)
-                                    ),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                if (selected) {
-                                    Icon(
-                                        imageVector = Icons.Default.Check,
-                                        contentDescription = strings.selected,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-                            }
-                            Text(preset.label, style = MaterialTheme.typography.labelSmall)
-                        }
-                    }
-                }
+                WallpaperSummaryCard(
+                    settings = settings,
+                    isDark = isDark,
+                    onOpenStudio = onOpenWallpaperStudio
+                )
+            }
 
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = MaterialTheme.colorScheme.surface,
-                    border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.PhotoLibrary,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(22.dp)
-                        )
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = strings.customWallpaper,
-                                style = MaterialTheme.typography.titleSmall,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = if (hasCustomWallpaper) strings.selected else strings.chooseWallpaper,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        if (hasCustomWallpaper) {
-                            IconButton(
-                                onClick = onRemoveCustomWallpaper,
-                                modifier = Modifier.testTag("remove_custom_wallpaper_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.DeleteOutline,
-                                    contentDescription = strings.removeWallpaper,
-                                    tint = MaterialTheme.colorScheme.error
-                                )
-                            }
-                        }
-                        OutlinedButton(
-                            onClick = onLaunchWallpaperPicker,
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.testTag("choose_custom_wallpaper_button")
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = strings.startPageSections.uppercase(),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(start = 6.dp)
+                )
+                InsetGroupedSection {
+                    SettingToggleRow(strings.favorites, null, settings.showFavorites, { v -> onUpdateSettings { it.copy(showFavorites = v) } }, "sp_favs")
+                    GroupedSeparator()
+                    SettingToggleRow(strings.privacyReport, null, settings.showPrivacyReport, { v -> onUpdateSettings { it.copy(showPrivacyReport = v) } }, "sp_privacy")
+                    GroupedSeparator()
+                    SettingToggleRow(strings.frequentlyVisited, null, settings.showFrequentlyVisited, { v -> onUpdateSettings { it.copy(showFrequentlyVisited = v) } }, "sp_freq")
+                    GroupedSeparator()
+                    SettingToggleRow(strings.readingList, null, settings.showReadingList, { v -> onUpdateSettings { it.copy(showReadingList = v) } }, "sp_reading")
+                    GroupedSeparator()
+                    SettingToggleRow(strings.recentlyVisited, null, settings.showRecentlyVisited, { v -> onUpdateSettings { it.copy(showRecentlyVisited = v) } }, "sp_recent")
+                    if (settings.hiddenDefaultFavorites.isNotEmpty()) {
+                        GroupedSeparator()
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .clickable {
+                                    onUpdateSettings { it.copy(hiddenDefaultFavorites = emptySet()) }
+                                }
+                                .padding(horizontal = 16.dp, vertical = 12.dp)
+                                .testTag("restore_default_favorites_button"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            Text(strings.chooseWallpaper, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Icon(
+                                imageVector = Icons.Default.Refresh,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Text(
+                                text = strings.restoreDefaultFavorites,
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = MaterialTheme.colorScheme.primary
+                            )
                         }
                     }
                 }

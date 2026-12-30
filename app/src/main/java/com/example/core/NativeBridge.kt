@@ -1059,6 +1059,62 @@ object NativeBridge {
         }.getOrNull()
     }
 
+    // ---------- First Launch Onboarding Core ----------
+
+    data class NativeOnboardingDecision(
+        val stepIndex: Int,
+        val stepCode: String,
+        val shouldExit: Boolean,
+        val markCompleted: Boolean,
+        val progressPct: Int,
+        val canGoBack: Boolean,
+        val canSkip: Boolean
+    )
+
+    fun shouldShowOnboarding(
+        completed: Boolean,
+        hasExistingUserData: Boolean,
+        forceRestart: Boolean
+    ): Boolean? = if (isRustNativeLoaded) {
+        runCatching {
+            nativeShouldShowOnboarding(completed, hasExistingUserData, forceRestart)
+        }.getOrNull()
+    } else null
+
+    fun evaluateOnboardingTransition(
+        currentStep: Int,
+        actionCode: String
+    ): NativeOnboardingDecision? {
+        if (!isRustNativeLoaded) return null
+        val raw = runCatching {
+            nativeEvaluateOnboardingTransition(currentStep.coerceIn(0, 3), actionCode)
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: return null
+        val parts = raw.split('|', limit = 7)
+        if (parts.size < 7) return null
+        return NativeOnboardingDecision(
+            stepIndex = parts[0].toIntOrNull()?.coerceIn(0, 3) ?: 0,
+            stepCode = parts[1],
+            shouldExit = parts[2] == "1",
+            markCompleted = parts[3] == "1",
+            progressPct = parts[4].toIntOrNull()?.coerceIn(0, 100) ?: 25,
+            canGoBack = parts[5] == "1",
+            canSkip = parts[6] == "1"
+        )
+    }
+
+    fun normalizeOnboardingChoices(
+        searchEngineCode: String,
+        themeModeCode: String
+    ): Pair<String, String>? {
+        if (!isRustNativeLoaded) return null
+        val raw = runCatching {
+            nativeNormalizeOnboardingChoices(searchEngineCode, themeModeCode)
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: return null
+        val parts = raw.split('|', limit = 2)
+        if (parts.size < 2) return null
+        return parts[0] to parts[1]
+    }
+
     // ---------- External JNI Declarations ----------
 
     private external fun nativeEngineVersion(): String
@@ -1230,4 +1286,105 @@ object NativeBridge {
         forceDeepFreeze: Boolean,
         protectPinnedAndDirty: Boolean
     ): String
+    private external fun nativeShouldShowOnboarding(
+        completed: Boolean,
+        hasExistingUserData: Boolean,
+        forceRestart: Boolean
+    ): Boolean
+    private external fun nativeEvaluateOnboardingTransition(
+        currentStep: Int,
+        actionCode: String
+    ): String
+    private external fun nativeNormalizeOnboardingChoices(
+        searchEngineCode: String,
+        themeModeCode: String
+    ): String
+
+    // ---------- Wallpaper Metadata & Decode Policy ----------
+
+    data class NativeWallpaperConfig(
+        val sourceCode: String,
+        val builtinId: String,
+        val blurDp: Float,
+        val brightness: Float,
+        val overlayDarkness: Float,
+        val opacity: Float,
+        val scaleCode: String,
+        val positionCode: String
+    )
+
+    fun normalizeWallpaperConfig(
+        sourceCode: String,
+        builtinId: String,
+        blurDp: Float,
+        brightness: Float,
+        overlayDarkness: Float,
+        opacity: Float,
+        scaleCode: String,
+        positionCode: String
+    ): NativeWallpaperConfig? {
+        if (!isRustNativeLoaded) return null
+        val raw = runCatching {
+            nativeNormalizeWallpaperConfig(
+                sourceCode, builtinId, blurDp, brightness, overlayDarkness, opacity, scaleCode, positionCode
+            )
+        }.getOrNull()?.takeIf { it.isNotEmpty() } ?: return null
+        val p = raw.split('|', limit = 8)
+        if (p.size < 8) return null
+        return NativeWallpaperConfig(
+            sourceCode = p[0],
+            builtinId = p[1],
+            blurDp = p[2].toFloatOrNull() ?: 0f,
+            brightness = p[3].toFloatOrNull() ?: 1.0f,
+            overlayDarkness = p[4].toFloatOrNull() ?: 0.35f,
+            opacity = p[5].toFloatOrNull() ?: 1.0f,
+            scaleCode = p[6],
+            positionCode = p[7]
+        )
+    }
+
+    fun recommendWallpaperMaxDim(
+        screenLongestPx: Int,
+        isThumbnail: Boolean,
+        lowRamMode: Boolean
+    ): Int? {
+        if (!isRustNativeLoaded) return null
+        return runCatching {
+            nativeRecommendWallpaperMaxDim(screenLongestPx, isThumbnail, lowRamMode)
+        }.getOrNull()?.takeIf { it > 0 }
+    }
+
+    fun calcWallpaperSampleSize(
+        rawWidth: Int,
+        rawHeight: Int,
+        maxDimension: Int
+    ): Int? {
+        if (!isRustNativeLoaded) return null
+        return runCatching {
+            nativeCalcWallpaperSampleSize(rawWidth, rawHeight, maxDimension)
+        }.getOrNull()?.takeIf { it >= 1 }
+    }
+
+    private external fun nativeNormalizeWallpaperConfig(
+        sourceCode: String,
+        builtinId: String,
+        blurDp: Float,
+        brightness: Float,
+        overlayDarkness: Float,
+        opacity: Float,
+        scaleCode: String,
+        positionCode: String
+    ): String
+
+    private external fun nativeRecommendWallpaperMaxDim(
+        screenLongestPx: Int,
+        isThumbnail: Boolean,
+        lowRamMode: Boolean
+    ): Int
+
+    private external fun nativeCalcWallpaperSampleSize(
+        rawWidth: Int,
+        rawHeight: Int,
+        maxDimension: Int
+    ): Int
 }

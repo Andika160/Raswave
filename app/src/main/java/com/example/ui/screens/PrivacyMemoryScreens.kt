@@ -472,6 +472,8 @@ fun MemorySaverScreen(
     onToggleLowRam: (Boolean) -> Unit,
     onOptimizeNow: () -> Unit,
     onDeepFreezeNow: () -> Unit = {},
+    onToggleAutoDeepFreeze: (Boolean) -> Unit = {},
+    onSelectAutoDeepFreezeDelay: (Long) -> Unit = {},
     onRefresh: () -> Unit
 ) {
     val mem = state.deviceMemory
@@ -512,7 +514,9 @@ fun MemorySaverScreen(
             )
 
             LazyColumn(
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("memory_saver_list"),
                 contentPadding = PaddingValues(horizontal = 18.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(22.dp)
             ) {
@@ -636,6 +640,55 @@ fun MemorySaverScreen(
                                 Icon(Icons.Default.CleaningServices, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(8.dp))
                                 Text("Optimize Memory Now")
+                            }
+                        }
+                    }
+                }
+
+                item {
+                    InsetGroupedSection(
+                        header = strings.autoDeepFreezeHeader,
+                        footer = strings.autoDeepFreezeFooter
+                    ) {
+                        SettingToggleRow(
+                            title = strings.autoDeepFreezeTitle,
+                            subtitle = strings.autoDeepFreezeSubtitle,
+                            checked = state.settings.autoDeepFreezeEnabled,
+                            onCheckedChange = onToggleAutoDeepFreeze,
+                            testTag = "auto_deep_freeze_switch"
+                        )
+                        if (state.settings.autoDeepFreezeEnabled) {
+                            GroupedSeparator()
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = strings.autoDeepFreezeDelayLabel,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    listOf(30L, 45L, 60L).forEach { secs ->
+                                        val selected = state.settings.autoDeepFreezeDelaySecs.coerceIn(30L, 60L) == secs
+                                        FilterChip(
+                                            selected = selected,
+                                            onClick = { onSelectAutoDeepFreezeDelay(secs) },
+                                            label = {
+                                                Text(String.format(Locale.US, strings.autoDeepFreezeDelayChipFormat, secs))
+                                            },
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .heightIn(min = 48.dp)
+                                                .testTag("auto_deep_freeze_delay_$secs")
+                                        )
+                                    }
+                                }
                             }
                         }
                     }

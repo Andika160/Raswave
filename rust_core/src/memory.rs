@@ -233,15 +233,18 @@ pub fn evaluate_deep_freeze_policy(
     }
 
     if !is_foreground {
+        let idle_auto_freeze = idle_secs >= 45;
         let aggressive_bg_freeze = matches!(pressure_level, PressureLevel::Critical)
             || (matches!(pressure_level, PressureLevel::Elevated) && idle_secs >= 30)
-            || idle_secs >= 180;
+            || idle_auto_freeze;
 
         if aggressive_bg_freeze {
             let freeze_ids: Vec<u64> = live_tabs
                 .iter()
                 .filter(|t| {
-                    if protect_pinned_and_dirty {
+                    if idle_auto_freeze {
+                        !t.has_unsaved_form
+                    } else if protect_pinned_and_dirty {
                         !t.has_unsaved_form && !t.is_pinned
                     } else {
                         !t.has_unsaved_form
@@ -257,7 +260,11 @@ pub fn evaluate_deep_freeze_policy(
                     should_trim_bitmaps: true,
                     should_pause_idle_jobs: true,
                     freeze_tab_ids: freeze_ids,
-                    reason: "background_deep_freeze",
+                    reason: if idle_auto_freeze {
+                        "idle_auto_deep_freeze"
+                    } else {
+                        "background_deep_freeze"
+                    },
                 };
             }
             return DeepFreezeDecision {
@@ -397,5 +404,38 @@ mod tests {
         assert_eq!(decision.state, DeepFreezeState::DeepFrozen);
         assert!(decision.should_destroy_all_webviews);
         assert_eq!(decision.freeze_tab_ids, vec![2, 1]);
+    }
+
+    #[test]
+    fn deep_freeze_idle_auto_triggers_after_45_seconds_even_under_normal_pressure() {
+        let tabs = vec![
+            TabSnapshot { id: 1, is_active: true, is_pinned: true, is_suspended: false, has_unsaved_form: false, last_active_epoch_secs: 200 },
+            TabSnapshot { id: 2, is_active: false, is_pinned: false, is_suspended: false, has_unsaved_form: false, last_active_epoch_secs: 100 },
+        ];
+        let before = evaluate_deep_freeze_policy(
+            &tabs,
+            false,
+            PressureLevel::Normal,
+            2,
+            25,
+            false,
+            true,
+        );
+        assert_eq!(before.state, DeepFreezeState::SoftSuspended);
+        assert!(!before.should_destroy_all_webviews);
+
+        let after = evaluate_deep_freeze_policy(
+            &tabs,
+            false,
+            PressureLevel::Normal,
+            2,
+            45,
+            false,
+            true,
+        );
+        assert_eq!(after.state, DeepFreezeState::DeepFrozen);
+        assert!(after.should_destroy_all_webviews);
+        assert_eq!(after.freeze_tab_ids, vec![2, 1]);
+        assert_eq!(after.reason, "idle_auto_deep_freeze");
     }
 }

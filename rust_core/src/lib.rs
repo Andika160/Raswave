@@ -16,6 +16,7 @@ pub mod memory;
 pub mod memory_budget;
 pub mod memory_pressure;
 pub mod network_engine;
+pub mod onboarding;
 pub mod performance;
 pub mod permission_analyzer;
 pub mod redirect_analyzer;
@@ -27,6 +28,7 @@ pub mod task_scheduler;
 pub mod tracker;
 pub mod translator;
 pub mod updater;
+pub mod wallpaper;
 
 pub use adblock::{FilterCategory, FilterDecision, FilterEngine, FilterFlags};
 pub use ai::{
@@ -64,6 +66,11 @@ pub use memory_pressure::{
     MemoryPressureEngine, MemoryTelemetryInput, PressureAssessment, PressureLevel,
 };
 pub use network_engine::{classify_network_error, NetworkAssessment, NetworkEngine, NetworkErrorClass};
+pub use onboarding::{
+    evaluate_onboarding_transition, normalize_search_engine_code, normalize_theme_mode_code,
+    should_show_onboarding, validate_onboarding_summary, OnboardingAction, OnboardingDecision,
+    OnboardingStep,
+};
 pub use performance::{PerformanceEngine, PerformanceTuning};
 pub use permission_analyzer::{
     analyze_download_risk, evaluate_site_permission, DownloadRiskReport, PermissionDecision,
@@ -83,4 +90,9 @@ pub use tracker::{
 };
 pub use updater::{
     compare_semver, parse_github_latest_release, parse_tag_to_version_code, GithubReleaseInfo,
+};
+pub use wallpaper::{
+    calculate_sample_size, is_known_builtin_wallpaper, normalize_wallpaper_config,
+    recommend_decode_max_dim, NormalizedWallpaperConfig, WallpaperPosition, WallpaperScaleMode,
+    WallpaperSourceKind,
 };

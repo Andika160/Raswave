@@ -165,7 +165,7 @@ object MemorySaverManager {
 
         val renderer = measureRendererProcesses(am, activeWebViewCount)
         val diskCacheBytes = dirSizeBytes(context.cacheDir)
-        val bitmapCacheBytes = VisualCache.memoryCacheBytes()
+        val bitmapCacheBytes = VisualCache.memoryCacheBytes() + WallpaperStore.estimatedRamCacheBytes()
 
         val live = tabs.count { !it.isHome && !it.isSuspended }
         val suspended = tabs.count { it.isSuspended }
@@ -204,31 +204,48 @@ object MemorySaverManager {
         activeWebViewCount: Int,
         idleSecs: Long = 0L,
         forceDeepFreeze: Boolean = false,
-        protectPinnedAndDirty: Boolean = true
+        protectPinnedAndDirty: Boolean = true,
+        isActivelyBrowsing: Boolean = isForeground,
+        autoFreezeEnabled: Boolean = true,
+        autoFreezeDelaySecs: Long = 45L
     ): DeepFreezeDecision {
-        NativeBridge.evaluateDeepFreeze(
-            tabs = tabs,
-            activeTabId = activeTabId,
-            isForeground = isForeground,
-            pressureLevelCode = pressureLevel.code,
-            activeWebViewCount = activeWebViewCount,
-            idleSecs = idleSecs,
-            forceDeepFreeze = forceDeepFreeze,
-            protectPinnedAndDirty = protectPinnedAndDirty
-        )?.let { native ->
-            return DeepFreezeDecision(
-                state = DeepFreezeState.fromCode(native.stateCode),
-                shouldDestroyAllWebViews = native.shouldDestroyAllWebViews,
-                shouldTrimBitmaps = native.shouldTrimBitmaps,
-                shouldPauseIdleJobs = native.shouldPauseIdleJobs,
-                freezeTabIds = native.freezeTabIds,
-                reason = native.reason
-            )
-        }
+        val effectivelyBrowsing = isForeground && isActivelyBrowsing
+        val effectiveDelay = autoFreezeDelaySecs.coerceIn(30L, 60L)
+        val idleAutoTriggered = autoFreezeEnabled && !effectivelyBrowsing && idleSecs >= effectiveDelay
 
         val liveWebTabs = tabs
             .filter { !it.isHome && !it.isSuspended }
             .sortedBy { it.lastActiveAt }
+
+        val native = NativeBridge.evaluateDeepFreeze(
+            tabs = tabs,
+            activeTabId = activeTabId,
+            isForeground = effectivelyBrowsing,
+            pressureLevelCode = pressureLevel.code,
+            activeWebViewCount = activeWebViewCount,
+            idleSecs = if (autoFreezeEnabled) idleSecs else 0L,
+            forceDeepFreeze = forceDeepFreeze,
+            protectPinnedAndDirty = protectPinnedAndDirty
+        )
+
+        if (native != null && !idleAutoTriggered && (autoFreezeEnabled || pressureLevel == MemoryPressureLevel.CRITICAL || forceDeepFreeze || liveWebTabs.isEmpty())) {
+            val mappedState = DeepFreezeState.fromCode(native.stateCode)
+            // If user is foreground on a non-browsing screen (Home/AI/Settings/Tabs) and grace just started,
+            // do not pause foreground UI idle jobs prematurely until Deep Freeze actually engages.
+            val pauseIdleJobs = if (isForeground && !isActivelyBrowsing && mappedState != DeepFreezeState.DEEP_FROZEN) {
+                false
+            } else {
+                native.shouldPauseIdleJobs
+            }
+            return DeepFreezeDecision(
+                state = mappedState,
+                shouldDestroyAllWebViews = native.shouldDestroyAllWebViews,
+                shouldTrimBitmaps = native.shouldTrimBitmaps,
+                shouldPauseIdleJobs = pauseIdleJobs,
+                freezeTabIds = native.freezeTabIds,
+                reason = native.reason
+            )
+        }
 
         if (forceDeepFreeze) {
             return DeepFreezeDecision(
@@ -252,15 +269,16 @@ object MemorySaverManager {
             )
         }
 
-        if (!isForeground) {
+        if (!effectivelyBrowsing) {
             val aggressiveBgFreeze = pressureLevel == MemoryPressureLevel.CRITICAL ||
-                (pressureLevel == MemoryPressureLevel.ELEVATED && idleSecs >= 30L) ||
-                idleSecs >= 180L
+                (autoFreezeEnabled && pressureLevel == MemoryPressureLevel.ELEVATED && idleSecs >= minOf(30L, effectiveDelay)) ||
+                idleAutoTriggered
 
             if (aggressiveBgFreeze) {
                 val freezeIds = liveWebTabs
                     .filter { t ->
-                        if (protectPinnedAndDirty) !t.hasUnsavedForm && !t.isPinned
+                        if (idleAutoTriggered) !t.hasUnsavedForm
+                        else if (protectPinnedAndDirty) !t.hasUnsavedForm && !t.isPinned
                         else !t.hasUnsavedForm
                     }
                     .map { it.id }
@@ -272,14 +290,14 @@ object MemorySaverManager {
                         shouldTrimBitmaps = true,
                         shouldPauseIdleJobs = true,
                         freezeTabIds = freezeIds,
-                        reason = "background_deep_freeze"
+                        reason = if (idleAutoTriggered) "idle_auto_deep_freeze" else "background_deep_freeze"
                     )
                 }
                 return DeepFreezeDecision(
                     state = DeepFreezeState.SOFT_SUSPENDED,
                     shouldDestroyAllWebViews = false,
                     shouldTrimBitmaps = true,
-                    shouldPauseIdleJobs = true,
+                    shouldPauseIdleJobs = !isForeground,
                     freezeTabIds = freezeIds,
                     reason = "background_partial_suspend"
                 )
@@ -289,9 +307,9 @@ object MemorySaverManager {
                 state = DeepFreezeState.SOFT_SUSPENDED,
                 shouldDestroyAllWebViews = false,
                 shouldTrimBitmaps = pressureLevel >= MemoryPressureLevel.ELEVATED,
-                shouldPauseIdleJobs = true,
+                shouldPauseIdleJobs = !isForeground,
                 freezeTabIds = emptyList(),
-                reason = "background_idle_grace"
+                reason = if (isForeground) "non_browsing_idle_grace" else "background_idle_grace"
             )
         }
 
@@ -522,9 +540,14 @@ object MemorySaverManager {
     fun clearAppCache(context: Context): Long {
         val before = dirSizeBytes(context.cacheDir)
         context.cacheDir.listFiles()?.forEach { child ->
-            // Preserve WebView's active Simple Cache Backend directory structure;
+            // Preserve WebView's active Simple Cache Backend directory structure and SDK attestation caches;
             // WebView cache is cleared safely via WebView.clearCache(true) on the main thread.
-            if (child.name == "WebView") return@forEach
+            if (child.name == "WebView" ||
+                child.name.contains("recaptcha", ignoreCase = true) ||
+                child.name.contains("firebase", ignoreCase = true)
+            ) {
+                return@forEach
+            }
             if (child.isDirectory) {
                 deleteChildren(child)
                 child.delete()

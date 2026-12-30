@@ -15,10 +15,12 @@ import android.widget.FrameLayout
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.height
 import androidx.test.core.app.ApplicationProvider
@@ -122,6 +124,11 @@ class DeepFreezeTest {
 
     private fun idleMainLooper() {
         org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+    }
+
+    private fun advanceMainLooperMs(ms: Long) {
+        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper())
+            .idleFor(ms, java.util.concurrent.TimeUnit.MILLISECONDS)
     }
 
     private suspend fun awaitViewModelReady(vm: BrowserViewModel) {
@@ -275,19 +282,25 @@ class DeepFreezeTest {
             vm.uiState.value.tabs.filter { !it.isHome }.forEach { vm.webViewPool.getOrCreate(it, app) }
             assertTrue(vm.webViewPool.activeCount() >= 1)
 
-            // E: App enters background
+            // E: App enters background -> timers pause only while live WebViews exist
             vm.onAppPaused()
             assertFalse("Idle monitor loop must cancel on background pause", vm.isIdleMonitorRunning())
+            assertTrue(vm.webViewPool.areGlobalTimersPaused())
 
-            // Critical trim while backgrounded freezes clean tabs and enters Deep Freeze
+            // Critical trim while backgrounded freezes clean tabs and enters Deep Freeze (0 WebViews)
             vm.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_COMPLETE)
             assertEquals(0, vm.webViewPool.activeCount())
             assertEquals(DeepFreezeState.DEEP_FROZEN, vm.uiState.value.deviceMemory.deepFreezeState)
+            assertFalse(
+                "Global Chromium timers must NOT remain paused after destroying the last WebView",
+                vm.webViewPool.areGlobalTimersPaused()
+            )
 
             // F: Returning to foreground keeps frozen tabs safe without spurious WebView leaks
             vm.onAppResumed()
             assertEquals(0, vm.webViewPool.activeCount())
             assertEquals(DeepFreezeState.DEEP_FROZEN, vm.uiState.value.deviceMemory.deepFreezeState)
+            assertFalse(vm.webViewPool.areGlobalTimersPaused())
             assertFalse(vm.isIdleMonitorRunning())
         } finally {
             vm.webViewPool.destroyAll()
@@ -555,5 +568,168 @@ class DeepFreezeTest {
         } finally {
             vm.webViewPool.destroyAll()
         }
+    }
+
+    @Test
+    fun `auto deep freeze policy engages after configured 30-60s when not actively browsing`() {
+        val tabs = listOf(
+            TabItem(id = 1L, url = "https://example.com/a", isPinned = true, isSuspended = false),
+            TabItem(id = 2L, url = "https://example.com/b", isPinned = false, isSuspended = false)
+        )
+        // Before configured delay (e.g. 29s for 30s delay), remains soft-suspended without destroying
+        val beforeThreshold = MemorySaverManager.evaluateDeepFreeze(
+            tabs = tabs,
+            activeTabId = 1L,
+            isForeground = true,
+            pressureLevel = MemoryPressureLevel.NORMAL,
+            activeWebViewCount = 2,
+            idleSecs = 29L,
+            isActivelyBrowsing = false,
+            autoFreezeEnabled = true,
+            autoFreezeDelaySecs = 30L
+        )
+        assertFalse(beforeThreshold.shouldDestroyAllWebViews)
+        assertEquals(DeepFreezeState.SOFT_SUSPENDED, beforeThreshold.state)
+
+        // At 30s delay while user is not browsing -> transitions to DEEP_FROZEN & destroys all WebViews
+        val at30s = MemorySaverManager.evaluateDeepFreeze(
+            tabs = tabs,
+            activeTabId = 1L,
+            isForeground = true,
+            pressureLevel = MemoryPressureLevel.NORMAL,
+            activeWebViewCount = 2,
+            idleSecs = 30L,
+            isActivelyBrowsing = false,
+            autoFreezeEnabled = true,
+            autoFreezeDelaySecs = 30L
+        )
+        assertTrue(at30s.shouldDestroyAllWebViews)
+        assertEquals(DeepFreezeState.DEEP_FROZEN, at30s.state)
+        assertEquals("idle_auto_deep_freeze", at30s.reason)
+        assertEquals(listOf(1L, 2L), at30s.freezeTabIds)
+
+        // When user disabled Auto Deep Freeze, idle time alone under normal pressure does not force Deep Freeze
+        val disabled = MemorySaverManager.evaluateDeepFreeze(
+            tabs = tabs,
+            activeTabId = 1L,
+            isForeground = true,
+            pressureLevel = MemoryPressureLevel.NORMAL,
+            activeWebViewCount = 2,
+            idleSecs = 180L,
+            isActivelyBrowsing = false,
+            autoFreezeEnabled = false,
+            autoFreezeDelaySecs = 45L
+        )
+        assertFalse(disabled.shouldDestroyAllWebViews)
+        assertEquals(DeepFreezeState.SOFT_SUSPENDED, disabled.state)
+    }
+
+    @Test
+    fun `auto deep freeze countdown cancels when returning to active tab and fires automatically when idle off-tab`() = runBlocking {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val vm = BrowserViewModel(app)
+        try {
+            awaitViewModelReady(vm)
+            vm.autoDeepFreezeDelayOverrideMs = 90L
+
+            vm.loadUrlInActiveTab("https://example.com/auto-1")
+            val webTab = vm.uiState.value.activeTab
+            vm.webViewPool.getOrCreate(webTab, app)
+            assertEquals(1, vm.webViewPool.activeCount())
+            assertFalse("Timer must stay off while browsing an active web tab", vm.isAutoDeepFreezeScheduled())
+
+            // Switch to a non-browsing route (AI Mode) -> countdown starts
+            vm.navigateTo(com.example.core.ScreenRoute.AI_MODE)
+            assertTrue("Timer should schedule while user is away from active browsing", vm.isAutoDeepFreezeScheduled())
+
+            // Return to browser BEFORE delay elapses -> countdown cancels and WebView remains alive
+            vm.navigateTo(com.example.core.ScreenRoute.BROWSER)
+            advanceMainLooperMs(150L)
+            delay(40L)
+            idleMainLooper()
+            assertFalse(vm.isAutoDeepFreezeScheduled())
+            assertEquals(1, vm.webViewPool.activeCount())
+
+            // Open a blank Home tab -> no active web tab, background webTab still holds WebView -> auto-freezes after delay
+            vm.createNewTab(url = "")
+            assertTrue(vm.uiState.value.activeTab.isHome)
+            assertTrue(vm.isAutoDeepFreezeScheduled())
+
+            repeat(15) {
+                advanceMainLooperMs(60L)
+                delay(30L)
+                idleMainLooper()
+                if (vm.uiState.value.deviceMemory.deepFreezeState == DeepFreezeState.DEEP_FROZEN) return@repeat
+            }
+
+            assertEquals(0, vm.webViewPool.activeCount())
+            assertEquals(DeepFreezeState.DEEP_FROZEN, vm.uiState.value.deviceMemory.deepFreezeState)
+            assertFalse(vm.webViewPool.areGlobalTimersPaused())
+            val preserved = vm.uiState.value.tabs.first { it.id == webTab.id }
+            assertTrue(preserved.isSuspended)
+            assertEquals("https://example.com/auto-1", preserved.url)
+        } finally {
+            vm.webViewPool.destroyAll()
+        }
+    }
+
+    @Test
+    fun `memory saver screen exposes auto deep freeze toggle, 30-60s delay chips, and direct freeze button`() {
+        var autoToggledTo: Boolean? = null
+        var selectedDelay: Long? = null
+        var immediateFreezeClicks = 0
+
+        composeRule.setContent {
+            CompositionLocalProvider(LocalAppStrings provides IndonesianStrings) {
+                MemorySaverScreen(
+                    state = BrowserUiState(
+                        settings = BrowserSettings(autoDeepFreezeEnabled = true, autoDeepFreezeDelaySecs = 45L),
+                        deviceMemory = DeviceMemorySnapshot(
+                            activeWebViewCount = 2,
+                            frozenTabCount = 0,
+                            deepFreezeActive = false,
+                            deepFreezeState = DeepFreezeState.ACTIVE
+                        )
+                    ),
+                    onBack = {},
+                    onSelectMode = {},
+                    onToggleLowRam = {},
+                    onOptimizeNow = {},
+                    onDeepFreezeNow = { immediateFreezeClicks++ },
+                    onToggleAutoDeepFreeze = { autoToggledTo = it },
+                    onSelectAutoDeepFreezeDelay = { selectedDelay = it },
+                    onRefresh = {}
+                )
+            }
+        }
+
+        val immediateBtn = composeRule.onNodeWithTag("deep_freeze_button")
+            .assertIsDisplayed()
+            .getUnclippedBoundsInRoot()
+        assertTrue(immediateBtn.height >= 48.dp)
+        composeRule.onNodeWithTag("deep_freeze_button").performClick()
+        assertEquals(1, immediateFreezeClicks)
+
+        composeRule.onNodeWithTag("memory_saver_list")
+            .performScrollToNode(hasTestTag("auto_deep_freeze_delay_30"))
+        val chip30 = composeRule.onNodeWithTag("auto_deep_freeze_delay_30")
+            .assertIsDisplayed()
+            .getUnclippedBoundsInRoot()
+        assertTrue("Delay chip touch target must be >= 48dp", chip30.height >= 48.dp)
+        composeRule.onNodeWithTag("auto_deep_freeze_delay_30").performClick()
+        assertEquals(30L, selectedDelay)
+
+        composeRule.onNodeWithTag("memory_saver_list")
+            .performScrollToNode(hasTestTag("auto_deep_freeze_delay_60"))
+        composeRule.onNodeWithTag("auto_deep_freeze_delay_60")
+            .performClick()
+        assertEquals(60L, selectedDelay)
+
+        composeRule.onNodeWithTag("memory_saver_list")
+            .performScrollToNode(hasTestTag("auto_deep_freeze_switch"))
+        composeRule.onNodeWithTag("auto_deep_freeze_switch")
+            .assertIsDisplayed()
+            .performClick()
+        assertEquals(false, autoToggledTo)
     }
 }

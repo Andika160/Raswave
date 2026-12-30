@@ -604,9 +604,9 @@ class AiModeTest {
     }
 
     @Test
-    fun `app version is bumped to 1_22_1 following Raswave versioning scheme`() {
-        assertEquals("1.22.1", BuildConfig.VERSION_NAME)
-        assertEquals(1_022_001, BuildConfig.VERSION_CODE)
+    fun `app version is bumped to 1_23_1 following Raswave versioning scheme`() {
+        assertEquals("1.23.1", BuildConfig.VERSION_NAME)
+        assertEquals(1_023_001, BuildConfig.VERSION_CODE)
     }
 
     @Test
@@ -936,5 +936,84 @@ class AiModeTest {
         delay(80)
         assertNull(controller.state.value.statusNote)
         assertEquals(GroundingStatus.GROUNDED_VERIFIED, controller.state.value.messages.last().groundingStatus)
+    }
+
+    @Test
+    fun `app check 403 triggers single same-model refresh retry without failing over across models`() = runBlocking {
+        // 1. Failure classifier distinguishes App Check 403 from 429 quota or network errors
+        assertTrue(GeminiAiClient.isAppCheckFailure(IllegalStateException("ServerException: Firebase App Check token is invalid.")))
+        assertTrue(GeminiAiClient.isAppCheckFailure(IllegalStateException("HTTP 403: Firebase token attestation failed")))
+        assertFalse(GeminiAiClient.isAppCheckFailure(IllegalStateException("QuotaExceededException: 429 quota exceeded")))
+        assertFalse(GeminiAiClient.isAppCheckFailure(java.net.UnknownHostException("offline")))
+
+        // 2. When force-refresh succeeds, GeminiAiClient retries the EXACT same model once and succeeds
+        val attemptedModelsOk = mutableListOf<GeminiModelOption>()
+        var refreshCallsOk = 0
+        val recoveringClient = GeminiAiClient(
+            webSearchProvider = { _, _ -> com.example.core.ai.WebGroundingResult(emptyList(), "", "") },
+            appCheckRefresher = {
+                refreshCallsOk++
+                true
+            },
+            customStreamExecutor = { modelOption, _, _, _, _, _, _, _, _, _ ->
+                attemptedModelsOk.add(modelOption)
+                if (attemptedModelsOk.size == 1) {
+                    throw IllegalStateException("ServerException: Firebase App Check token is invalid.")
+                }
+                GeminiStreamResult(
+                    text = "Recovered on same model",
+                    groundingStatus = GroundingStatus.GROUNDING_UNAVAILABLE,
+                    sources = emptyList(),
+                    followUps = emptyList(),
+                    modelUsed = modelOption.modelId
+                )
+            }
+        )
+        val recovered = recoveringClient.streamAnswer(
+            prompt = "Ringkas halaman",
+            history = emptyList(),
+            modelOption = GeminiModelOption.HYDROGEN,
+            groundingEnabled = false,
+            systemInstructionText = "Respond in natural Indonesian.",
+            onChunk = { _, _, _ -> }
+        )
+        assertEquals(1, refreshCallsOk)
+        assertEquals(listOf(GeminiModelOption.HYDROGEN, GeminiModelOption.HYDROGEN), attemptedModelsOk)
+        assertEquals("Recovered on same model", recovered.text)
+        assertEquals(GeminiModelOption.HYDROGEN.modelId, recovered.modelUsed)
+
+        // 3. When force-refresh returns false, GeminiAiClient never fails over to FLASH_LITE and surfaces 403
+        val attemptedModelsFail = mutableListOf<GeminiModelOption>()
+        var refreshCallsFail = 0
+        val failingClient = GeminiAiClient(
+            webSearchProvider = { _, _ -> com.example.core.ai.WebGroundingResult(emptyList(), "", "") },
+            appCheckRefresher = {
+                refreshCallsFail++
+                false
+            },
+            customStreamExecutor = { modelOption, _, _, _, _, _, _, _, _, _ ->
+                attemptedModelsFail.add(modelOption)
+                throw IllegalStateException("ServerException: Firebase App Check token is invalid.")
+            }
+        )
+        var thrown: Throwable? = null
+        try {
+            failingClient.streamAnswer(
+                prompt = "Ringkas halaman",
+                history = emptyList(),
+                modelOption = GeminiModelOption.HYDROGEN,
+                groundingEnabled = false,
+                systemInstructionText = "Respond in natural Indonesian.",
+                onChunk = { _, _, _ -> }
+            )
+        } catch (t: Throwable) {
+            thrown = t
+        }
+        assertNotNull(thrown)
+        assertEquals(1, refreshCallsFail)
+        assertEquals(listOf(GeminiModelOption.HYDROGEN), attemptedModelsFail)
+        val formatted403 = AiModeController.formatUserFacingError(thrown!!, AppLanguage.INDONESIAN)
+        assertTrue(formatted403.contains("HTTP 403"))
+        assertTrue(formatted403.contains("Firebase App Check token is invalid"))
     }
 }

@@ -158,6 +158,9 @@ interface BookmarkDao {
 
     @Query("SELECT COUNT(*) FROM bookmarks WHERE url = :url AND folder = :folder")
     suspend fun countByUrlInFolder(url: String, folder: String): Int
+
+    @Query("SELECT COUNT(*) FROM bookmarks")
+    suspend fun countAll(): Int
 }
 
 @Dao
@@ -179,6 +182,9 @@ interface HistoryDao {
 
     @Query("DELETE FROM history WHERE id NOT IN (SELECT id FROM history ORDER BY visitedAt DESC, id DESC LIMIT :maxRows)")
     suspend fun pruneToLatest(maxRows: Int)
+
+    @Query("SELECT COUNT(*) FROM history")
+    suspend fun countAll(): Int
 }
 
 @Dao
@@ -264,6 +270,9 @@ interface SavedTabDao {
 
     @Query("DELETE FROM saved_tabs")
     suspend fun clearAll()
+
+    @Query("SELECT COUNT(*) FROM saved_tabs")
+    suspend fun countAll(): Int
 }
 
 @Dao
@@ -279,6 +288,9 @@ interface KvSettingDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun putAll(entries: List<KvSettingEntity>)
+
+    @Query("SELECT COUNT(*) FROM kv_settings")
+    suspend fun countAll(): Int
 }
 
 @Dao

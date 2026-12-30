@@ -1,5 +1,5 @@
 use jni::objects::{JClass, JString};
-use jni::sys::{jboolean, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
+use jni::sys::{jboolean, jfloat, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 use once_cell::sync::Lazy;
 use std::sync::{Mutex, RwLock};
@@ -29,6 +29,9 @@ use crate::memory::{
 };
 use crate::memory_pressure::{MemoryPressureEngine, MemoryTelemetryInput, PressureLevel};
 use crate::network_engine::NetworkEngine;
+use crate::onboarding::{
+    evaluate_onboarding_transition, should_show_onboarding, validate_onboarding_summary,
+};
 use crate::performance::PerformanceEngine;
 use crate::permission_analyzer::{analyze_download_risk, evaluate_site_permission};
 use crate::redirect_analyzer::analyze_redirect;
@@ -38,6 +41,9 @@ use crate::task_scheduler::{evaluate_task_schedule, TaskPriority, TaskScheduleIn
 use crate::tracker::{extract_host, is_same_site, UrlSanitizer};
 use crate::translator::{normalize_lang_code, parse_google_translate_gtx_json};
 use crate::updater::{compare_semver, parse_github_latest_release, parse_tag_to_version_code};
+use crate::wallpaper::{
+    calculate_sample_size, normalize_wallpaper_config, recommend_decode_max_dim,
+};
 
 static ENGINE: Lazy<RwLock<FilterEngine>> = Lazy::new(|| RwLock::new(FilterEngine::new()));
 static DNS_CACHE: Lazy<Mutex<DnsCache>> = Lazy::new(|| Mutex::new(DnsCache::new(512)));
@@ -90,7 +96,7 @@ pub extern "system" fn Java_com_example_core_NativeBridge_nativeEngineVersion(
     env: JNIEnv,
     _class: JClass,
 ) -> jstring {
-    string_to_jstring(&env, "rustlight_core 1.22.1-core (Rust JNI)")
+    string_to_jstring(&env, "rustlight_core 1.23.0-core (Rust JNI)")
 }
 
 #[no_mangle]
@@ -1353,3 +1359,131 @@ pub extern "system" fn Java_com_example_core_NativeBridge_nativeEvaluateDeepFree
     );
     string_to_jstring(&env, payload)
 }
+
+// ---------- First Launch Onboarding Core ----------
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeShouldShowOnboarding(
+    _env: JNIEnv,
+    _class: JClass,
+    completed: jboolean,
+    has_existing_user_data: jboolean,
+    force_restart: jboolean,
+) -> jboolean {
+    to_jbool(should_show_onboarding(
+        completed != JNI_FALSE,
+        has_existing_user_data != JNI_FALSE,
+        force_restart != JNI_FALSE,
+    ))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeEvaluateOnboardingTransition(
+    mut env: JNIEnv,
+    _class: JClass,
+    current_step: jint,
+    action_code: JString,
+) -> jstring {
+    let action = jstring_to_string(&mut env, &action_code);
+    let decision = evaluate_onboarding_transition(current_step.clamp(0, 3) as u8, &action);
+    let payload = format!(
+        "{}|{}|{}|{}|{}|{}|{}",
+        decision.next_step.index(),
+        decision.next_step.code(),
+        if decision.should_exit { 1 } else { 0 },
+        if decision.mark_completed { 1 } else { 0 },
+        decision.progress_pct,
+        if decision.can_go_back { 1 } else { 0 },
+        if decision.can_skip { 1 } else { 0 }
+    );
+    string_to_jstring(&env, payload)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeNormalizeOnboardingChoices(
+    mut env: JNIEnv,
+    _class: JClass,
+    search_engine_code: JString,
+    theme_mode_code: JString,
+) -> jstring {
+    let engine = jstring_to_string(&mut env, &search_engine_code);
+    let theme = jstring_to_string(&mut env, &theme_mode_code);
+    let (norm_engine, norm_theme) = validate_onboarding_summary(&engine, &theme);
+    let payload = format!("{norm_engine}|{norm_theme}");
+    string_to_jstring(&env, payload)
+}
+
+// ---------- Wallpaper Metadata & Decode Policy ----------
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeNormalizeWallpaperConfig(
+    mut env: JNIEnv,
+    _class: JClass,
+    source_code: JString,
+    builtin_id: JString,
+    blur_dp: jfloat,
+    brightness: jfloat,
+    overlay_darkness: jfloat,
+    opacity: jfloat,
+    scale_code: JString,
+    position_code: JString,
+) -> jstring {
+    let source = jstring_to_string(&mut env, &source_code);
+    let id = jstring_to_string(&mut env, &builtin_id);
+    let scale = jstring_to_string(&mut env, &scale_code);
+    let pos = jstring_to_string(&mut env, &position_code);
+    let norm = normalize_wallpaper_config(
+        &source,
+        &id,
+        blur_dp,
+        brightness,
+        overlay_darkness,
+        opacity,
+        &scale,
+        &pos,
+    );
+    let payload = format!(
+        "{}|{}|{:.2}|{:.2}|{:.2}|{:.2}|{}|{}",
+        norm.source_kind.code(),
+        norm.builtin_id,
+        norm.blur_dp,
+        norm.brightness,
+        norm.overlay_darkness,
+        norm.opacity,
+        norm.scale_mode.code(),
+        norm.position.code()
+    );
+    string_to_jstring(&env, payload)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeRecommendWallpaperMaxDim(
+    _env: JNIEnv,
+    _class: JClass,
+    screen_longest_px: jint,
+    is_thumbnail: jboolean,
+    low_ram_mode: jboolean,
+) -> jint {
+    recommend_decode_max_dim(
+        screen_longest_px.max(0) as u32,
+        is_thumbnail != JNI_FALSE,
+        low_ram_mode != JNI_FALSE,
+    ) as jint
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeCalcWallpaperSampleSize(
+    _env: JNIEnv,
+    _class: JClass,
+    raw_width: jint,
+    raw_height: jint,
+    max_dimension: jint,
+) -> jint {
+    calculate_sample_size(
+        raw_width.max(0) as u32,
+        raw_height.max(0) as u32,
+        max_dimension.max(1) as u32,
+    ) as jint
+}
+
+

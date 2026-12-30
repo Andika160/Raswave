@@ -33,30 +33,39 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.core.AppLanguage
 import com.example.core.BrowserViewModel
+import com.example.core.DefaultBrowserHelper
 import com.example.core.ScreenRoute
 import com.example.core.ThemeMode
 import com.example.core.WebFileChooserRequest
@@ -338,18 +347,35 @@ class MainActivity : ComponentActivity() {
                     viewModel.clearStatusMessage()
                 }
 
-                // Back handling for secondary screens and in-browser history
-                BackHandler(enabled = fullscreenView != null || state.currentRoute != ScreenRoute.BROWSER || state.findInPageVisible || state.activeTab.canGoBack || !state.activeTab.isHome) {
+                // Back handling for onboarding, secondary screens, and in-browser history
+                BackHandler(
+                    enabled = fullscreenView != null ||
+                        state.currentRoute != ScreenRoute.BROWSER ||
+                        state.findInPageVisible ||
+                        state.activeTab.canGoBack ||
+                        !state.activeTab.isHome
+                ) {
                     when {
                         fullscreenView != null -> viewModel.onHideFullscreen()
+                        state.currentRoute == ScreenRoute.ONBOARDING -> {
+                            if (state.onboardingStep.canGoBack || state.onboardingFromSettings) {
+                                viewModel.onboardingBack()
+                            }
+                        }
                         state.currentRoute != ScreenRoute.BROWSER -> viewModel.navigateTo(ScreenRoute.BROWSER)
                         state.findInPageVisible -> viewModel.setFindInPageVisible(false)
                         else -> viewModel.goBack()
                     }
                 }
 
-                Box(modifier = Modifier.fillMaxSize()) {
-                    if (fullscreenView != null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(MaterialTheme.colorScheme.background)
+                ) {
+                    if (!state.onboardingInitialized) {
+                        Box(modifier = Modifier.fillMaxSize())
+                    } else if (fullscreenView != null) {
                         val activeFullscreen = fullscreenView!!
                         AndroidView(
                             modifier = Modifier.fillMaxSize(),
@@ -472,7 +498,8 @@ class MainActivity : ComponentActivity() {
                                 onRestoreClosedById = viewModel::restoreClosedTabById,
                                 onMoveTabToGroup = viewModel::moveTabToGroup,
                                 onRenameTabGroup = viewModel::renameTabGroup,
-                                onNewTabInGroup = viewModel::createNewTabInGroup
+                                onNewTabInGroup = viewModel::createNewTabInGroup,
+                                onDeepFreezeAll = { viewModel.triggerDeepFreezeNow(true) }
                             )
 
                             ScreenRoute.PRIVACY -> {
@@ -502,6 +529,12 @@ class MainActivity : ComponentActivity() {
                                 onToggleLowRam = { low -> viewModel.updateSettings { it.copy(lowRamMode = low) } },
                                 onOptimizeNow = viewModel::optimizeMemoryNow,
                                 onDeepFreezeNow = { viewModel.triggerDeepFreezeNow(true) },
+                                onToggleAutoDeepFreeze = { enabled ->
+                                    viewModel.updateSettings { it.copy(autoDeepFreezeEnabled = enabled) }
+                                },
+                                onSelectAutoDeepFreezeDelay = { secs ->
+                                    viewModel.updateSettings { it.copy(autoDeepFreezeDelaySecs = secs.coerceIn(30L, 60L)) }
+                                },
                                 onRefresh = viewModel::refreshMemorySnapshot
                             )
 
@@ -563,7 +596,8 @@ class MainActivity : ComponentActivity() {
                                     onClearAllData = viewModel::clearBrowsingData,
                                     onClearAiHistory = viewModel::clearAiHistory,
                                     aiQuotaSnapshot = aiState.quotaSnapshot,
-                                    onResetAiUsage = viewModel.aiController::resetLocalUsageStats
+                                    onResetAiUsage = viewModel.aiController::resetLocalUsageStats,
+                                    onRestartOnboarding = viewModel::restartOnboarding
                                 )
                             }
 
@@ -619,6 +653,48 @@ class MainActivity : ComponentActivity() {
                                     onImageSelected = viewModel.aiController::setAttachedImage,
                                     onClearAttachedImage = viewModel.aiController::clearAttachedImage,
                                     onShowStatusNote = viewModel.aiController::showStatusNote
+                                )
+                            }
+
+                            ScreenRoute.ONBOARDING -> {
+                                val lifecycleOwner = LocalLifecycleOwner.current
+                                var isDefaultBrowser by remember {
+                                    mutableStateOf(DefaultBrowserHelper.isDefaultBrowser(context))
+                                }
+                                val defaultBrowserLauncher = rememberLauncherForActivityResult(
+                                    contract = ActivityResultContracts.StartActivityForResult()
+                                ) {
+                                    isDefaultBrowser = DefaultBrowserHelper.isDefaultBrowser(context)
+                                }
+                                DisposableEffect(lifecycleOwner, context) {
+                                    val observer = LifecycleEventObserver { _, event ->
+                                        if (event == Lifecycle.Event.ON_RESUME) {
+                                            isDefaultBrowser = DefaultBrowserHelper.isDefaultBrowser(context)
+                                        }
+                                    }
+                                    lifecycleOwner.lifecycle.addObserver(observer)
+                                    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+                                }
+                                com.example.ui.screens.OnboardingScreen(
+                                    currentStep = state.onboardingStep,
+                                    selectedSearchEngine = state.settings.searchEngine,
+                                    selectedThemeMode = state.settings.themeMode,
+                                    reduceMotion = state.settings.reduceMotion,
+                                    canExitBackOnWelcome = state.onboardingFromSettings,
+                                    isDefaultBrowser = isDefaultBrowser,
+                                    onRequestDefaultBrowser = {
+                                        val intent = DefaultBrowserHelper.createRequestIntent(context)
+                                        if (intent != null) {
+                                            runCatching { defaultBrowserLauncher.launch(intent) }
+                                        }
+                                    },
+                                    onBack = viewModel::onboardingBack,
+                                    onNext = viewModel::onboardingNext,
+                                    onSkip = viewModel::onboardingSkip,
+                                    onSelectSearchEngine = viewModel::onboardingSelectSearchEngine,
+                                    onSelectThemeMode = viewModel::onboardingSelectTheme,
+                                    onJumpToStep = viewModel::onboardingGoToStep,
+                                    onStartBrowsing = viewModel::completeOnboarding
                                 )
                             }
                         }
@@ -806,6 +882,9 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (intent.hasExtra("FIREBASE_APPCHECK_DEBUG_TOKEN")) {
+            configureAppCheck(this, intent)
+        }
         viewModel.handleIncomingIntent(intent)
     }
 

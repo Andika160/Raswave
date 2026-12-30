@@ -1,0 +1,30 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="64dp"
+    android:height="64dp"
+    android:viewportWidth="64"
+    android:viewportHeight="64">
+    <!-- Clean white background -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M0,0h64v64h-64z" />
+    <!-- Bing modern ribbon: left vertical pillar (deep blue to cyan) -->
+    <path
+        android:fillColor="#1558D6"
+        android:pathData="M21,11 L29.5,14 L29.5,42.5 L21,47.5 Z" />
+    <!-- Lower curved wing (cyan / azure) -->
+    <path
+        android:fillColor="#22A8F0"
+        android:pathData="M21,47.5 L29.5,42.5 L41.5,35.5 L44.5,41.5 C44.5,43.8 43.2,46.2 41,47.6 L28.5,53.8 C24.6,55.6 21,52.8 21,48.6 Z" />
+    <!-- Upper-right faceted folded chevron (teal-blue accent) -->
+    <path
+        android:fillColor="#1B82E8"
+        android:pathData="M34.5,24.5 L44,28 C46.8,29.1 48.5,31.8 48.5,34.8 C48.5,38.4 46.6,41.8 43.4,43.8 L38.5,37.2 L32.2,32.5 L34.5,24.5 Z" />
+    <!-- Bright highlight crease on upper wing -->
+    <path
+        android:fillColor="#48C9FF"
+        android:pathData="M29.5,42.5 L41.8,35.3 C43.2,34.4 44.2,33.2 44.6,31.8 C46.8,33.5 47.2,36.8 45.2,39.8 L41.5,43.5 L29.5,42.5 Z" />
+    <!-- Clean inner highlight along vertical top edge -->
+    <path
+        android:fillColor="#2F7CF6"
+        android:pathData="M21,11 L29.5,14 L29.5,24 L21,21 Z" />
+</vector>

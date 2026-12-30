@@ -87,7 +87,8 @@ enum class ScreenRoute {
     EXTENSIONS,
     AI_MODE,
     SETTINGS,
-    ABOUT
+    ABOUT,
+    ONBOARDING
 }
 
 data class FilterDecision(
@@ -170,8 +171,17 @@ data class BrowserSettings(
     val showRecentlyVisited: Boolean = true,
     val showReadingList: Boolean = true,
     val showPrivacyReport: Boolean = true,
+    val hiddenDefaultFavorites: Set<String> = emptySet(),
     val startPageBackground: StartPageBackground = StartPageBackground.CLEAN,
     val customWallpaperPath: String = "",
+    val wallpaperSource: WallpaperSourceType = WallpaperSourceType.NONE,
+    val builtinWallpaperId: String = "",
+    val wallpaperBlurDp: Float = 0f,
+    val wallpaperBrightness: Float = 1.0f,
+    val wallpaperOverlayDarkness: Float = 0.35f,
+    val wallpaperOpacity: Float = 1.0f,
+    val wallpaperScaleMode: WallpaperScaleMode = WallpaperScaleMode.COVER,
+    val wallpaperPosition: WallpaperPosition = WallpaperPosition.CENTER,
     val reduceMotion: Boolean = false,
     val dataSaverEnabled: Boolean = false,
     val dataSaverBlockImages: Boolean = false,
@@ -190,7 +200,9 @@ data class BrowserSettings(
     val readerFontSizeSp: Int = 18,
     val aiModelId: String = "gemini-4-hydrogen",
     val aiSearchGroundingEnabled: Boolean = true,
-    val aiSaveHistoryEnabled: Boolean = true
+    val aiSaveHistoryEnabled: Boolean = true,
+    val autoDeepFreezeEnabled: Boolean = true,
+    val autoDeepFreezeDelaySecs: Long = 45L
 )
 
 data class DownloadStorageOption(

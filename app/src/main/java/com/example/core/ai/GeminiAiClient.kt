@@ -89,8 +89,41 @@ interface AiInferenceBackend {
 class GeminiAiClient(
     private val webSearchProvider: suspend (String, AppLanguage) -> WebGroundingResult = { q, lang ->
         WebGroundingSearchClient.search(q, lang)
-    }
+    },
+    private val appCheckRefresher: suspend () -> Boolean = { false }
 ) : AiInferenceBackend {
+
+    private var customStreamExecutor: (suspend (
+        modelOption: GeminiModelOption,
+        prompt: String,
+        history: List<Content>,
+        groundingEnabled: Boolean,
+        groundingWasRequested: Boolean,
+        groundingFallbackReason: String?,
+        systemInstructionText: String,
+        attachedImage: AiImageAttachment?,
+        extraVerifiedSources: List<AiSource>,
+        onChunk: (accumulatedText: String, modelId: String, partialSources: List<AiSource>) -> Unit
+    ) -> GeminiStreamResult)? = null
+
+    internal constructor(
+        webSearchProvider: suspend (String, AppLanguage) -> WebGroundingResult,
+        appCheckRefresher: suspend () -> Boolean,
+        customStreamExecutor: suspend (
+            modelOption: GeminiModelOption,
+            prompt: String,
+            history: List<Content>,
+            groundingEnabled: Boolean,
+            groundingWasRequested: Boolean,
+            groundingFallbackReason: String?,
+            systemInstructionText: String,
+            attachedImage: AiImageAttachment?,
+            extraVerifiedSources: List<AiSource>,
+            onChunk: (accumulatedText: String, modelId: String, partialSources: List<AiSource>) -> Unit
+        ) -> GeminiStreamResult
+    ) : this(webSearchProvider, appCheckRefresher) {
+        this.customStreamExecutor = customStreamExecutor
+    }
 
     private fun thinkingLevelFor(modelOption: GeminiModelOption): ThinkingLevel = when (modelOption) {
         // gemini-4-hydrogen and gemini-3.8-flash reject MINIMAL with HTTP 400.
@@ -121,12 +154,13 @@ class GeminiAiClient(
     }
 
     private fun isTransientFailure(e: Throwable): Boolean {
+        if (isAppCheckFailure(e)) return false
         val chain = collectCauseChain(e)
         if (chain.any { it is RequestTimeoutException || it is QuotaExceededException || it is SocketTimeoutException }) {
             return true
         }
         val combined = combinedCauseMessages(chain).lowercase()
-        if ("app check" in combined || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(combined)) {
+        if (NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(combined)) {
             return false
         }
         if (chain.any { it is ServerException }) {
@@ -139,10 +173,10 @@ class GeminiAiClient(
     }
 
     private fun isGroundingQuotaOrUnsupportedFailure(e: Throwable): Boolean {
+        if (isAppCheckFailure(e)) return false
         val chain = collectCauseChain(e)
         if (chain.any { it is QuotaExceededException }) return true
         val combined = combinedCauseMessages(chain).lowercase()
-        if ("app check" in combined) return false
         return "429" in combined ||
             "quota" in combined ||
             "resource_exhausted" in combined ||
@@ -284,7 +318,7 @@ class GeminiAiClient(
             // If SSE chunk parsing truncated (e.g., JsonDecodingException: EOF on JSON input: {)
             // before delivering a full answer, cleanly fall back to unary HTTP response.
             if (isStreamDecodeOrTruncatedFailure(e) || buffer.isEmpty()) {
-                if (isGroundingQuotaOrUnsupportedFailure(e)) {
+                if (isAppCheckFailure(e) || isGroundingQuotaOrUnsupportedFailure(e)) {
                     throw e
                 }
                 Log.w(TAG, "Stream aborted on ${modelOption.modelId} (${e.javaClass.simpleName}); retrying unary", e)
@@ -318,6 +352,47 @@ class GeminiAiClient(
         )
     }
 
+    private suspend fun runStreamingAttempt(
+        modelOption: GeminiModelOption,
+        prompt: String,
+        history: List<Content>,
+        groundingEnabled: Boolean,
+        groundingWasRequested: Boolean,
+        groundingFallbackReason: String?,
+        systemInstructionText: String,
+        attachedImage: AiImageAttachment?,
+        extraVerifiedSources: List<AiSource> = emptyList(),
+        onChunk: (accumulatedText: String, modelId: String, partialSources: List<AiSource>) -> Unit
+    ): GeminiStreamResult {
+        val override = customStreamExecutor
+        if (override != null) {
+            return override(
+                modelOption,
+                prompt,
+                history,
+                groundingEnabled,
+                groundingWasRequested,
+                groundingFallbackReason,
+                systemInstructionText,
+                attachedImage,
+                extraVerifiedSources,
+                onChunk
+            )
+        }
+        return executeStreaming(
+            modelOption = modelOption,
+            prompt = prompt,
+            history = history,
+            groundingEnabled = groundingEnabled,
+            groundingWasRequested = groundingWasRequested,
+            groundingFallbackReason = groundingFallbackReason,
+            systemInstructionText = systemInstructionText,
+            attachedImage = attachedImage,
+            extraVerifiedSources = extraVerifiedSources,
+            onChunk = onChunk
+        )
+    }
+
     private suspend fun executeWithWebGroundingFallback(
         modelOption: GeminiModelOption,
         rawPrompt: String,
@@ -344,7 +419,7 @@ class GeminiAiClient(
 
         try {
             return withTimeout(PRIMARY_TIMEOUT_MS) {
-                executeStreaming(
+                runStreamingAttempt(
                     modelOption = modelOption,
                     prompt = finalPrompt,
                     history = history,
@@ -364,14 +439,14 @@ class GeminiAiClient(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (!isTransientFailure(e) || modelOption == GeminiModelOption.FLASH_LITE) {
+            if (isAppCheckFailure(e) || !isTransientFailure(e) || modelOption == GeminiModelOption.FLASH_LITE) {
                 throw e
             }
             Log.w(TAG, "Web-grounded fallback on ${modelOption.modelId} hit transient/quota error; failing over to Flash-Lite", e)
         }
 
         return withTimeout(FALLBACK_TIMEOUT_MS) {
-            executeStreaming(
+            runStreamingAttempt(
                 modelOption = GeminiModelOption.FLASH_LITE,
                 prompt = finalPrompt,
                 history = history,
@@ -401,92 +476,141 @@ class GeminiAiClient(
         } else {
             AppLanguage.ENGLISH
         }
+        return streamAnswerInternal(
+            prompt = prompt,
+            chatHistory = chatHistory,
+            lang = lang,
+            modelOption = modelOption,
+            groundingEnabled = groundingEnabled,
+            systemInstructionText = systemInstructionText,
+            attachedImage = attachedImage,
+            allowAppCheckRefresh = true,
+            onChunk = onChunk
+        )
+    }
 
-        // If Google Search tool already hit Spark/quota unavailability this session, skip the
-        // doomed server round-trip and go straight to Raswave Live Web Grounding (with Flash-Lite failover).
-        if (groundingEnabled && attachedImage == null && googleSearchQuotaUnavailable) {
-            return executeWithWebGroundingFallback(
-                modelOption = modelOption,
-                rawPrompt = prompt,
-                history = chatHistory,
-                systemInstructionText = systemInstructionText,
-                attachedImage = null,
-                language = lang,
-                unavailableReason = "Google Search grounding quota unavailable",
-                onChunk = onChunk
-            )
-        }
-
+    private suspend fun streamAnswerInternal(
+        prompt: String,
+        chatHistory: List<Content>,
+        lang: AppLanguage,
+        modelOption: GeminiModelOption,
+        groundingEnabled: Boolean,
+        systemInstructionText: String,
+        attachedImage: AiImageAttachment?,
+        allowAppCheckRefresh: Boolean,
+        onChunk: (accumulatedText: String, modelId: String, partialSources: List<AiSource>) -> Unit
+    ): GeminiStreamResult {
         try {
-            return withTimeout(PRIMARY_TIMEOUT_MS) {
-                executeStreaming(
-                    modelOption = modelOption,
-                    prompt = prompt,
-                    history = chatHistory,
-                    groundingEnabled = groundingEnabled,
-                    groundingWasRequested = groundingEnabled,
-                    groundingFallbackReason = null,
-                    systemInstructionText = systemInstructionText,
-                    attachedImage = attachedImage,
-                    onChunk = onChunk
-                )
-            }
-        } catch (e: TimeoutCancellationException) {
-            currentCoroutineContext().ensureActive()
-            if (modelOption == GeminiModelOption.FLASH_LITE) throw e
-            Log.w(TAG, "Primary model ${modelOption.modelId} timed out; failing over to Flash-Lite", e)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            // If Google Search Grounding itself hits quota / free-tier limits, remember it for the
-            // session and seamlessly ground via Raswave Live Web Search (failing over to Flash-Lite
-            // if the primary model itself also hit quota limits).
-            if (groundingEnabled && isGroundingQuotaOrUnsupportedFailure(e)) {
-                googleSearchQuotaUnavailable = true
-                Log.w(TAG, "Grounded request on ${modelOption.modelId} hit quota/grounding limit; switching to Raswave Live Web Grounding", e)
-                val safeReason = extractBestErrorDetail(e).take(140)
+            // If Google Search tool already hit Spark/quota unavailability this session, skip the
+            // doomed server round-trip and go straight to Raswave Live Web Grounding (with Flash-Lite failover).
+            if (groundingEnabled && attachedImage == null && googleSearchQuotaUnavailable) {
                 return executeWithWebGroundingFallback(
                     modelOption = modelOption,
                     rawPrompt = prompt,
                     history = chatHistory,
                     systemInstructionText = systemInstructionText,
-                    attachedImage = attachedImage,
+                    attachedImage = null,
                     language = lang,
-                    unavailableReason = safeReason,
+                    unavailableReason = "Google Search grounding quota unavailable",
                     onChunk = onChunk
                 )
             }
-            if (!isTransientFailure(e) || modelOption == GeminiModelOption.FLASH_LITE) {
-                throw e
-            }
-            Log.w(TAG, "Primary model ${modelOption.modelId} hit transient error; failing over to Flash-Lite", e)
-        }
 
-        return if (groundingEnabled && attachedImage == null) {
-            executeWithWebGroundingFallback(
-                modelOption = GeminiModelOption.FLASH_LITE,
-                rawPrompt = prompt,
-                history = chatHistory,
-                systemInstructionText = systemInstructionText,
-                attachedImage = null,
-                language = lang,
-                unavailableReason = null,
-                onChunk = onChunk
-            )
-        } else {
-            withTimeout(FALLBACK_TIMEOUT_MS) {
-                executeStreaming(
+            try {
+                return withTimeout(PRIMARY_TIMEOUT_MS) {
+                    runStreamingAttempt(
+                        modelOption = modelOption,
+                        prompt = prompt,
+                        history = chatHistory,
+                        groundingEnabled = groundingEnabled,
+                        groundingWasRequested = groundingEnabled,
+                        groundingFallbackReason = null,
+                        systemInstructionText = systemInstructionText,
+                        attachedImage = attachedImage,
+                        onChunk = onChunk
+                    )
+                }
+            } catch (e: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
+                if (modelOption == GeminiModelOption.FLASH_LITE) throw e
+                Log.w(TAG, "Primary model ${modelOption.modelId} timed out; failing over to Flash-Lite", e)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (isAppCheckFailure(e)) {
+                    throw e
+                }
+                // If Google Search Grounding itself hits quota / free-tier limits, remember it for the
+                // session and seamlessly ground via Raswave Live Web Search (failing over to Flash-Lite
+                // if the primary model itself also hit quota limits).
+                if (groundingEnabled && isGroundingQuotaOrUnsupportedFailure(e)) {
+                    googleSearchQuotaUnavailable = true
+                    Log.w(TAG, "Grounded request on ${modelOption.modelId} hit quota/grounding limit; switching to Raswave Live Web Grounding", e)
+                    val safeReason = extractBestErrorDetail(e).take(140)
+                    return executeWithWebGroundingFallback(
+                        modelOption = modelOption,
+                        rawPrompt = prompt,
+                        history = chatHistory,
+                        systemInstructionText = systemInstructionText,
+                        attachedImage = attachedImage,
+                        language = lang,
+                        unavailableReason = safeReason,
+                        onChunk = onChunk
+                    )
+                }
+                if (!isTransientFailure(e) || modelOption == GeminiModelOption.FLASH_LITE) {
+                    throw e
+                }
+                Log.w(TAG, "Primary model ${modelOption.modelId} hit transient error; failing over to Flash-Lite", e)
+            }
+
+            return if (groundingEnabled && attachedImage == null) {
+                executeWithWebGroundingFallback(
                     modelOption = GeminiModelOption.FLASH_LITE,
-                    prompt = prompt,
+                    rawPrompt = prompt,
                     history = chatHistory,
-                    groundingEnabled = false,
-                    groundingWasRequested = groundingEnabled,
-                    groundingFallbackReason = null,
                     systemInstructionText = systemInstructionText,
-                    attachedImage = attachedImage,
+                    attachedImage = null,
+                    language = lang,
+                    unavailableReason = null,
                     onChunk = onChunk
                 )
+            } else {
+                withTimeout(FALLBACK_TIMEOUT_MS) {
+                    runStreamingAttempt(
+                        modelOption = GeminiModelOption.FLASH_LITE,
+                        prompt = prompt,
+                        history = chatHistory,
+                        groundingEnabled = false,
+                        groundingWasRequested = groundingEnabled,
+                        groundingFallbackReason = null,
+                        systemInstructionText = systemInstructionText,
+                        attachedImage = attachedImage,
+                        onChunk = onChunk
+                    )
+                }
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (allowAppCheckRefresh && isAppCheckFailure(e)) {
+                Log.w(TAG, "App Check token rejected on ${modelOption.modelId}; forcing single token refresh and retrying same model", e)
+                val refreshed = runCatching { appCheckRefresher() }.getOrDefault(false)
+                if (refreshed) {
+                    return streamAnswerInternal(
+                        prompt = prompt,
+                        chatHistory = chatHistory,
+                        lang = lang,
+                        modelOption = modelOption,
+                        groundingEnabled = groundingEnabled,
+                        systemInstructionText = systemInstructionText,
+                        attachedImage = attachedImage,
+                        allowAppCheckRefresh = false,
+                        onChunk = onChunk
+                    )
+                }
+            }
+            throw e
         }
     }
 
@@ -567,6 +691,14 @@ class GeminiAiClient(
                 "end of input" in msg
         }
 
+        internal fun isAppCheckFailure(e: Throwable): Boolean {
+            val chain = collectCauseChain(e)
+            val combined = combinedCauseMessages(chain).lowercase()
+            return "app check" in combined ||
+                "appcheck" in combined ||
+                ("403" in combined && ("token" in combined || "attestation" in combined || "firebase" in combined))
+        }
+
         internal fun isNetworkFailure(e: Throwable): Boolean {
             val chain = collectCauseChain(e)
             if (chain.any {
@@ -627,7 +759,11 @@ class GeminiAiClient(
          * when Android's local TextToSpeech engine is unavailable or fails on OEM ROMs.
          */
         @OptIn(PublicPreviewAPI::class)
-        suspend fun synthesizeSpeech(text: String, language: AppLanguage): ByteArray = withContext(Dispatchers.IO) {
+        suspend fun synthesizeSpeech(
+            text: String,
+            language: AppLanguage,
+            onAppCheckRefresh: suspend () -> Boolean = { false }
+        ): ByteArray = withContext(Dispatchers.IO) {
             val spokenText = text.trim().take(1_600)
             require(spokenText.isNotEmpty()) { "Empty TTS text" }
             val langCode = if (language == AppLanguage.INDONESIAN) "id-ID" else "en-US"
@@ -639,21 +775,35 @@ class GeminiAiClient(
                 )
             }
 
-            val model = Firebase.ai.generativeModel(
-                modelName = TTS_MODEL_ID,
-                generationConfig = config
-            )
-            val response = withTimeout(SPEECH_TIMEOUT_MS) {
-                model.generateContent(spokenText)
+            suspend fun callOnce(): ByteArray {
+                val model = Firebase.ai.generativeModel(
+                    modelName = TTS_MODEL_ID,
+                    generationConfig = config
+                )
+                val response = withTimeout(SPEECH_TIMEOUT_MS) {
+                    model.generateContent(spokenText)
+                }
+                val audioPart = response.candidates
+                    .firstOrNull()
+                    ?.content
+                    ?.parts
+                    ?.filterIsInstance<InlineDataPart>()
+                    ?.firstOrNull()
+                    ?: throw IllegalStateException("Gemini TTS returned no inline audio part")
+                return audioPart.inlineData
             }
-            val audioPart = response.candidates
-                .firstOrNull()
-                ?.content
-                ?.parts
-                ?.filterIsInstance<InlineDataPart>()
-                ?.firstOrNull()
-                ?: throw IllegalStateException("Gemini TTS returned no inline audio part")
-            audioPart.inlineData
+
+            try {
+                callOnce()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (isAppCheckFailure(e) && runCatching { onAppCheckRefresh() }.getOrDefault(false)) {
+                    callOnce()
+                } else {
+                    throw e
+                }
+            }
         }
 
         /**
@@ -662,19 +812,10 @@ class GeminiAiClient(
         suspend fun transcribeAudio(
             audioBytes: ByteArray,
             mimeType: String = "audio/mp4",
-            language: AppLanguage
+            language: AppLanguage,
+            onAppCheckRefresh: suspend () -> Boolean = { false }
         ): String = withContext(Dispatchers.IO) {
             require(audioBytes.isNotEmpty()) { "Empty audio bytes" }
-            val model = Firebase.ai.generativeModel(
-                modelName = GeminiModelOption.FLASH_LITE.modelId,
-                generationConfig = generationConfig {
-                    temperature = 0.0f
-                    maxOutputTokens = 512
-                    thinkingConfig = thinkingConfig {
-                        thinkingLevel = ThinkingLevel.MINIMAL
-                    }
-                }
-            )
             val instruction = if (language == AppLanguage.INDONESIAN) {
                 "Transkripsikan ucapan pada audio ini secara akurat menjadi teks biasa sesuai bahasa yang diucapkan, tanpa komentar tambahan atau tanda kutip."
             } else {
@@ -684,10 +825,35 @@ class GeminiAiClient(
                 inlineData(audioBytes, mimeType)
                 text(instruction)
             }
-            val response = withTimeout(AUDIO_STT_TIMEOUT_MS) {
-                model.generateContent(prompt)
+
+            suspend fun callOnce(): String {
+                val model = Firebase.ai.generativeModel(
+                    modelName = GeminiModelOption.FLASH_LITE.modelId,
+                    generationConfig = generationConfig {
+                        temperature = 0.0f
+                        maxOutputTokens = 512
+                        thinkingConfig = thinkingConfig {
+                            thinkingLevel = ThinkingLevel.MINIMAL
+                        }
+                    }
+                )
+                val response = withTimeout(AUDIO_STT_TIMEOUT_MS) {
+                    model.generateContent(prompt)
+                }
+                return response.text.orEmpty().trim()
             }
-            response.text.orEmpty().trim()
+
+            try {
+                callOnce()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (isAppCheckFailure(e) && runCatching { onAppCheckRefresh() }.getOrDefault(false)) {
+                    callOnce()
+                } else {
+                    throw e
+                }
+            }
         }
     }
 }

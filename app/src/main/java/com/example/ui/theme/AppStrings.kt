@@ -34,6 +34,8 @@ interface AppStrings {
     val turnOffPrivate: String
     val addFavoriteTitle: String
     val removeFavoriteTitle: String
+    val removeFavoriteMessageFormat: String
+    val restoreDefaultFavorites: String
     val favoriteNameLabel: String
     val favoriteUrlLabel: String
     val favoriteUrlError: String
@@ -395,6 +397,84 @@ interface AppStrings {
     val frozenTabsLabel: String
     val diskCacheLabel: String
     val bitmapCacheLabel: String
+    val autoDeepFreezeHeader: String
+    val autoDeepFreezeTitle: String
+    val autoDeepFreezeSubtitle: String
+    val autoDeepFreezeDelayLabel: String
+    val autoDeepFreezeDelayChipFormat: String
+    val autoDeepFreezeFooter: String
+    val autoDeepFreezeStatusFormat: String
+    val freezeAllTabsNowDesc: String
+    val onboardingSkip: String
+    val onboardingBack: String
+    val onboardingContinue: String
+    val onboardingGetStarted: String
+    val onboardingStartBrowsing: String
+    val onboardingStepFormat: String
+    val onboardingWelcomeTitle: String
+    val onboardingWelcomeSubtitle: String
+    val onboardingFeaturePrivacy: String
+    val onboardingFeatureMemory: String
+    val onboardingFeatureRust: String
+    val onboardingSearchTitle: String
+    val onboardingSearchSubtitle: String
+    val onboardingSearchPrivacyHint: String
+    val onboardingThemeTitle: String
+    val onboardingThemeSubtitle: String
+    val onboardingThemeSystem: String
+    val onboardingThemeLight: String
+    val onboardingThemeDark: String
+    val onboardingThemeSystemHint: String
+    val onboardingThemeLightHint: String
+    val onboardingThemeDarkHint: String
+    val onboardingReadyTitle: String
+    val onboardingReadySubtitle: String
+    val onboardingSummaryHeader: String
+    val onboardingChangeLabel: String
+    val onboardingDefaultBrowserLabel: String
+    val onboardingDefaultBrowserHint: String
+    val onboardingDefaultBrowserSet: String
+    val onboardingDefaultBrowserActive: String
+    val restartOnboardingTitle: String
+    val restartOnboardingSubtitle: String
+    val wallpaperStudioTitle: String
+    val wallpaperCustomizeAction: String
+    val wallpaperTabLibrary: String
+    val wallpaperTabCustom: String
+    val wallpaperTabAdjust: String
+    val wallpaperCategoryAll: String
+    val wallpaperCategoryNature: String
+    val wallpaperCategoryAbstract: String
+    val wallpaperCategoryNightSky: String
+    val wallpaperCategoryMinimal: String
+    val wallpaperCategoryDarkArt: String
+    val wallpaperDefaultGradients: String
+    val wallpaperBuiltinCollection: String
+    val wallpaperCustomEmptyTitle: String
+    val wallpaperCustomEmptyHint: String
+    val wallpaperCustomFormatsHint: String
+    val wallpaperImportFromGallery: String
+    val wallpaperReplaceImage: String
+    val wallpaperRestoreDefault: String
+    val wallpaperFullscreenPreview: String
+    val wallpaperBlurLabel: String
+    val wallpaperBrightnessLabel: String
+    val wallpaperOverlayLabel: String
+    val wallpaperOpacityLabel: String
+    val wallpaperScalingLabel: String
+    val wallpaperScaleCover: String
+    val wallpaperScaleContain: String
+    val wallpaperPositionLabel: String
+    val wallpaperPosTop: String
+    val wallpaperPosCenter: String
+    val wallpaperPosBottom: String
+    val wallpaperPosLeft: String
+    val wallpaperPosRight: String
+    val wallpaperResetLabel: String
+    val wallpaperResetAdjustments: String
+    val wallpaperApplyLabel: String
+    val wallpaperProcessingLabel: String
+    val wallpaperActiveLabel: String
 }
 
 object EnglishStrings : AppStrings {
@@ -425,6 +505,8 @@ object EnglishStrings : AppStrings {
     override val turnOffPrivate = "Turn Off Private Mode"
     override val addFavoriteTitle = "Add Favorite"
     override val removeFavoriteTitle = "Remove Favorite"
+    override val removeFavoriteMessageFormat = "Remove \"%s\" from your Start Page favorites?"
+    override val restoreDefaultFavorites = "Restore Default Favorites"
     override val favoriteNameLabel = "Name (optional)"
     override val favoriteUrlLabel = "Website URL"
     override val favoriteUrlError = "Enter a valid website address (e.g. example.com)"
@@ -645,14 +727,14 @@ object EnglishStrings : AppStrings {
     override val privateSearchBannerHint = "Searches, cookies, and sites aren't saved to History."
     override val quickAccessTitle = "Quick Access"
     override val searchViaFormat = "Search via %s"
-    override val aiModeTitle = "Raswave AI Mode"
+    override val aiModeTitle = "Raswave AI"
     override val aiModeSubtitle = "Gemini AI Search & Page Assistant"
     override val aiNewChat = "New chat"
     override val aiHistoryTitle = "AI History"
     override val aiClearHistoryAction = "Clear all"
     override val aiNoHistoryMessage = "No saved AI conversations yet."
     override val aiConfirmClearTitle = "Clear AI History?"
-    override val aiConfirmClearMessage = "All saved AI Mode conversations and answers will be permanently removed."
+    override val aiConfirmClearMessage = "All saved Raswave AI conversations and answers will be permanently removed."
     override val aiPromptPlaceholder = "Ask anything or search the web..."
     override val aiSendPrompt = "Send"
     override val aiStopGeneration = "Stop generation"
@@ -685,7 +767,7 @@ object EnglishStrings : AppStrings {
     override val aiConsentApprove = "Allow & Send"
     override val aiConsentRedactedFormat = "%d sensitive pattern(s) automatically redacted by Rust sanitizer."
     override val aiConsentTruncatedNote = "Long page content was truncated to fit safe token limits."
-    override val aiSettingsTitle = "Raswave AI Mode"
+    override val aiSettingsTitle = "Raswave AI"
     override val aiSettingsModelHeader = "Gemini Model"
     override val aiSettingsGroundingTitle = "Google Search Grounding"
     override val aiSettingsGroundingSubtitle = "Attach real-time web sources when answering search queries"
@@ -754,6 +836,84 @@ object EnglishStrings : AppStrings {
     override val frozenTabsLabel = "Frozen Tabs"
     override val diskCacheLabel = "Disk Cache (storage)"
     override val bitmapCacheLabel = "Bitmap Cache (RAM)"
+    override val autoDeepFreezeHeader = "Automatic Deep Freeze"
+    override val autoDeepFreezeTitle = "Auto-Freeze Idle Chromium"
+    override val autoDeepFreezeSubtitle = "Destroys all WebViews 30–60s after leaving active web tabs so Chromium does not stay in RAM."
+    override val autoDeepFreezeDelayLabel = "Idle Delay Before Freeze"
+    override val autoDeepFreezeDelayChipFormat = "%ds"
+    override val autoDeepFreezeFooter = "Timer resets immediately if you return to a web tab. Tabs, history, and scroll positions are preserved."
+    override val autoDeepFreezeStatusFormat = "Auto Deep Freeze: %ds when not browsing"
+    override val freezeAllTabsNowDesc = "Freeze all tabs now"
+    override val onboardingSkip = "Skip"
+    override val onboardingBack = "Back"
+    override val onboardingContinue = "Continue"
+    override val onboardingGetStarted = "Get Started"
+    override val onboardingStartBrowsing = "Start Browsing"
+    override val onboardingStepFormat = "Step %d of %d"
+    override val onboardingWelcomeTitle = "Welcome to Raswave"
+    override val onboardingWelcomeSubtitle = "A quiet, fast browser engineered to stay light on memory."
+    override val onboardingFeaturePrivacy = "Built-in ad and tracker blocking"
+    override val onboardingFeatureMemory = "Deep Freeze releases idle Chromium memory"
+    override val onboardingFeatureRust = "Powered by a lightweight Rust core"
+    override val onboardingSearchTitle = "Choose your search engine"
+    override val onboardingSearchSubtitle = "Pick your default for the address bar. You can change this anytime in Settings."
+    override val onboardingSearchPrivacyHint = "Privacy-first default"
+    override val onboardingThemeTitle = "Make it yours"
+    override val onboardingThemeSubtitle = "Select your appearance. Changes preview live right away."
+    override val onboardingThemeSystem = "System"
+    override val onboardingThemeLight = "Light"
+    override val onboardingThemeDark = "Dark"
+    override val onboardingThemeSystemHint = "Matches device"
+    override val onboardingThemeLightHint = "Bright paper"
+    override val onboardingThemeDarkHint = "True dark"
+    override val onboardingReadyTitle = "Ready to browse"
+    override val onboardingReadySubtitle = "Your preferences are saved. Enjoy a faster, cleaner web."
+    override val onboardingSummaryHeader = "Your Setup"
+    override val onboardingChangeLabel = "Change"
+    override val onboardingDefaultBrowserLabel = "Default browser"
+    override val onboardingDefaultBrowserHint = "Open web links in Raswave"
+    override val onboardingDefaultBrowserSet = "Set"
+    override val onboardingDefaultBrowserActive = "Active"
+    override val restartOnboardingTitle = "Restart Onboarding"
+    override val restartOnboardingSubtitle = "Revisit the welcome setup screens"
+    override val wallpaperStudioTitle = "Wallpaper & Background"
+    override val wallpaperCustomizeAction = "Customize"
+    override val wallpaperTabLibrary = "Library"
+    override val wallpaperTabCustom = "Custom"
+    override val wallpaperTabAdjust = "Adjust"
+    override val wallpaperCategoryAll = "All"
+    override val wallpaperCategoryNature = "Nature"
+    override val wallpaperCategoryAbstract = "Abstract"
+    override val wallpaperCategoryNightSky = "Night Sky"
+    override val wallpaperCategoryMinimal = "Minimal"
+    override val wallpaperCategoryDarkArt = "Dark Art"
+    override val wallpaperDefaultGradients = "Default Gradients"
+    override val wallpaperBuiltinCollection = "Curated Collection"
+    override val wallpaperCustomEmptyTitle = "No custom wallpaper yet"
+    override val wallpaperCustomEmptyHint = "Choose a photo from your device. Stored privately on-device."
+    override val wallpaperCustomFormatsHint = "Supports JPG, PNG, WebP, and AVIF"
+    override val wallpaperImportFromGallery = "Import from Gallery"
+    override val wallpaperReplaceImage = "Replace"
+    override val wallpaperRestoreDefault = "Restore Default"
+    override val wallpaperFullscreenPreview = "Full Preview"
+    override val wallpaperBlurLabel = "Background Blur"
+    override val wallpaperBrightnessLabel = "Brightness"
+    override val wallpaperOverlayLabel = "Overlay Darkness"
+    override val wallpaperOpacityLabel = "Opacity"
+    override val wallpaperScalingLabel = "Image Scaling"
+    override val wallpaperScaleCover = "Cover"
+    override val wallpaperScaleContain = "Contain"
+    override val wallpaperPositionLabel = "Image Position"
+    override val wallpaperPosTop = "Top"
+    override val wallpaperPosCenter = "Center"
+    override val wallpaperPosBottom = "Bottom"
+    override val wallpaperPosLeft = "Left"
+    override val wallpaperPosRight = "Right"
+    override val wallpaperResetLabel = "Reset"
+    override val wallpaperResetAdjustments = "Reset Adjustments"
+    override val wallpaperApplyLabel = "Apply"
+    override val wallpaperProcessingLabel = "Processing image..."
+    override val wallpaperActiveLabel = "Active"
 }
 
 object IndonesianStrings : AppStrings {
@@ -784,6 +944,8 @@ object IndonesianStrings : AppStrings {
     override val turnOffPrivate = "Matikan Mode Privat"
     override val addFavoriteTitle = "Tambah Favorit"
     override val removeFavoriteTitle = "Hapus Favorit"
+    override val removeFavoriteMessageFormat = "Hapus \"%s\" dari favorit Beranda Anda?"
+    override val restoreDefaultFavorites = "Pulihkan Favorit Bawaan"
     override val favoriteNameLabel = "Nama (opsional)"
     override val favoriteUrlLabel = "URL Situs Web"
     override val favoriteUrlError = "Masukkan alamat situs yang valid (misal contoh.com)"
@@ -1004,14 +1166,14 @@ object IndonesianStrings : AppStrings {
     override val privateSearchBannerHint = "Pencarian, cookie, dan situs tidak disimpan ke Riwayat."
     override val quickAccessTitle = "Akses Cepat"
     override val searchViaFormat = "Cari lewat %s"
-    override val aiModeTitle = "Raswave AI Mode"
+    override val aiModeTitle = "Raswave AI"
     override val aiModeSubtitle = "Pencarian AI Gemini & Asisten Halaman"
     override val aiNewChat = "Chat baru"
     override val aiHistoryTitle = "Riwayat AI"
     override val aiClearHistoryAction = "Hapus semua"
     override val aiNoHistoryMessage = "Belum ada percakapan AI yang tersimpan."
     override val aiConfirmClearTitle = "Hapus Riwayat AI?"
-    override val aiConfirmClearMessage = "Seluruh riwayat percakapan dan jawaban AI Mode akan dihapus permanen."
+    override val aiConfirmClearMessage = "Seluruh riwayat percakapan dan jawaban Raswave AI akan dihapus permanen."
     override val aiPromptPlaceholder = "Tanya apa saja atau cari di web..."
     override val aiSendPrompt = "Kirim"
     override val aiStopGeneration = "Hentikan"
@@ -1044,7 +1206,7 @@ object IndonesianStrings : AppStrings {
     override val aiConsentApprove = "Izinkan & Kirim"
     override val aiConsentRedactedFormat = "%d pola sensitif disensor otomatis oleh sanitizer Rust."
     override val aiConsentTruncatedNote = "Isi halaman yang panjang dipotong agar sesuai batas aman."
-    override val aiSettingsTitle = "Raswave AI Mode"
+    override val aiSettingsTitle = "Raswave AI"
     override val aiSettingsModelHeader = "Model Gemini"
     override val aiSettingsGroundingTitle = "Google Search Grounding"
     override val aiSettingsGroundingSubtitle = "Sertakan sumber web waktu nyata saat menjawab pencarian AI"
@@ -1113,6 +1275,84 @@ object IndonesianStrings : AppStrings {
     override val frozenTabsLabel = "Tab Frozen"
     override val diskCacheLabel = "Cache Disk (penyimpanan)"
     override val bitmapCacheLabel = "Cache Bitmap (RAM)"
+    override val autoDeepFreezeHeader = "Deep Freeze Otomatis"
+    override val autoDeepFreezeTitle = "Bekukan Chromium Otomatis"
+    override val autoDeepFreezeSubtitle = "Menghancurkan semua WebView 30–60 detik setelah tidak ada tab web aktif agar Chromium tidak bertahan di RAM."
+    override val autoDeepFreezeDelayLabel = "Jeda Idle Sebelum Beku"
+    override val autoDeepFreezeDelayChipFormat = "%d dtk"
+    override val autoDeepFreezeFooter = "Timer langsung dibatalkan jika Anda kembali membuka tab web. Tab, riwayat, dan posisi scroll tetap aman."
+    override val autoDeepFreezeStatusFormat = "Deep Freeze Otomatis: %d dtk saat tidak browsing"
+    override val freezeAllTabsNowDesc = "Bekukan semua tab sekarang"
+    override val onboardingSkip = "Lewati"
+    override val onboardingBack = "Kembali"
+    override val onboardingContinue = "Lanjutkan"
+    override val onboardingGetStarted = "Mulai"
+    override val onboardingStartBrowsing = "Mulai Menjelajah"
+    override val onboardingStepFormat = "Langkah %d dari %d"
+    override val onboardingWelcomeTitle = "Selamat datang di Raswave"
+    override val onboardingWelcomeSubtitle = "Browser cepat dan tenang yang dirancang hemat memori."
+    override val onboardingFeaturePrivacy = "Pemblokir iklan & pelacak bawaan"
+    override val onboardingFeatureMemory = "Deep Freeze melepas memori Chromium saat idle"
+    override val onboardingFeatureRust = "Didukung inti Rust yang ringan"
+    override val onboardingSearchTitle = "Pilih mesin pencari"
+    override val onboardingSearchSubtitle = "Tentukan pilihan default untuk bilah alamat. Bisa diubah kapan saja di Pengaturan."
+    override val onboardingSearchPrivacyHint = "Default ramah privasi"
+    override val onboardingThemeTitle = "Sesuaikan tampilan"
+    override val onboardingThemeSubtitle = "Pilih tema yang paling nyaman. Perubahan langsung terlihat."
+    override val onboardingThemeSystem = "Sistem"
+    override val onboardingThemeLight = "Terang"
+    override val onboardingThemeDark = "Gelap"
+    override val onboardingThemeSystemHint = "Ikuti perangkat"
+    override val onboardingThemeLightHint = "Kertas terang"
+    override val onboardingThemeDarkHint = "Gelap pekat"
+    override val onboardingReadyTitle = "Siap menjelajah"
+    override val onboardingReadySubtitle = "Preferensi Anda telah tersimpan. Nikmati web yang lebih cepat dan bersih."
+    override val onboardingSummaryHeader = "Pengaturan Anda"
+    override val onboardingChangeLabel = "Ubah"
+    override val onboardingDefaultBrowserLabel = "Browser default"
+    override val onboardingDefaultBrowserHint = "Buka tautan web dengan Raswave"
+    override val onboardingDefaultBrowserSet = "Atur"
+    override val onboardingDefaultBrowserActive = "Aktif"
+    override val restartOnboardingTitle = "Ulangi Onboarding"
+    override val restartOnboardingSubtitle = "Tampilkan kembali panduan awal browser"
+    override val wallpaperStudioTitle = "Wallpaper & Latar"
+    override val wallpaperCustomizeAction = "Kustomisasi"
+    override val wallpaperTabLibrary = "Galeri"
+    override val wallpaperTabCustom = "Kustom"
+    override val wallpaperTabAdjust = "Sesuaikan"
+    override val wallpaperCategoryAll = "Semua"
+    override val wallpaperCategoryNature = "Alam"
+    override val wallpaperCategoryAbstract = "Abstrak"
+    override val wallpaperCategoryNightSky = "Langit Malam"
+    override val wallpaperCategoryMinimal = "Minimal"
+    override val wallpaperCategoryDarkArt = "Gelap"
+    override val wallpaperDefaultGradients = "Gradien Default"
+    override val wallpaperBuiltinCollection = "Koleksi Bawaan"
+    override val wallpaperCustomEmptyTitle = "Belum ada wallpaper kustom"
+    override val wallpaperCustomEmptyHint = "Pilih foto dari perangkat. Disimpan secara privat di perangkat Anda."
+    override val wallpaperCustomFormatsHint = "Mendukung JPG, PNG, WebP, dan AVIF"
+    override val wallpaperImportFromGallery = "Pilih dari Galeri"
+    override val wallpaperReplaceImage = "Ganti"
+    override val wallpaperRestoreDefault = "Kembali ke Default"
+    override val wallpaperFullscreenPreview = "Pratinjau Penuh"
+    override val wallpaperBlurLabel = "Blur Latar"
+    override val wallpaperBrightnessLabel = "Kecerahan"
+    override val wallpaperOverlayLabel = "Gelap Overlay"
+    override val wallpaperOpacityLabel = "Opasitas"
+    override val wallpaperScalingLabel = "Skala Gambar"
+    override val wallpaperScaleCover = "Cover"
+    override val wallpaperScaleContain = "Contain"
+    override val wallpaperPositionLabel = "Posisi Gambar"
+    override val wallpaperPosTop = "Atas"
+    override val wallpaperPosCenter = "Tengah"
+    override val wallpaperPosBottom = "Bawah"
+    override val wallpaperPosLeft = "Kiri"
+    override val wallpaperPosRight = "Kanan"
+    override val wallpaperResetLabel = "Reset"
+    override val wallpaperResetAdjustments = "Reset Penyesuaian"
+    override val wallpaperApplyLabel = "Terapkan"
+    override val wallpaperProcessingLabel = "Memproses gambar..."
+    override val wallpaperActiveLabel = "Aktif"
 }
 
 fun appStringsFor(language: AppLanguage): AppStrings = when (language) {

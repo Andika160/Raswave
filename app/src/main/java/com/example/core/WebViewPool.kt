@@ -399,6 +399,7 @@ class WebViewPool(
     private val destroyedCount = AtomicLong(0L)
     private val rendererGoneCount = AtomicLong(0L)
     private val pendingCacheClearOnNextWebView = AtomicBoolean(false)
+    private val globalTimersPaused = AtomicBoolean(false)
     @Volatile
     private var activeFullscreenTabId: Long? = null
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -574,7 +575,22 @@ class WebViewPool(
         }
     }
 
+    fun areGlobalTimersPaused(): Boolean = globalTimersPaused.get()
+
+    fun ensureTimersResumed() {
+        if (globalTimersPaused.getAndSet(false)) {
+            pool.values.firstOrNull()?.let { wv ->
+                if (!isInstanceDestroyed(wv)) {
+                    runCatching { wv.resumeTimers() }
+                }
+            }
+        }
+    }
+
     fun setAppForeground(isForeground: Boolean, activeTabId: Long) {
+        if (isForeground) {
+            globalTimersPaused.set(false)
+        }
         pool.forEach { (id, wv) ->
             runCatching {
                 if (isForeground && id == activeTabId) {
@@ -587,8 +603,22 @@ class WebViewPool(
                 }
             }
         }
-        if (!isForeground) {
-            pool.values.firstOrNull()?.let { runCatching { it.pauseTimers() } }
+        if (isForeground && pool.isNotEmpty()) {
+            pool.values.firstOrNull()?.let { wv ->
+                if (!isInstanceDestroyed(wv)) {
+                    runCatching { wv.resumeTimers() }
+                }
+            }
+        }
+        if (!isForeground && pool.isNotEmpty()) {
+            pool.values.firstOrNull()?.let { wv ->
+                if (!isInstanceDestroyed(wv)) {
+                    runCatching {
+                        wv.pauseTimers()
+                        globalTimersPaused.set(true)
+                    }
+                }
+            }
         }
     }
 
@@ -626,11 +656,11 @@ class WebViewPool(
             )
             applyRendererPriority(this, isActive = true)
         }
-        if (wasEmpty) {
+        if (wasEmpty || globalTimersPaused.getAndSet(false)) {
             runCatching { wv.resumeTimers() }
-            if (pendingCacheClearOnNextWebView.getAndSet(false)) {
-                runCatching { wv.clearCache(true) }
-            }
+        }
+        if (wasEmpty && pendingCacheClearOnNextWebView.getAndSet(false)) {
+            runCatching { wv.clearCache(true) }
         }
         configureWebView(wv, tab)
         pool[tab.id] = wv
@@ -1990,7 +2020,7 @@ class WebViewPool(
         themedWrappers.remove(tabId)
     }
 
-    private fun destroyWebViewInstance(wv: WebView?, pauseGlobalTimersIfLast: Boolean = false) {
+    private fun destroyWebViewInstance(wv: WebView?) {
         if (wv == null) return
         val identity = System.identityHashCode(wv)
         if (!destroyedIdentityHashes.add(identity)) {
@@ -2001,8 +2031,10 @@ class WebViewPool(
             (wv as? PullAwareWebView)?.clearPullListeners()
             wv.stopLoading()
             wv.onPause()
-            if (pauseGlobalTimersIfLast && pool.isEmpty()) {
-                wv.pauseTimers()
+            if (pool.isEmpty() && globalTimersPaused.getAndSet(false)) {
+                // WebView.pauseTimers() is process-global: never leave Chromium timers paused
+                // after destroying the final browser WebView so SDK WebViews (e.g. reCAPTCHA) keep working.
+                wv.resumeTimers()
             }
             applyRendererPriority(wv, isActive = false)
             wv.setDownloadListener(null)
@@ -2024,7 +2056,7 @@ class WebViewPool(
             callbacks.onHideFullscreen()
         }
         if (wv != null) {
-            destroyWebViewInstance(wv, pauseGlobalTimersIfLast = pool.isEmpty())
+            destroyWebViewInstance(wv)
         }
     }
 

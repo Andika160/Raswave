@@ -53,6 +53,7 @@ import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.SystemUpdate
@@ -591,7 +592,8 @@ fun SettingsScreen(
     onClearAllData: () -> Unit,
     onClearAiHistory: () -> Unit = {},
     aiQuotaSnapshot: AiQuotaSnapshot = AiQuotaSnapshot(),
-    onResetAiUsage: () -> Unit = {}
+    onResetAiUsage: () -> Unit = {},
+    onRestartOnboarding: () -> Unit = {}
 ) {
     val strings = LocalAppStrings.current
     var category by remember { mutableStateOf(SettingsCategory.ROOT) }
@@ -707,6 +709,15 @@ fun SettingsScreen(
                                 )
                                 GroupedSeparator(startPadding = 58.dp)
                                 GroupedNavRow(strings.settingsAdvanced, icon = Icons.Default.Tune, iconTint = MaterialTheme.colorScheme.onSurfaceVariant, onClick = { category = SettingsCategory.ADVANCED })
+                                GroupedSeparator(startPadding = 58.dp)
+                                GroupedNavRow(
+                                    title = strings.restartOnboardingTitle,
+                                    subtitle = strings.restartOnboardingSubtitle,
+                                    icon = Icons.Default.RestartAlt,
+                                    iconTint = MaterialTheme.colorScheme.primary,
+                                    onClick = onRestartOnboarding,
+                                    testTag = "settings_restart_onboarding_row"
+                                )
                                 GroupedSeparator(startPadding = 58.dp)
                                 GroupedNavRow(strings.aboutRaswave, icon = Icons.Default.Info, iconTint = MaterialTheme.colorScheme.onSurfaceVariant, onClick = onOpenAbout)
                             }

@@ -1,0 +1,26 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="64dp"
+    android:height="64dp"
+    android:viewportWidth="64"
+    android:viewportHeight="64">
+    <!-- Clean white background -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M0,0h64v64h-64z" />
+    <!-- Startpage deep indigo-blue upper curve -->
+    <path
+        android:fillColor="#202945"
+        android:pathData="M18,24 C18,17.4 23.6,12 32,12 C39.8,12 45.6,16.5 46.6,22.8 L39.2,24 C38.5,20.7 35.8,18.7 32,18.7 C27.8,18.7 25.4,20.7 25.4,23.5 C25.4,26.2 27.6,27.6 32.8,28.8 L35.2,29.4 L27.6,34.4 C21.6,32.8 18,29.6 18,24 Z" />
+    <!-- Startpage signature vibrant blue lower loop -->
+    <path
+        android:fillColor="#6573FF"
+        android:pathData="M46,40 C46,46.6 40.4,52 32,52 C24.2,52 18.4,47.5 17.4,41.2 L24.8,40 C25.5,43.3 28.2,45.3 32,45.3 C36.2,45.3 38.6,43.3 38.6,40.5 C38.6,37.8 36.4,36.4 31.2,35.2 L28.8,34.6 L36.4,29.6 C42.4,31.2 46,34.4 46,40 Z" />
+    <!-- Interlocking accent fold in mid-ribbon -->
+    <path
+        android:fillColor="#2858F5"
+        android:pathData="M27.6,34.4 L35.2,29.4 L36.4,29.6 L28.8,34.6 Z" />
+    <!-- Subtle cyan highlight dot in upper-right lens motif -->
+    <path
+        android:fillColor="#5CE1E6"
+        android:pathData="M44.5,14.5 A3.5,3.5 0 1,1 44.49,14.5 Z" />
+</vector>

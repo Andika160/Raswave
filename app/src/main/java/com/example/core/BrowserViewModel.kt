@@ -59,7 +59,11 @@ data class BrowserUiState(
     val tabTranslations: Map<Long, TabTranslationState> = emptyMap(),
     val pendingFileChooserRequest: WebFileChooserRequest? = null,
     val pendingContextMenu: WebContextMenuRequest? = null,
-    val installedReleaseChannel: ReleaseChannel? = null
+    val installedReleaseChannel: ReleaseChannel? = null,
+    val onboardingStep: OnboardingStep = OnboardingStep.WELCOME,
+    val onboardingProgressPct: Int = OnboardingStep.WELCOME.progressPct,
+    val onboardingInitialized: Boolean = false,
+    val onboardingFromSettings: Boolean = false
 ) {
     val activeTab: TabItem
         get() = tabs.firstOrNull { it.id == activeTabId } ?: tabs.first()
@@ -126,6 +130,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     val aiController = AiModeController(
         scope = viewModelScope,
         dao = repository.aiConversationDao,
+        inferenceBackend = com.example.core.ai.GeminiAiClient(
+            appCheckRefresher = { com.example.core.ai.forceRefreshAppCheckToken(app) }
+        ),
         settingsProvider = { _uiState.value.settings },
         pageExtractor = { tab ->
             PageContextExtractor.extractFromWebView(
@@ -140,7 +147,13 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             override suspend fun saveUsage(usage: com.example.core.ai.PersistedAiUsage) = repository.saveAiUsage(usage)
             override suspend fun resetUsage() = repository.resetAiUsage()
         },
-        ensureCloudReady = { com.example.core.ai.ensureFirebaseInitialized(app) }
+        ensureCloudReady = {
+            val ready = com.example.core.ai.ensureFirebaseInitialized(app)
+            if (ready && !com.example.core.ai.isAppCheckConfigured()) {
+                com.example.core.ai.configureAppCheck(app, null)
+            }
+            ready
+        }
     )
 
     private val _fullscreenView = MutableStateFlow<View?>(null)
@@ -150,6 +163,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private var filteredFlushJob: Job? = null
     private var blockedFlushJob: Job? = null
     private var idleMonitorJob: Job? = null
+    private var autoDeepFreezeJob: Job? = null
     private var suggestJob: Job? = null
     private val translateJobs = mutableMapOf<Long, Job>()
     private val sessionPersistScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -182,6 +196,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     @Volatile
     private var lastPausedAtMs: Long = 0L
     @Volatile
+    private var nonBrowsingSinceMs: Long = 0L
+    @Volatile
+    private var scheduledAutoFreezeDelayMs: Long = 0L
+    @Volatile
+    internal var autoDeepFreezeDelayOverrideMs: Long? = null
+    @Volatile
     private var coldStartCompleted: Boolean = false
     @Volatile
     private var lastUpdateCheckEpochSecs: Long = 0L
@@ -197,10 +217,23 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun isIdleMonitorRunning(): Boolean = idleMonitorJob?.isActive == true
 
+    fun isAutoDeepFreezeScheduled(): Boolean = autoDeepFreezeJob?.isActive == true
+
     fun currentDeepFreezeState(): DeepFreezeState = currentDeepFreezeState
 
     init {
         viewModelScope.launch {
+            val storedOnboardingCompleted = repository.loadOnboardingCompleted()
+            val hasExistingUserData = if (storedOnboardingCompleted) true else repository.hasExistingUserData()
+            val shouldShowOnboarding = OnboardingManager.shouldShowOnboarding(
+                completed = storedOnboardingCompleted,
+                hasExistingUserData = hasExistingUserData,
+                forceRestart = false
+            )
+            if (!shouldShowOnboarding && !storedOnboardingCompleted && hasExistingUserData) {
+                repository.saveOnboardingCompleted(true)
+            }
+
             val settings = repository.loadSettings()
             val stats = repository.loadStats()
             val cachedReleaseChannel = repository.loadInstalledReleaseChannel(com.example.BuildConfig.VERSION_NAME)
@@ -275,7 +308,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 activeWebViewCount = webViewPool.activeCount(),
                 idleSecs = 0L,
                 forceDeepFreeze = false,
-                protectPinnedAndDirty = true
+                protectPinnedAndDirty = true,
+                isActivelyBrowsing = isAppForeground && initialTabs.firstOrNull { it.id == initialActiveId }?.let { !it.isHome && !it.isSuspended } == true,
+                autoFreezeEnabled = settings.autoDeepFreezeEnabled,
+                autoFreezeDelaySecs = settings.autoDeepFreezeDelaySecs
             )
             currentDeepFreezeState = initialDecision.state
             currentDeepFreezeReason = initialDecision.reason
@@ -290,16 +326,29 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 deepFreezeState = currentDeepFreezeState,
                 deepFreezeReason = currentDeepFreezeReason
             )
+            val initialRoute = if (shouldShowOnboarding && !hadPendingExternal) {
+                ScreenRoute.ONBOARDING
+            } else {
+                ScreenRoute.BROWSER
+            }
+            if (shouldShowOnboarding && hadPendingExternal && !storedOnboardingCompleted) {
+                repository.saveOnboardingCompleted(true)
+            }
             _uiState.update {
                 it.copy(
                     tabs = initialTabs,
                     activeTabId = initialActiveId,
+                    currentRoute = initialRoute,
                     settings = settings,
                     stats = stats.copy(loadedRuleCount = adBlockEngine.loadedRuleCount),
                     deviceMemory = initialMemory,
                     extensions = loadedExtensions,
                     coldStartMs = elapsed,
-                    installedReleaseChannel = cachedReleaseChannel
+                    installedReleaseChannel = cachedReleaseChannel,
+                    onboardingStep = OnboardingStep.WELCOME,
+                    onboardingProgressPct = OnboardingStep.WELCOME.progressPct,
+                    onboardingInitialized = true,
+                    onboardingFromSettings = false
                 )
             }
             refreshInstalledReleaseChannelIfNeeded()
@@ -311,9 +360,11 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             if (isAppForeground && !initialDecision.shouldPauseIdleJobs && initialTabs.any { !it.isHome && !it.isSuspended }) {
                 startIdleMonitor()
             }
+            rescheduleAutoDeepFreezeIfNeeded()
 
-            // Defer background GitHub update check when active tab is loading, during cold paint, or checked recently
+            // Defer background GitHub update check when active tab is loading, during onboarding, cold paint, or checked recently
             launch {
+                if (_uiState.value.currentRoute == ScreenRoute.ONBOARDING) return@launch
                 val nowSecs = System.currentTimeMillis() / 1000L
                 val persistedLastCheck = repository.loadLastUpdateCheckEpochSecs()
                 if (persistedLastCheck > lastUpdateCheckEpochSecs) {
@@ -424,6 +475,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 webViewPool.saveLiveTabState(active.id)
             }
         }
+        if (route == ScreenRoute.AI_MODE) {
+            webViewPool.ensureTimersResumed()
+        }
         _uiState.update {
             it.copy(
                 currentRoute = route,
@@ -436,6 +490,115 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
         if (route == ScreenRoute.ABOUT) {
             refreshInstalledReleaseChannelIfNeeded()
+        }
+        rescheduleAutoDeepFreezeIfNeeded()
+    }
+
+    // ---------- First Launch Onboarding Actions ----------
+
+    fun restartOnboarding() {
+        val decision = OnboardingManager.evaluateTransition(_uiState.value.onboardingStep, OnboardingAction.RESTART)
+        _uiState.update {
+            it.copy(
+                currentRoute = ScreenRoute.ONBOARDING,
+                onboardingStep = decision.nextStep,
+                onboardingProgressPct = decision.progressPct,
+                onboardingInitialized = true,
+                onboardingFromSettings = true,
+                menuSheetVisible = false,
+                shieldSheetVisible = false
+            )
+        }
+        rescheduleAutoDeepFreezeIfNeeded()
+    }
+
+    fun onboardingNext() {
+        val st = _uiState.value
+        val decision = OnboardingManager.evaluateTransition(st.onboardingStep, OnboardingAction.NEXT)
+        applyOnboardingDecision(decision)
+    }
+
+    fun onboardingBack() {
+        val st = _uiState.value
+        if (st.onboardingStep == OnboardingStep.WELCOME && st.onboardingFromSettings) {
+            _uiState.update {
+                it.copy(
+                    currentRoute = ScreenRoute.SETTINGS,
+                    onboardingFromSettings = false
+                )
+            }
+            rescheduleAutoDeepFreezeIfNeeded()
+            return
+        }
+        val decision = OnboardingManager.evaluateTransition(st.onboardingStep, OnboardingAction.BACK)
+        applyOnboardingDecision(decision)
+    }
+
+    fun onboardingSkip() {
+        val st = _uiState.value
+        val decision = OnboardingManager.evaluateTransition(st.onboardingStep, OnboardingAction.SKIP)
+        applyOnboardingDecision(decision)
+    }
+
+    fun onboardingGoToStep(step: OnboardingStep) {
+        _uiState.update {
+            it.copy(
+                onboardingStep = step,
+                onboardingProgressPct = step.progressPct
+            )
+        }
+    }
+
+    fun onboardingSelectSearchEngine(engine: SearchEngine) {
+        val (normalized, _) = OnboardingManager.validateChoices(engine, _uiState.value.settings.themeMode)
+        updateSettings { it.copy(searchEngine = normalized) }
+    }
+
+    fun onboardingSelectTheme(mode: ThemeMode) {
+        val (_, normalized) = OnboardingManager.validateChoices(_uiState.value.settings.searchEngine, mode)
+        updateSettings { it.copy(themeMode = normalized) }
+    }
+
+    fun completeOnboarding() {
+        val decision = OnboardingManager.evaluateTransition(_uiState.value.onboardingStep, OnboardingAction.COMPLETE)
+        applyOnboardingDecision(decision)
+    }
+
+    private fun applyOnboardingDecision(decision: OnboardingDecision) {
+        if (decision.shouldExit) {
+            val st = _uiState.value
+            val (normalizedEngine, normalizedTheme) = OnboardingManager.validateChoices(
+                st.settings.searchEngine,
+                st.settings.themeMode
+            )
+            val normalizedSettings = st.settings.copy(
+                searchEngine = normalizedEngine,
+                themeMode = normalizedTheme
+            )
+            _uiState.update {
+                it.copy(
+                    settings = normalizedSettings,
+                    currentRoute = ScreenRoute.BROWSER,
+                    onboardingStep = OnboardingStep.READY,
+                    onboardingProgressPct = 100,
+                    onboardingInitialized = true,
+                    onboardingFromSettings = false
+                )
+            }
+            viewModelScope.launch {
+                repository.saveSettings(normalizedSettings)
+                if (decision.markCompleted) {
+                    repository.saveOnboardingCompleted(true)
+                }
+            }
+            rescheduleAutoDeepFreezeIfNeeded()
+        } else {
+            _uiState.update {
+                it.copy(
+                    onboardingStep = decision.nextStep,
+                    onboardingProgressPct = decision.progressPct
+                )
+            }
         }
     }
 
@@ -592,6 +755,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             startIdleMonitor()
         }
         enforceMemoryPolicy()
+        rescheduleAutoDeepFreezeIfNeeded()
         persistNormalTabs()
 
         // Asynchronous DoH verification (non-blocking for fast first paint)
@@ -704,6 +868,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             startIdleMonitor()
         }
         replaceTab(tab.copy(isSuspended = false, isLoading = true, loadProgress = 15, lastActiveAt = System.currentTimeMillis()))
+        rescheduleAutoDeepFreezeIfNeeded()
         refreshMemorySnapshot()
     }
 
@@ -717,6 +882,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             startIdleMonitor()
         }
         replaceTab(tab.copy(isSuspended = false, isLoading = true, loadProgress = 10, lastActiveAt = System.currentTimeMillis()))
+        rescheduleAutoDeepFreezeIfNeeded()
         refreshMemorySnapshot()
     }
 
@@ -1815,6 +1981,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         )
         toSuspend.forEach { suspendTab(it) }
         VisualCache.trimMemoryCaches(maxThumbnails = 2, maxFavicons = 16)
+        WallpaperStore.trimMemoryCaches(clearDisplay = true)
         dohResolver.clearCache()
         NativeBridge.trimMemory(15)
         syncDeepFreezeAfterMutation()
@@ -1858,8 +2025,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 tab.copy(isLoading = false, loadProgress = 0)
             }
         }
-        pauseIdleCoroutinesForDeepFreeze()
+        pauseIdleCoroutinesForDeepFreeze(cancelAutoDeepFreeze = true)
         VisualCache.enterDeepFreezeCleanup(retainFaviconKb = 128)
+        WallpaperStore.trimMemoryCaches(clearDisplay = !isAppForeground)
         dohResolver.clearCache()
         NativeBridge.trimMemory(if (userInitiated) 80 else 40)
         currentDeepFreezeState = DeepFreezeState.DEEP_FROZEN
@@ -1896,9 +2064,116 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    private fun pauseIdleCoroutinesForDeepFreeze() {
+    private fun hasLiveWebContent(state: BrowserUiState = _uiState.value): Boolean =
+        state.tabs.any { !it.isHome && !it.isSuspended } || webViewPool.hasActiveWebViews()
+
+    private fun isActivelyBrowsingWeb(state: BrowserUiState = _uiState.value): Boolean {
+        if (!isAppForeground) return false
+        if (state.currentRoute != ScreenRoute.BROWSER) return false
+        val active = state.activeTab
+        return !active.isHome && !active.isSuspended
+    }
+
+    private fun currentNonBrowsingIdleSecs(nowMs: Long = System.currentTimeMillis()): Long {
+        if (isActivelyBrowsingWeb()) return 0L
+        val anchor = nonBrowsingSinceMs
+        if (anchor <= 0L) return 0L
+        return ((nowMs - anchor) / 1000L).coerceAtLeast(0L)
+    }
+
+    private fun cancelAutoDeepFreezeTimer(resetAnchor: Boolean) {
+        autoDeepFreezeJob?.cancel()
+        autoDeepFreezeJob = null
+        scheduledAutoFreezeDelayMs = 0L
+        if (resetAnchor) {
+            nonBrowsingSinceMs = 0L
+        }
+    }
+
+    private fun rescheduleAutoDeepFreezeIfNeeded() {
+        val st = _uiState.value
+        if (!hasLiveWebContent(st) || isActivelyBrowsingWeb(st) || !st.settings.autoDeepFreezeEnabled) {
+            cancelAutoDeepFreezeTimer(resetAnchor = true)
+            return
+        }
+        val now = System.currentTimeMillis()
+        if (nonBrowsingSinceMs <= 0L) {
+            nonBrowsingSinceMs = now
+        }
+        val targetDelayMs = autoDeepFreezeDelayOverrideMs
+            ?: (st.settings.autoDeepFreezeDelaySecs.coerceIn(30L, 60L) * 1000L)
+        if (autoDeepFreezeJob?.isActive == true && scheduledAutoFreezeDelayMs == targetDelayMs) {
+            return
+        }
+        autoDeepFreezeJob?.cancel()
+        scheduledAutoFreezeDelayMs = targetDelayMs
+        autoDeepFreezeJob = viewModelScope.launch {
+            val waitMs = if (autoDeepFreezeDelayOverrideMs != null) {
+                targetDelayMs
+            } else {
+                val elapsed = (System.currentTimeMillis() - nonBrowsingSinceMs).coerceAtLeast(0L)
+                (targetDelayMs - elapsed).coerceAtLeast(0L)
+            }
+            if (waitMs > 0L) {
+                delay(waitMs)
+            }
+            executeAutoDeepFreezeIfStillIdle()
+        }
+    }
+
+    internal suspend fun executeAutoDeepFreezeIfStillIdle() {
+        val st = _uiState.value
+        if (!st.settings.autoDeepFreezeEnabled || !hasLiveWebContent(st) || isActivelyBrowsingWeb(st)) {
+            cancelAutoDeepFreezeTimer(resetAnchor = isActivelyBrowsingWeb(st) || !hasLiveWebContent(st))
+            return
+        }
+        val liveTabs = st.tabs.filter { !it.isHome && !it.isSuspended && webViewPool.getExisting(it.id) != null }
+        liveTabs.forEach { tab ->
+            val busy = kotlinx.coroutines.withTimeoutOrNull(300L) {
+                suspendCancellableCoroutine<Boolean> { cont ->
+                    webViewPool.probeTabUnsavedOrPlayingState(tab.id) { result ->
+                        if (cont.isActive) cont.resumeWith(Result.success(result))
+                    }
+                }
+            } ?: tab.hasUnsavedForm
+            if (busy != tab.hasUnsavedForm) {
+                setTabUnsavedForm(tab.id, busy)
+            }
+        }
+        val refreshed = _uiState.value
+        if (!refreshed.settings.autoDeepFreezeEnabled || !hasLiveWebContent(refreshed) || isActivelyBrowsingWeb(refreshed)) {
+            cancelAutoDeepFreezeTimer(resetAnchor = isActivelyBrowsingWeb(refreshed) || !hasLiveWebContent(refreshed))
+            return
+        }
+        val hasProtectedDirty = refreshed.tabs.any { !it.isHome && !it.isSuspended && it.hasUnsavedForm }
+        if (!hasProtectedDirty) {
+            triggerDeepFreezeNow(userInitiated = false)
+        } else {
+            val cleanDelay = refreshed.settings.autoDeepFreezeDelaySecs.coerceIn(30L, 60L)
+            val decision = MemorySaverManager.evaluateDeepFreeze(
+                tabs = refreshed.tabs,
+                activeTabId = refreshed.activeTabId,
+                isForeground = isAppForeground,
+                pressureLevel = if (refreshed.deviceMemory.isLowMemory) MemoryPressureLevel.CRITICAL else MemoryPressureLevel.NORMAL,
+                activeWebViewCount = webViewPool.activeCount(),
+                idleSecs = cleanDelay,
+                forceDeepFreeze = false,
+                protectPinnedAndDirty = true,
+                isActivelyBrowsing = false,
+                autoFreezeEnabled = true,
+                autoFreezeDelaySecs = cleanDelay
+            )
+            applyDeepFreezeDecision(decision)
+            refreshMemorySnapshot()
+        }
+    }
+
+    private fun pauseIdleCoroutinesForDeepFreeze(cancelAutoDeepFreeze: Boolean = true) {
         idleMonitorJob?.cancel()
         idleMonitorJob = null
+        if (cancelAutoDeepFreeze) {
+            cancelAutoDeepFreezeTimer(resetAnchor = true)
+        }
         suggestJob?.cancel()
         suggestJob = null
         translateJobs.values.forEach { it.cancel() }
@@ -1909,15 +2184,19 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     private fun syncDeepFreezeAfterMutation(idleSecs: Long = 0L, trimLevel: Int = 0) {
         val st = _uiState.value
+        val effectiveIdleSecs = maxOf(idleSecs, currentNonBrowsingIdleSecs())
         val decision = MemorySaverManager.evaluateDeepFreeze(
             tabs = st.tabs,
             activeTabId = st.activeTabId,
             isForeground = isAppForeground,
             pressureLevel = if (st.deviceMemory.isLowMemory) MemoryPressureLevel.CRITICAL else MemoryPressureLevel.NORMAL,
             activeWebViewCount = webViewPool.activeCount(),
-            idleSecs = idleSecs,
+            idleSecs = effectiveIdleSecs,
             forceDeepFreeze = false,
-            protectPinnedAndDirty = true
+            protectPinnedAndDirty = true,
+            isActivelyBrowsing = isActivelyBrowsingWeb(st),
+            autoFreezeEnabled = st.settings.autoDeepFreezeEnabled,
+            autoFreezeDelaySecs = st.settings.autoDeepFreezeDelaySecs
         )
         applyDeepFreezeDecision(decision)
     }
@@ -1955,10 +2234,11 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             VisualCache.enterDeepFreezeCleanup(retainFaviconKb = if (decision.state == DeepFreezeState.DEEP_FROZEN) 128 else 512)
         }
         if (decision.shouldPauseIdleJobs || decision.state == DeepFreezeState.DEEP_FROZEN) {
-            pauseIdleCoroutinesForDeepFreeze()
+            pauseIdleCoroutinesForDeepFreeze(cancelAutoDeepFreeze = decision.state == DeepFreezeState.DEEP_FROZEN)
         } else if (isAppForeground && idleMonitorJob?.isActive != true) {
             startIdleMonitor()
         }
+        rescheduleAutoDeepFreezeIfNeeded()
     }
 
     fun clearAppCacheOnly() {
@@ -1971,6 +2251,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 MemorySaverManager.clearAppCache(app)
             }
             VisualCache.clearMemoryCaches()
+            WallpaperStore.trimMemoryCaches(clearDisplay = false)
             dohResolver.clearCache()
             NativeBridge.trimMemory(5)
             // Allow Chromium's async clearCache(true) IO thread to flush deleted HTTP cache files
@@ -1992,14 +2273,28 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun setCustomWallpaperFromUri(uri: Uri) {
         viewModelScope.launch {
+            val longest = maxOf(
+                app.resources.displayMetrics.widthPixels,
+                app.resources.displayMetrics.heightPixels
+            )
+            val maxDim = WallpaperCatalog.recommendMaxDimension(
+                screenLongestPx = longest,
+                isThumbnail = false,
+                lowRamMode = _uiState.value.settings.lowRamMode
+            )
             val savedPath = withContext(Dispatchers.IO) {
-                WallpaperStore.saveCustomWallpaper(app, uri)
+                WallpaperStore.saveCustomWallpaper(app, uri, maxDimension = maxDim)
             }
             val strings = appStringsFor(_uiState.value.settings.language)
             if (savedPath.isNullOrBlank()) {
                 showToast(strings.wallpaperFailed)
             } else {
-                updateSettings { it.copy(customWallpaperPath = savedPath) }
+                updateSettings {
+                    it.copy(
+                        customWallpaperPath = savedPath,
+                        wallpaperSource = WallpaperSourceType.CUSTOM
+                    )
+                }
                 showToast(strings.wallpaperUpdated)
             }
         }
@@ -2012,7 +2307,16 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 WallpaperStore.clearCustomWallpaper(app, currentPath)
             }
             val strings = appStringsFor(_uiState.value.settings.language)
-            updateSettings { it.copy(customWallpaperPath = "") }
+            updateSettings {
+                it.copy(
+                    customWallpaperPath = "",
+                    wallpaperSource = if (it.wallpaperSource == WallpaperSourceType.CUSTOM) {
+                        WallpaperSourceType.NONE
+                    } else {
+                        it.wallpaperSource
+                    }
+                )
+            }
             showToast(strings.wallpaperRemoved)
         }
     }
@@ -2058,9 +2362,15 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             isForeground = isAppForeground,
             pressureLevel = if (currentState.deviceMemory.isLowMemory) MemoryPressureLevel.CRITICAL else MemoryPressureLevel.NORMAL,
             activeWebViewCount = webViewPool.activeCount(),
-            idleSecs = if (!isAppForeground && lastPausedAtMs > 0L) ((System.currentTimeMillis() - lastPausedAtMs) / 1000L).coerceAtLeast(0L) else 0L,
+            idleSecs = maxOf(
+                if (!isAppForeground && lastPausedAtMs > 0L) ((System.currentTimeMillis() - lastPausedAtMs) / 1000L).coerceAtLeast(0L) else 0L,
+                currentNonBrowsingIdleSecs()
+            ),
             forceDeepFreeze = false,
-            protectPinnedAndDirty = true
+            protectPinnedAndDirty = true,
+            isActivelyBrowsing = isActivelyBrowsingWeb(currentState),
+            autoFreezeEnabled = currentState.settings.autoDeepFreezeEnabled,
+            autoFreezeDelaySecs = currentState.settings.autoDeepFreezeDelaySecs
         )
         currentDeepFreezeState = decision.state
         currentDeepFreezeReason = decision.reason
@@ -2131,8 +2441,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun onAppPaused() {
         isAppForeground = false
-        pauseIdleCoroutinesForDeepFreeze()
-        lastPausedAtMs = System.currentTimeMillis()
+        val now = System.currentTimeMillis()
+        if (nonBrowsingSinceMs <= 0L) {
+            nonBrowsingSinceMs = now
+        }
+        lastPausedAtMs = now
+        pauseIdleCoroutinesForDeepFreeze(cancelAutoDeepFreeze = false)
         saveSessionOnBackground()
         webViewPool.setAppForeground(isForeground = false, activeTabId = _uiState.value.activeTabId)
         syncDeepFreezeAfterMutation(idleSecs = 0L, trimLevel = 20)
@@ -2273,6 +2587,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         if (plan.shouldTrimCaches) {
             VisualCache.clearThumbnails()
             VisualCache.trimMemoryCaches(plan.maxThumbnails, plan.maxFavicons)
+            WallpaperStore.trimMemoryCaches(clearDisplay = !isAppForeground)
             NativeBridge.recordDiagnosticEvent("MEMORY", "trim=${plan.pressureLevel.code} tier=${plan.deviceTier}")
         } else {
             VisualCache.trimMemoryCaches(plan.maxThumbnails, plan.maxFavicons)
@@ -2280,7 +2595,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val updatedTabs = if (suspendSet.isEmpty()) state.tabs else {
             state.tabs.map { if (it.id in suspendSet) it.copy(isSuspended = true, isLoading = false, loadProgress = 0) else it }
         }
-        val idleSecs = if (!isAppForeground && lastPausedAtMs > 0L) ((System.currentTimeMillis() - lastPausedAtMs) / 1000L).coerceAtLeast(0L) else 0L
+        val idleSecs = maxOf(
+            if (!isAppForeground && lastPausedAtMs > 0L) ((System.currentTimeMillis() - lastPausedAtMs) / 1000L).coerceAtLeast(0L) else 0L,
+            currentNonBrowsingIdleSecs()
+        )
         val dfDecision = MemorySaverManager.evaluateDeepFreeze(
             tabs = updatedTabs,
             activeTabId = state.activeTabId,
@@ -2289,7 +2607,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             activeWebViewCount = webViewPool.activeCount(),
             idleSecs = idleSecs,
             forceDeepFreeze = false,
-            protectPinnedAndDirty = true
+            protectPinnedAndDirty = true,
+            isActivelyBrowsing = isActivelyBrowsingWeb(state.copy(tabs = updatedTabs)),
+            autoFreezeEnabled = state.settings.autoDeepFreezeEnabled,
+            autoFreezeDelaySecs = state.settings.autoDeepFreezeDelaySecs
         )
         _uiState.update { st ->
             st.copy(tabs = updatedTabs, deviceMemory = mem)
@@ -2940,6 +3261,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     override fun onCleared() {
         idleMonitorJob?.cancel()
+        autoDeepFreezeJob?.cancel()
         statsPersistJob?.cancel()
         filteredFlushJob?.cancel()
         blockedFlushJob?.cancel()

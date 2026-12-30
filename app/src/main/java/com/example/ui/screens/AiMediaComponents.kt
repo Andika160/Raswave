@@ -58,6 +58,7 @@ import com.example.core.ai.AiImageAttachment
 import com.example.core.ai.AiMediaHelper
 import com.example.core.ai.GeminiAiClient
 import com.example.core.ai.ensureFirebaseInitialized
+import com.example.core.ai.forceRefreshAppCheckToken
 import com.example.ui.theme.LocalAppStrings
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -288,7 +289,11 @@ class AiSpeechController(
                 if (!ensureFirebaseInitialized(appCtx)) {
                     throw IllegalStateException("Firebase not initialized")
                 }
-                val wavBytes = GeminiAiClient.synthesizeSpeech(cleanText, language)
+                val wavBytes = GeminiAiClient.synthesizeSpeech(
+                    text = cleanText,
+                    language = language,
+                    onAppCheckRefresh = { forceRefreshAppCheckToken(appCtx) }
+                )
                 if (wavBytes.isEmpty()) {
                     throw IllegalStateException("Empty Gemini TTS audio")
                 }

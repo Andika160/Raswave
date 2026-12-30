@@ -705,7 +705,7 @@ class AiModeController(
             "Respond in the user's language (default English)."
         }
         return buildString {
-            appendLine("You are Raswave AI Mode, a concise, accurate, privacy-respecting browser assistant integrated into Raswave.")
+            appendLine("You are Raswave AI, a concise, accurate, privacy-respecting browser assistant integrated into Raswave.")
             appendLine(langHint)
             appendLine("Structure answers cleanly with short paragraphs and bullet points when helpful.")
             if (groundingEnabled) {
@@ -803,9 +803,9 @@ class AiModeController(
                     }
                 "429" in combinedLower || "quota" in combinedLower || "rate limit" in combinedLower || "resource_exhausted" in combinedLower ->
                     if (lang == AppLanguage.INDONESIAN) {
-                        "Kuota Gemini API untuk proyek Firebase ini sedang penuh atau belum tersedia pada paket gratis. Coba ganti model ke Gemini 3.5 Flash-Lite di Pengaturan → Raswave AI Mode, tunggu beberapa saat, atau periksa paket & penagihan proyek Anda.\nDetail: $detail"
+                        "Kuota Gemini API untuk proyek Firebase ini sedang penuh atau belum tersedia pada paket gratis. Coba ganti model ke Gemini 3.5 Flash-Lite di Pengaturan → Raswave AI, tunggu beberapa saat, atau periksa paket & penagihan proyek Anda.\nDetail: $detail"
                     } else {
-                        "Gemini API quota reached or unavailable on this plan. Try switching to Gemini 3.5 Flash-Lite in Settings → Raswave AI Mode, wait a moment, or check your Firebase project plan and billing.\nDetail: $detail"
+                        "Gemini API quota reached or unavailable on this plan. Try switching to Gemini 3.5 Flash-Lite in Settings → Raswave AI, wait a moment, or check your Firebase project plan and billing.\nDetail: $detail"
                     }
                 GeminiAiClient.isStreamDecodeOrTruncatedFailure(e) ->
                     if (lang == AppLanguage.INDONESIAN) {
