@@ -656,7 +656,8 @@ class MainActivity : ComponentActivity() {
                                     onDismissAttachmentSheet = { viewModel.aiController.setAttachmentSheetVisible(false) },
                                     onImageSelected = viewModel.aiController::setAttachedImage,
                                     onClearAttachedImage = viewModel.aiController::clearAttachedImage,
-                                    onShowStatusNote = viewModel.aiController::showStatusNote
+                                    onShowStatusNote = viewModel.aiController::showStatusNote,
+                                    onRetryLastError = viewModel.aiController::retryLastFailedRequest
                                 )
                             }
 

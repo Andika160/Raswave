@@ -2,9 +2,7 @@ package com.example.core.ai
 
 import android.util.Log
 import com.example.core.AppLanguage
-import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
-import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.Content
 import com.google.firebase.ai.type.InlineDataPart
 import com.google.firebase.ai.type.PublicPreviewAPI
@@ -139,7 +137,7 @@ class GeminiAiClient(
     ): GenerativeModel {
         val sysContent = content { text(systemInstructionText) }
         val toolsList = if (groundingEnabled) listOf(Tool.googleSearch()) else null
-        return Firebase.ai.generativeModel(
+        return getSharedFirebaseAi().generativeModel(
             modelName = modelOption.modelId,
             generationConfig = generationConfig {
                 temperature = 0.4f
@@ -692,11 +690,13 @@ class GeminiAiClient(
         }
 
         internal fun isAppCheckFailure(e: Throwable): Boolean {
+            if (e is AppCheckTokenUnavailableException) return true
             val chain = collectCauseChain(e)
+            if (chain.any { it is AppCheckTokenUnavailableException }) return true
             val combined = combinedCauseMessages(chain).lowercase()
             return "app check" in combined ||
                 "appcheck" in combined ||
-                ("403" in combined && ("token" in combined || "attestation" in combined || "firebase" in combined))
+                ("403" in combined && ("token" in combined || "attestation" in combined))
         }
 
         internal fun isNetworkFailure(e: Throwable): Boolean {
@@ -732,6 +732,8 @@ class GeminiAiClient(
                 "failed to connect" in msg ||
                 "network unavailable" in msg ||
                 "network is unreachable" in msg ||
+                "firebasenetworkexception" in msg ||
+                "network error" in msg ||
                 "internet connection" in msg
         }
 
@@ -776,7 +778,7 @@ class GeminiAiClient(
             }
 
             suspend fun callOnce(): ByteArray {
-                val model = Firebase.ai.generativeModel(
+                val model = getSharedFirebaseAi().generativeModel(
                     modelName = TTS_MODEL_ID,
                     generationConfig = config
                 )
@@ -827,7 +829,7 @@ class GeminiAiClient(
             }
 
             suspend fun callOnce(): String {
-                val model = Firebase.ai.generativeModel(
+                val model = getSharedFirebaseAi().generativeModel(
                     modelName = GeminiModelOption.FLASH_LITE.modelId,
                     generationConfig = generationConfig {
                         temperature = 0.0f

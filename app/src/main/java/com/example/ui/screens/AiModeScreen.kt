@@ -78,6 +78,7 @@ import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Public
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Stop
@@ -196,7 +197,8 @@ fun AiModeScreen(
     onDismissAttachmentSheet: () -> Unit = {},
     onImageSelected: (AiImageAttachment?) -> Unit = {},
     onClearAttachedImage: () -> Unit = {},
-    onShowStatusNote: (String) -> Unit = {}
+    onShowStatusNote: (String) -> Unit = {},
+    onRetryLastError: () -> Unit = {}
 ) {
     val strings = LocalAppStrings.current
     val context = LocalContext.current
@@ -675,6 +677,7 @@ fun AiModeScreen(
                                 attachmentLabel = message.attachmentLabel
                             )
                         } else {
+                            val isLastMessage = message.id == aiState.messages.lastOrNull()?.id
                             AiAnswerCard(
                                 message = message,
                                 groundingEnabledSetting = settings.aiSearchGroundingEnabled,
@@ -684,7 +687,12 @@ fun AiModeScreen(
                                     speechController.toggleSpeak(message.id, message.content, settings.language)
                                 },
                                 onOpenSourceUrl = onOpenSourceUrl,
-                                onSelectFollowUp = { q -> if (!aiState.isBusy) onSubmitPrompt(q) }
+                                onSelectFollowUp = { q -> if (!aiState.isBusy) onSubmitPrompt(q) },
+                                onRetry = if (message.isError && isLastMessage && aiState.canRetryLastError && !aiState.isBusy) {
+                                    onRetryLastError
+                                } else {
+                                    null
+                                }
                             )
                         }
                     }
@@ -1796,7 +1804,8 @@ private fun AiAnswerCard(
     isLoadingSpeech: Boolean,
     onToggleSpeak: () -> Unit,
     onOpenSourceUrl: (String) -> Unit,
-    onSelectFollowUp: (String) -> Unit
+    onSelectFollowUp: (String) -> Unit,
+    onRetry: (() -> Unit)? = null
 ) {
     val strings = LocalAppStrings.current
     val pulseTransition = rememberInfiniteTransition(label = "ai_streaming_pulse")
@@ -1911,6 +1920,34 @@ private fun AiAnswerCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.alpha(pulseAlpha)
                 )
+            }
+
+            if (message.isError && !message.isStreaming && onRetry != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    TextButton(
+                        onClick = onRetry,
+                        colors = ButtonDefaults.textButtonColors(
+                            contentColor = ThreatRedDark
+                        ),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("ai_retry_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Refresh,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = strings.retryLabel,
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                    }
+                }
             }
 
             // Verified Source Cards (strictly from real API grounding metadata)

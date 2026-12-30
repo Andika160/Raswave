@@ -154,6 +154,17 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 com.example.core.ai.configureAppCheck(app, null)
             }
             ready
+        },
+        ensureAppCheckReady = {
+            val initial = com.example.core.ai.ensureAppCheckTokenReady(app, forceRefresh = false)
+            if (initial is com.example.core.ai.AppCheckReadiness.TokenUnavailable &&
+                !initial.reason.contains("network", ignoreCase = true) &&
+                !initial.reason.contains("unable to resolve host", ignoreCase = true)
+            ) {
+                com.example.core.ai.ensureAppCheckTokenReady(app, forceRefresh = true)
+            } else {
+                initial
+            }
         }
     )
 

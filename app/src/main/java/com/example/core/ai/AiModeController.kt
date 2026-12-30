@@ -32,8 +32,18 @@ class AiModeController(
     private val settingsProvider: () -> BrowserSettings,
     private val pageExtractor: suspend (TabItem) -> ExtractedPageContext,
     private val usageStore: AiUsageStore? = null,
-    private val ensureCloudReady: () -> Boolean = { true }
+    private val ensureCloudReady: () -> Boolean = { true },
+    private val ensureAppCheckReady: suspend () -> AppCheckReadiness = { AppCheckReadiness.Ready }
 ) {
+    private data class FailedAiRequest(
+        val rawPrompt: String,
+        val mode: AiMode,
+        val pageContexts: List<ExtractedPageContext>,
+        val isPrivateContext: Boolean,
+        val userConsentedPageSend: Boolean,
+        val attachedImage: AiImageAttachment?
+    )
+
     private val _state = MutableStateFlow(
         AiModeUiState(
             isUsingRustCore = AiCoreEngine.isNativeRustActive,
@@ -46,6 +56,7 @@ class AiModeController(
 
     private var generationJob: Job? = null
     private var lastContextIsPrivate: Boolean = false
+    private var lastFailedRequest: FailedAiRequest? = null
     private var cachedUsage: PersistedAiUsage = PersistedAiUsage()
 
     init {
@@ -64,6 +75,7 @@ class AiModeController(
     fun newConversation() {
         cancelGeneration()
         lastContextIsPrivate = false
+        lastFailedRequest = null
         _state.update {
             AiModeUiState(
                 activeMode = AiMode.SEARCH,
@@ -184,6 +196,7 @@ class AiModeController(
         val job = generationJob
         generationJob = null
         job?.cancel()
+        lastFailedRequest = null
         _state.update { st ->
             val updatedMessages = st.messages.map { msg ->
                 if (msg.isStreaming) {
@@ -192,9 +205,41 @@ class AiModeController(
             }.filter { it.role == "user" || it.content.isNotBlank() || it.isError }
             st.copy(
                 messages = updatedMessages,
-                generationStatus = AiGenerationStatus.Idle
+                generationStatus = AiGenerationStatus.Idle,
+                canRetryLastError = false
             )
         }
+    }
+
+    fun retryLastFailedRequest() {
+        if (_state.value.isBusy) return
+        val failed = lastFailedRequest ?: return
+        lastFailedRequest = null
+        _state.update { st ->
+            val trimmedMessages = if (
+                st.messages.size >= 2 &&
+                st.messages.last().isError &&
+                st.messages[st.messages.lastIndex - 1].role == "user"
+            ) {
+                st.messages.dropLast(2)
+            } else {
+                st.messages
+            }
+            st.copy(
+                messages = trimmedMessages,
+                canRetryLastError = false,
+                statusNote = null
+            )
+        }
+        runInference(
+            rawPrompt = failed.rawPrompt,
+            mode = failed.mode,
+            pageContexts = failed.pageContexts,
+            isPrivateContext = failed.isPrivateContext,
+            userConsentedPageSend = failed.userConsentedPageSend,
+            attachedImage = failed.attachedImage,
+            isRetry = true
+        )
     }
 
     fun openConversation(conversationId: Long) {
@@ -215,6 +260,7 @@ class AiModeController(
                 )
             }
             lastContextIsPrivate = false
+            lastFailedRequest = null
             _state.update {
                 it.copy(
                     activeConversationId = conv.id,
@@ -222,7 +268,8 @@ class AiModeController(
                     messages = mapped,
                     historySheetVisible = false,
                     generationStatus = AiGenerationStatus.Idle,
-                    attachedPageSummary = conv.pageTitle.ifBlank { null }
+                    attachedPageSummary = conv.pageTitle.ifBlank { null },
+                    canRetryLastError = false
                 )
             }
         }
@@ -401,9 +448,11 @@ class AiModeController(
         pageContexts: List<ExtractedPageContext>,
         isPrivateContext: Boolean,
         userConsentedPageSend: Boolean,
-        attachedImage: AiImageAttachment? = null
+        attachedImage: AiImageAttachment? = null,
+        isRetry: Boolean = false
     ) {
         if (_state.value.isBusy) return
+        lastFailedRequest = null
         val settings = settingsProvider()
         val lang = settings.language
         val modelOption = GeminiModelOption.fromModelId(settings.aiModelId)
@@ -482,12 +531,21 @@ class AiModeController(
         )
 
         val attachedLabel = pageContexts.joinToString(" • ") { it.title.ifBlank { it.url } }.ifBlank { null }
+        val retryPayload = FailedAiRequest(
+            rawPrompt = rawPrompt,
+            mode = mode,
+            pageContexts = pageContexts,
+            isPrivateContext = isPrivateContext,
+            userConsentedPageSend = userConsentedPageSend,
+            attachedImage = attachedImage
+        )
         _state.update { st ->
             st.copy(
                 activeMode = mode,
                 attachedPageSummary = attachedLabel ?: st.attachedPageSummary,
                 attachedImage = if (attachedImage != null) null else st.attachedImage,
                 statusNote = null,
+                canRetryLastError = false,
                 messages = st.messages + userMessage + placeholderModelMsg,
                 generationStatus = if (groundingEnabled) {
                     AiGenerationStatus.Searching
@@ -505,7 +563,7 @@ class AiModeController(
         }
         generationJob = scope.launch {
             var convId = _state.value.activeConversationId
-            if (shouldPersist) {
+            if (shouldPersist && !isRetry) {
                 convId = ensureConversationPersisted(
                     existingId = convId,
                     title = persistedUserText.take(64),
@@ -525,6 +583,15 @@ class AiModeController(
             try {
                 if (!ensureCloudReady()) {
                     throw IllegalStateException("Default FirebaseApp is not initialized")
+                }
+                when (val readiness = ensureAppCheckReady()) {
+                    AppCheckReadiness.Ready -> Unit
+                    AppCheckReadiness.FirebaseNotInitialized ->
+                        throw IllegalStateException("Default FirebaseApp is not initialized")
+                    AppCheckReadiness.ProviderNotInstalled ->
+                        throw AppCheckTokenUnavailableException("Firebase App Check provider is not installed")
+                    is AppCheckReadiness.TokenUnavailable ->
+                        throw AppCheckTokenUnavailableException(readiness.reason)
                 }
                 recordRequestAttempt(groundingUsed = groundingEnabled)
                 val result = inferenceBackend.streamAnswer(
@@ -564,7 +631,8 @@ class AiModeController(
                     } else {
                         "Model returned an empty response. Please try again."
                     }
-                    markStreamError(placeholderModelMsg.id, emptyMsg)
+                    lastFailedRequest = retryPayload
+                    markStreamError(placeholderModelMsg.id, emptyMsg, canRetry = true)
                     return@launch
                 }
 
@@ -585,11 +653,13 @@ class AiModeController(
                 } else {
                     null
                 }
+                lastFailedRequest = null
                 _state.update { st ->
                     st.copy(
                         messages = st.messages.map { msg -> if (msg.id == placeholderModelMsg.id) finalized else msg },
                         generationStatus = AiGenerationStatus.Idle,
-                        statusNote = fallbackNote ?: st.statusNote
+                        statusNote = fallbackNote ?: st.statusNote,
+                        canRetryLastError = false
                     )
                 }
 
@@ -620,27 +690,22 @@ class AiModeController(
                 } else {
                     "AI generation timed out. Please check your connection and try again."
                 }
-                markStreamError(placeholderModelMsg.id, msg)
+                lastFailedRequest = retryPayload
+                markStreamError(placeholderModelMsg.id, msg, canRetry = true)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "AI generation failed", e)
-                val chain = GeminiAiClient.collectCauseChain(e)
-                val combinedLower = GeminiAiClient.combinedCauseMessages(chain).lowercase()
                 val detail = GeminiAiClient.extractBestErrorDetail(e)
-                val outcomeStatus = if (
-                    "429" in combinedLower ||
-                    "quota" in combinedLower ||
-                    "rate limit" in combinedLower ||
-                    "resource_exhausted" in combinedLower
-                ) {
+                val outcomeStatus = if (classifyAiError(e) == AiErrorCategory.GEMINI_QUOTA_EXCEEDED) {
                     AiServerQuotaStatus.RATE_LIMITED_429
                 } else {
                     AiServerQuotaStatus.ERROR
                 }
                 recordServerOutcome(outcomeStatus, detail)
                 val msg = formatUserFacingError(e, lang)
-                markStreamError(placeholderModelMsg.id, msg)
+                lastFailedRequest = retryPayload
+                markStreamError(placeholderModelMsg.id, msg, canRetry = true)
             } finally {
                 generationJob = null
                 refreshQuotaSnapshot()
@@ -648,7 +713,7 @@ class AiModeController(
         }
     }
 
-    private fun markStreamError(targetId: Long, errorMessage: String) {
+    private fun markStreamError(targetId: Long, errorMessage: String, canRetry: Boolean = false) {
         _state.update { st ->
             st.copy(
                 messages = st.messages.map { msg ->
@@ -660,7 +725,8 @@ class AiModeController(
                         )
                     } else msg
                 },
-                generationStatus = AiGenerationStatus.Error(errorMessage)
+                generationStatus = AiGenerationStatus.Error(errorMessage),
+                canRetryLastError = canRetry
             )
         }
     }
@@ -777,46 +843,126 @@ class AiModeController(
         else -> ""
     }
 
+    enum class AiErrorCategory {
+        FIREBASE_INIT_FAILURE,
+        APP_CHECK_TOKEN_UNAVAILABLE,
+        APP_CHECK_TOKEN_INVALID,
+        NETWORK_ERROR,
+        GEMINI_QUOTA_EXCEEDED,
+        MODEL_UNAVAILABLE,
+        GEMINI_PERMISSION_DENIED,
+        STREAM_INTERRUPTED,
+        UNKNOWN
+    }
+
     companion object {
-        internal fun formatUserFacingError(e: Throwable, lang: AppLanguage): String {
+        internal fun classifyAiError(e: Throwable): AiErrorCategory {
             val chain = GeminiAiClient.collectCauseChain(e)
             val combinedLower = GeminiAiClient.combinedCauseMessages(chain).lowercase()
-            val detail = GeminiAiClient.extractBestErrorDetail(e).take(180)
             return when {
-                "firebaseapp is not initialized" in combinedLower || "default firebaseapp" in combinedLower ->
-                    if (lang == AppLanguage.INDONESIAN) {
-                        "Firebase belum terinisialisasi di APK ini. Pastikan file app/google-services.json ikut terpaket pada build lalu instal ulang pembaruan."
-                    } else {
-                        "Firebase is not initialized in this build. Make sure app/google-services.json is bundled, then reinstall the updated build."
-                    }
+                "firebaseapp is not initialized" in combinedLower ||
+                    "default firebaseapp" in combinedLower ||
+                    "failed to initialize firebase" in combinedLower ->
+                    AiErrorCategory.FIREBASE_INIT_FAILURE
                 GeminiAiClient.isNetworkFailure(e) ->
+                    AiErrorCategory.NETWORK_ERROR
+                e is AppCheckTokenUnavailableException ||
+                    chain.any { it is AppCheckTokenUnavailableException } ||
+                    "provider is not installed" in combinedLower ||
+                    "placeholder attestation token" in combinedLower ||
+                    "app check token request timed out" in combinedLower ||
+                    "token unavailable" in combinedLower ||
+                    "failed to get app check token" in combinedLower ->
+                    AiErrorCategory.APP_CHECK_TOKEN_UNAVAILABLE
+                "app check" in combinedLower ||
+                    "appcheck" in combinedLower ||
+                    "attestation" in combinedLower ||
+                    "recaptcha" in combinedLower ||
+                    ("403" in combinedLower && "token" in combinedLower) ->
+                    AiErrorCategory.APP_CHECK_TOKEN_INVALID
+                "429" in combinedLower ||
+                    "quota" in combinedLower ||
+                    "rate limit" in combinedLower ||
+                    "resource_exhausted" in combinedLower ||
+                    "resource exhausted" in combinedLower ->
+                    AiErrorCategory.GEMINI_QUOTA_EXCEEDED
+                "404" in combinedLower ||
+                    "not_found" in combinedLower ||
+                    "model is not found" in combinedLower ||
+                    "model not found" in combinedLower ||
+                    ("model" in combinedLower &&
+                        ("unavailable" in combinedLower ||
+                            "deprecated" in combinedLower ||
+                            "not supported" in combinedLower ||
+                            "does not exist" in combinedLower)) ->
+                    AiErrorCategory.MODEL_UNAVAILABLE
+                "403" in combinedLower ||
+                    "permission_denied" in combinedLower ||
+                    "permission denied" in combinedLower ||
+                    "api has not been used" in combinedLower ||
+                    "forbidden" in combinedLower ->
+                    AiErrorCategory.GEMINI_PERMISSION_DENIED
+                GeminiAiClient.isStreamDecodeOrTruncatedFailure(e) ->
+                    AiErrorCategory.STREAM_INTERRUPTED
+                else -> AiErrorCategory.UNKNOWN
+            }
+        }
+
+        internal fun formatUserFacingError(e: Throwable, lang: AppLanguage): String {
+            val detail = GeminiAiClient.extractBestErrorDetail(e).take(180)
+            return when (classifyAiError(e)) {
+                AiErrorCategory.FIREBASE_INIT_FAILURE ->
+                    if (lang == AppLanguage.INDONESIAN) {
+                        "Firebase belum terinisialisasi pada build ini. Pastikan app/google-services.json ikut terpaket dan instal ulang pembaruan.\nDetail: $detail"
+                    } else {
+                        "Firebase is not initialized in this build. Make sure app/google-services.json is bundled and reinstall the update.\nDetail: $detail"
+                    }
+                AiErrorCategory.APP_CHECK_TOKEN_UNAVAILABLE ->
+                    if (lang == AppLanguage.INDONESIAN) {
+                        "Token Firebase App Check belum tersedia. Periksa layanan Google Play Integrity (release) atau registrasi debug token (debug), lalu coba lagi.\nDetail: $detail"
+                    } else {
+                        "Firebase App Check token is unavailable. Verify Google Play Integrity (release) or debug token registration (debug), then retry.\nDetail: $detail"
+                    }
+                AiErrorCategory.APP_CHECK_TOKEN_INVALID ->
+                    if (lang == AppLanguage.INDONESIAN) {
+                        "Token Firebase App Check tidak valid (HTTP 403). Pastikan aplikasi terdaftar di App Check (Play Integrity / debug token), SHA-256 sesuai, dan replay protection didukung.\nDetail: $detail"
+                    } else {
+                        "Firebase App Check token is invalid (HTTP 403). Verify App Check registration (Play Integrity / debug token), signing SHA-256, and replay protection setup.\nDetail: $detail"
+                    }
+                AiErrorCategory.NETWORK_ERROR ->
                     if (lang == AppLanguage.INDONESIAN) {
                         "Koneksi internet tidak tersedia atau terputus. Periksa Wi-Fi, Data Seluler, atau Mode Pesawat Anda lalu coba lagi."
                     } else {
                         "No internet connection. Please check your Wi-Fi, mobile data, or Airplane Mode and try again."
                     }
-                "403" in combinedLower || "app check" in combinedLower || "recaptcha" in combinedLower ->
-                    if (lang == AppLanguage.INDONESIAN) {
-                        "Verifikasi App Check gagal (HTTP 403). Pastikan layanan Firebase AI Logic & App Check aktif.\nDetail: $detail"
-                    } else {
-                        "App Check attestation failed (HTTP 403). Verify Firebase AI Logic & App Check setup.\nDetail: $detail"
-                    }
-                "429" in combinedLower || "quota" in combinedLower || "rate limit" in combinedLower || "resource_exhausted" in combinedLower ->
+                AiErrorCategory.GEMINI_QUOTA_EXCEEDED ->
                     if (lang == AppLanguage.INDONESIAN) {
                         "Kuota Gemini API untuk proyek Firebase ini sedang penuh atau belum tersedia pada paket gratis. Coba ganti model ke Gemini 3.5 Flash-Lite di Pengaturan → Raswave AI, tunggu beberapa saat, atau periksa paket & penagihan proyek Anda.\nDetail: $detail"
                     } else {
                         "Gemini API quota reached or unavailable on this plan. Try switching to Gemini 3.5 Flash-Lite in Settings → Raswave AI, wait a moment, or check your Firebase project plan and billing.\nDetail: $detail"
                     }
-                GeminiAiClient.isStreamDecodeOrTruncatedFailure(e) ->
+                AiErrorCategory.MODEL_UNAVAILABLE ->
+                    if (lang == AppLanguage.INDONESIAN) {
+                        "Model Gemini yang dipilih sedang tidak tersedia atau belum aktif untuk proyek ini. Coba ganti model di Pengaturan → Raswave AI atau ulangi beberapa saat lagi.\nDetail: $detail"
+                    } else {
+                        "The selected Gemini model is currently unavailable for this project. Try switching models in Settings → Raswave AI or retry later.\nDetail: $detail"
+                    }
+                AiErrorCategory.GEMINI_PERMISSION_DENIED ->
+                    if (lang == AppLanguage.INDONESIAN) {
+                        "Akses ke layanan Gemini ditolak (izin proyek/API). Pastikan Firebase AI Logic aktif dan izin proyek sudah benar.\nDetail: $detail"
+                    } else {
+                        "Permission denied by Gemini API. Verify that Firebase AI Logic is enabled and project permissions are configured.\nDetail: $detail"
+                    }
+                AiErrorCategory.STREAM_INTERRUPTED ->
                     if (lang == AppLanguage.INDONESIAN) {
                         "Respons streaming AI terputus di tengah jalan (koneksi lambat/tidak stabil). Silakan coba kirim ulang."
                     } else {
                         "AI stream was interrupted mid-response due to an unstable connection. Please try again."
                     }
-                detail.isNotBlank() && !detail.endsWith("Something unexpected happened.", ignoreCase = true) ->
-                    detail
-                else ->
-                    if (lang == AppLanguage.INDONESIAN) {
+                AiErrorCategory.UNKNOWN ->
+                    if (detail.isNotBlank() && !detail.endsWith("Something unexpected happened.", ignoreCase = true)) {
+                        detail
+                    } else if (lang == AppLanguage.INDONESIAN) {
                         "Gagal menghubungi Gemini AI. Periksa koneksi internet dan coba lagi. ($detail)"
                     } else {
                         "Failed to contact Gemini AI. Check your internet connection and try again. ($detail)"

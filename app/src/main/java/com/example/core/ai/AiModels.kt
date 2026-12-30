@@ -189,7 +189,8 @@ data class AiModeUiState(
     val attachmentSheetVisible: Boolean = false,
     val attachedImage: AiImageAttachment? = null,
     val quotaSnapshot: AiQuotaSnapshot = AiQuotaSnapshot(),
-    val isUsingRustCore: Boolean = false
+    val isUsingRustCore: Boolean = false,
+    val canRetryLastError: Boolean = false
 ) {
     val isBusy: Boolean
         get() = generationStatus is AiGenerationStatus.PreparingPage ||
