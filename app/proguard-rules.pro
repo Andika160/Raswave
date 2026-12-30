@@ -29,24 +29,8 @@
     native <methods>;
 }
 
-# Keep Firebase initialization, options, App Check, kotlinx.serialization, and AI Logic components intact under R8
+# Preserve attributes needed for Room, reflection, and generic signatures
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
--keep class com.google.firebase.provider.FirebaseInitProvider { *; }
--keep class com.google.firebase.FirebaseApp { *; }
--keep class com.google.firebase.FirebaseOptions { *; }
--keep class com.google.firebase.FirebaseOptions$Builder { *; }
--keep class * implements com.google.firebase.components.ComponentRegistrar { *; }
--keep class com.google.firebase.appcheck.** { *; }
--keep class com.google.android.recaptcha.** { *; }
--keep class com.google.firebase.ai.** { *; }
--keepclassmembers class com.google.firebase.ai.** { *; }
--keep class kotlinx.serialization.** { *; }
--keepclassmembers class kotlinx.serialization.** { *; }
--if @kotlinx.serialization.Serializable class **
--keepclassmembers class <1> {
-    static <1>$Companion Companion;
-    kotlinx.serialization.KSerializer serializer(...);
-}
 
 # Silence optional OkHttp/Conscrypt platform warnings under R8
 -dontwarn okhttp3.**

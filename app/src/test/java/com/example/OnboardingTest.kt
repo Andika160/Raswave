@@ -365,8 +365,8 @@ class OnboardingTest {
     }
 
     @Test
-    fun `version metadata is bumped to 1_23_1`() {
-        assertEquals("1.24.1", BuildConfig.VERSION_NAME)
-        assertEquals(1_024_001, BuildConfig.VERSION_CODE)
+    fun `version metadata is bumped to 1_25_1`() {
+        assertEquals("1.25.1", BuildConfig.VERSION_NAME)
+        assertEquals(1_025_001, BuildConfig.VERSION_CODE)
     }
 }

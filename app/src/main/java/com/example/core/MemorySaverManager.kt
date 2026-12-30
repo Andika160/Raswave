@@ -540,12 +540,9 @@ object MemorySaverManager {
     fun clearAppCache(context: Context): Long {
         val before = dirSizeBytes(context.cacheDir)
         context.cacheDir.listFiles()?.forEach { child ->
-            // Preserve WebView's active Simple Cache Backend directory structure and SDK attestation caches;
+            // Preserve WebView's active Simple Cache Backend directory structure;
             // WebView cache is cleared safely via WebView.clearCache(true) on the main thread.
-            if (child.name == "WebView" ||
-                child.name.contains("recaptcha", ignoreCase = true) ||
-                child.name.contains("firebase", ignoreCase = true)
-            ) {
+            if (child.name == "WebView") {
                 return@forEach
             }
             if (child.isDirectory) {

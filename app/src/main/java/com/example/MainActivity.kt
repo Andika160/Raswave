@@ -69,10 +69,7 @@ import com.example.core.DefaultBrowserHelper
 import com.example.core.ScreenRoute
 import com.example.core.ThemeMode
 import com.example.core.WebFileChooserRequest
-import com.example.core.ai.AiMode
-import com.example.core.ai.configureAppCheck
 import com.example.ui.screens.AboutScreen
-import com.example.ui.screens.AiModeScreen
 import com.example.ui.screens.BookmarksScreen
 import com.example.ui.screens.BrowserMenuSheet
 import com.example.ui.screens.BrowserScreen
@@ -207,8 +204,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Must run before any Firebase AI Logic call or ViewModel initialization
-        configureAppCheck(this, intent)
         enableEdgeToEdge()
         if (savedInstanceState == null) {
             viewModel.handleIncomingIntent(intent)
@@ -479,8 +474,7 @@ class MainActivity : ComponentActivity() {
                                     onDismissTranslateBar = { viewModel.dismissTranslateBar() },
                                     onSelectReaderTheme = viewModel::setReaderTheme,
                                     onAdjustReaderFontSize = viewModel::adjustReaderFontSize,
-                                    onExitReaderMode = viewModel::activateReaderMode,
-                                    onOpenAiMode = { viewModel.navigateTo(ScreenRoute.AI_MODE) }
+                                    onExitReaderMode = viewModel::activateReaderMode
                                 )
                             }
 
@@ -583,10 +577,6 @@ class MainActivity : ComponentActivity() {
                             }
 
                             ScreenRoute.SETTINGS -> {
-                                val aiState by viewModel.aiController.state.collectAsStateWithLifecycle()
-                                LaunchedEffect(Unit) {
-                                    viewModel.aiController.refreshQuotaSnapshot()
-                                }
                                 SettingsScreen(
                                     state = state,
                                     onBack = { viewModel.navigateTo(ScreenRoute.BROWSER) },
@@ -598,9 +588,6 @@ class MainActivity : ComponentActivity() {
                                     onOpenAbout = { viewModel.navigateTo(ScreenRoute.ABOUT) },
                                     onClearAppCache = viewModel::clearAppCacheOnly,
                                     onClearAllData = viewModel::clearBrowsingData,
-                                    onClearAiHistory = viewModel::clearAiHistory,
-                                    aiQuotaSnapshot = aiState.quotaSnapshot,
-                                    onResetAiUsage = viewModel.aiController::resetLocalUsageStats,
                                     onRestartOnboarding = viewModel::restartOnboarding
                                 )
                             }
@@ -619,47 +606,6 @@ class MainActivity : ComponentActivity() {
                                 onBack = { viewModel.navigateTo(ScreenRoute.BROWSER) },
                                 onOpenUpdates = viewModel::checkGithubUpdatesNow
                             )
-
-                            ScreenRoute.AI_MODE -> {
-                                val aiState by viewModel.aiController.state.collectAsStateWithLifecycle()
-                                val aiConversations by viewModel.aiController.conversations.collectAsStateWithLifecycle(initialValue = emptyList())
-                                AiModeScreen(
-                                    aiState = aiState,
-                                    conversations = aiConversations,
-                                    activeTab = state.activeTab,
-                                    allTabs = state.tabs,
-                                    settings = state.settings,
-                                    onBack = { viewModel.navigateTo(ScreenRoute.BROWSER) },
-                                    onSubmitPrompt = viewModel.aiController::submitSearchPrompt,
-                                    onRequestPageAssistant = { mode, question ->
-                                        viewModel.aiController.requestPageAssistant(mode, state.activeTab, question)
-                                    },
-                                    onRequestCompareTabs = viewModel.aiController::requestCompareTabs,
-                                    onStopGeneration = viewModel.aiController::cancelGeneration,
-                                    onNewChat = viewModel.aiController::newConversation,
-                                    onOpenHistorySheet = { viewModel.aiController.setHistorySheetVisible(true) },
-                                    onDismissHistorySheet = { viewModel.aiController.setHistorySheetVisible(false) },
-                                    onOpenComparePicker = { viewModel.aiController.setComparePickerVisible(true) },
-                                    onDismissComparePicker = { viewModel.aiController.setComparePickerVisible(false) },
-                                    onOpenConversation = viewModel.aiController::openConversation,
-                                    onDeleteConversation = viewModel.aiController::deleteConversation,
-                                    onClearAllHistory = viewModel.aiController::clearAllHistory,
-                                    onApproveConsent = viewModel.aiController::approvePendingPageConsent,
-                                    onDismissConsent = viewModel.aiController::dismissConsent,
-                                    onDismissStatusNote = viewModel.aiController::clearStatusNote,
-                                    onOpenSourceUrl = { url -> viewModel.loadUrlInActiveTab(url) },
-                                    onOpenQuotaSheet = { viewModel.aiController.setQuotaSheetVisible(true) },
-                                    onDismissQuotaSheet = { viewModel.aiController.setQuotaSheetVisible(false) },
-                                    onResetLocalUsage = viewModel.aiController::resetLocalUsageStats,
-                                    onRefreshQuota = viewModel.aiController::refreshQuotaSnapshot,
-                                    onOpenAttachmentSheet = { viewModel.aiController.setAttachmentSheetVisible(true) },
-                                    onDismissAttachmentSheet = { viewModel.aiController.setAttachmentSheetVisible(false) },
-                                    onImageSelected = viewModel.aiController::setAttachedImage,
-                                    onClearAttachedImage = viewModel.aiController::clearAttachedImage,
-                                    onShowStatusNote = viewModel.aiController::showStatusNote,
-                                    onRetryLastError = viewModel.aiController::retryLastFailedRequest
-                                )
-                            }
 
                             ScreenRoute.ONBOARDING -> {
                                 val lifecycleOwner = LocalLifecycleOwner.current
@@ -762,11 +708,6 @@ class MainActivity : ComponentActivity() {
                                 }
                                 context.startActivity(Intent.createChooser(send, appStringsFor(state.settings.language).shareLinkTitle))
                             }
-                        },
-                        onOpenAiMode = { viewModel.navigateTo(ScreenRoute.AI_MODE) },
-                        onAskAiThisPage = {
-                            viewModel.navigateTo(ScreenRoute.AI_MODE)
-                            viewModel.aiController.requestPageAssistant(AiMode.ASK_PAGE, state.activeTab)
                         }
                     )
                 }
@@ -887,9 +828,6 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (intent.hasExtra("FIREBASE_APPCHECK_DEBUG_TOKEN")) {
-            configureAppCheck(this, intent)
-        }
         viewModel.handleIncomingIntent(intent)
     }
 

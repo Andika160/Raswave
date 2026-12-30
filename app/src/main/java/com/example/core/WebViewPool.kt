@@ -2033,7 +2033,7 @@ class WebViewPool(
             wv.onPause()
             if (pool.isEmpty() && globalTimersPaused.getAndSet(false)) {
                 // WebView.pauseTimers() is process-global: never leave Chromium timers paused
-                // after destroying the final browser WebView so SDK WebViews (e.g. reCAPTCHA) keep working.
+                // after destroying the final browser WebView so newly created WebViews keep working.
                 wv.resumeTimers()
             }
             applyRendererPriority(wv, isActive = false)

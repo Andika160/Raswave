@@ -52,7 +52,6 @@ import androidx.compose.material.icons.filled.AcUnit
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AddToHomeScreen
 import androidx.compose.material.icons.filled.ArrowDropDown
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.BookmarkAdded
 import androidx.compose.material.icons.filled.Close
@@ -1124,9 +1123,7 @@ fun BrowserMenuSheet(
     onDownloadPage: () -> Unit,
     onOpenWebsiteSettings: () -> Unit,
     onAddToHomeScreen: () -> Unit,
-    onSharePage: () -> Unit,
-    onOpenAiMode: () -> Unit = {},
-    onAskAiThisPage: () -> Unit = {}
+    onSharePage: () -> Unit
 ) {
     val tab = state.activeTab
     val strings = LocalAppStrings.current
@@ -1227,28 +1224,11 @@ fun BrowserMenuSheet(
                     ) { onDismiss(); onAddToHomeScreen() }
                     GroupedSeparator(startPadding = 52.dp)
                     MenuListRow(strings.websiteSettings, Icons.Default.Tune) { onDismiss(); onOpenWebsiteSettings() }
-                    if (!tab.isPrivate) {
-                        GroupedSeparator(startPadding = 52.dp)
-                        MenuListRow(
-                            title = strings.aiAskThisPage,
-                            icon = Icons.Default.AutoAwesome,
-                            testTag = "menu_ai_ask_page"
-                        ) { onDismiss(); onAskAiThisPage() }
-                    }
                 }
             }
 
             // Browser tools (canonical home for quick access; no duplicates with Settings)
             InsetGroupedSection {
-                GroupedNavRow(
-                    title = strings.aiModeTitle,
-                    icon = Icons.Default.AutoAwesome,
-                    iconTint = MaterialTheme.colorScheme.primary,
-                    valueText = "Gemini",
-                    onClick = { onDismiss(); onOpenAiMode() },
-                    testTag = "menu_ai_mode_row"
-                )
-                GroupedSeparator(startPadding = 58.dp)
                 GroupedNavRow(
                     title = strings.extensions,
                     icon = Icons.Default.Extension,

@@ -9,8 +9,6 @@ import android.webkit.WebChromeClient
 import android.webkit.WebStorage
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.core.ai.AiModeController
-import com.example.core.ai.PageContextExtractor
 import com.example.ui.theme.appStringsFor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -127,46 +125,6 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     val downloads = repository.downloads.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val customRules = repository.customRules.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val subscriptions = repository.subscriptions.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-
-    val aiController = AiModeController(
-        scope = viewModelScope,
-        dao = repository.aiConversationDao,
-        inferenceBackend = com.example.core.ai.GeminiAiClient(
-            appCheckRefresher = { com.example.core.ai.forceRefreshAppCheckToken(app) }
-        ),
-        settingsProvider = { _uiState.value.settings },
-        pageExtractor = { tab ->
-            PageContextExtractor.extractFromWebView(
-                webView = webViewPool.getExisting(tab.id),
-                fallbackTitle = tab.title,
-                fallbackUrl = tab.url,
-                isPrivate = tab.isPrivate
-            )
-        },
-        usageStore = object : com.example.core.ai.AiUsageStore {
-            override suspend fun loadUsage() = repository.loadAiUsage()
-            override suspend fun saveUsage(usage: com.example.core.ai.PersistedAiUsage) = repository.saveAiUsage(usage)
-            override suspend fun resetUsage() = repository.resetAiUsage()
-        },
-        ensureCloudReady = {
-            val ready = com.example.core.ai.ensureFirebaseInitialized(app)
-            if (ready && !com.example.core.ai.isAppCheckConfigured()) {
-                com.example.core.ai.configureAppCheck(app, null)
-            }
-            ready
-        },
-        ensureAppCheckReady = {
-            val initial = com.example.core.ai.ensureAppCheckTokenReady(app, forceRefresh = false)
-            if (initial is com.example.core.ai.AppCheckReadiness.TokenUnavailable &&
-                !initial.reason.contains("network", ignoreCase = true) &&
-                !initial.reason.contains("unable to resolve host", ignoreCase = true)
-            ) {
-                com.example.core.ai.ensureAppCheckTokenReady(app, forceRefresh = true)
-            } else {
-                initial
-            }
-        }
-    )
 
     private val _fullscreenView = MutableStateFlow<View?>(null)
     val fullscreenView: StateFlow<View?> = _fullscreenView.asStateFlow()
@@ -486,9 +444,6 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 webViewPool.captureThumbnail(active.id)
                 webViewPool.saveLiveTabState(active.id)
             }
-        }
-        if (route == ScreenRoute.AI_MODE) {
-            webViewPool.ensureTimersResumed()
         }
         _uiState.update {
             it.copy(
@@ -2333,20 +2288,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun clearAiHistory() {
-        aiController.clearAllHistory()
-        val msg = if (_uiState.value.settings.language == AppLanguage.INDONESIAN) {
-            "Riwayat AI dihapus"
-        } else {
-            "AI history cleared"
-        }
-        showToast(msg)
-    }
-
     fun clearBrowsingData() {
         viewModelScope.launch {
             repository.clearHistory()
-            aiController.clearAllHistory()
             popupParents.clear()
             _uiState.update { it.copy(closedTabStack = emptyList()) }
             TabStateStore.clearAll(app)
@@ -3280,7 +3224,6 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         suggestJob?.cancel()
         translateJobs.values.forEach { it.cancel() }
         translateJobs.clear()
-        aiController.release()
         fullscreenCallback = null
         _fullscreenView.value = null
         webViewPool.cancelPendingFileChooser()

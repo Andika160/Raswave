@@ -3,6 +3,8 @@ package com.example.ui.screens
 import android.graphics.Bitmap
 import android.os.Build
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -12,6 +14,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -31,6 +34,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyRow
@@ -38,6 +42,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -73,23 +78,33 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -105,6 +120,7 @@ import com.example.core.WallpaperSourceType
 import com.example.core.WallpaperStore
 import com.example.ui.theme.LocalAppStrings
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
@@ -334,7 +350,56 @@ fun WallpaperSettingsSheet(
 ) {
     val strings = LocalAppStrings.current
     val context = LocalContext.current
+    val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    // Strictly non-negative offset so the sheet can never lift above its expanded anchor.
+    val dismissDragOffsetPx = remember { Animatable(0f) }
+    val dismissThresholdPx = remember(density) { with(density) { 112.dp.toPx() } }
+
+    // Consume leftover vertical scroll/fling deltas at grid/list boundaries so overscroll
+    // never bubbles into ModalBottomSheet and causes jumps or snapping.
+    val verticalBoundaryScrollBlocker = remember {
+        object : NestedScrollConnection {
+            override fun onPostScroll(
+                consumed: Offset,
+                available: Offset,
+                source: NestedScrollSource
+            ): Offset = if (available.y != 0f) Offset(0f, available.y) else Offset.Zero
+
+            override suspend fun onPostFling(
+                consumed: Velocity,
+                available: Velocity
+            ): Velocity = if (available.y != 0f) Velocity(0f, available.y) else Velocity.Zero
+        }
+    }
+
+    val headerDragToDismissModifier = Modifier.pointerInput(dismissThresholdPx) {
+        detectVerticalDragGestures(
+            onVerticalDrag = { change, dragAmount ->
+                change.consume()
+                val next = (dismissDragOffsetPx.value + dragAmount).coerceAtLeast(0f)
+                scope.launch { dismissDragOffsetPx.snapTo(next) }
+            },
+            onDragEnd = {
+                if (dismissDragOffsetPx.value >= dismissThresholdPx) {
+                    scope.launch {
+                        sheetState.hide()
+                        onDismiss()
+                    }
+                } else {
+                    scope.launch {
+                        dismissDragOffsetPx.animateTo(0f, animationSpec = spring(dampingRatio = 0.85f))
+                    }
+                }
+            },
+            onDragCancel = {
+                scope.launch {
+                    dismissDragOffsetPx.animateTo(0f, animationSpec = spring(dampingRatio = 0.85f))
+                }
+            }
+        )
+    }
 
     var activeTab by remember { mutableStateOf(WallpaperStudioTab.LIBRARY) }
     var selectedCategory by remember { mutableStateOf(WallpaperCategory.ALL) }
@@ -393,23 +458,36 @@ fun WallpaperSettingsSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
+        sheetGesturesEnabled = false,
+        contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
         containerColor = MaterialTheme.colorScheme.background,
+        modifier = Modifier
+            .statusBarsPadding()
+            .graphicsLayer {
+                translationY = dismissDragOffsetPx.value.coerceAtLeast(0f)
+            },
         dragHandle = {
             Box(
                 modifier = Modifier
-                    .padding(top = 12.dp, bottom = 6.dp)
-                    .width(36.dp)
-                    .height(4.dp)
-                    .clip(CircleShape)
-                    .background(MaterialTheme.colorScheme.outlineVariant)
-            )
+                    .fillMaxWidth()
+                    .then(headerDragToDismissModifier)
+                    .padding(top = 12.dp, bottom = 6.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(36.dp)
+                        .height(4.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.outlineVariant)
+                )
+            }
         }
     ) {
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxWidth()
-                .fillMaxHeight(0.92f)
-                .navigationBarsPadding()
+                .fillMaxHeight(0.90f)
                 .testTag("wallpaper_settings_sheet")
         ) {
             val previewHeight = when {
@@ -418,10 +496,11 @@ fun WallpaperSettingsSheet(
                 else -> 168.dp
             }
             Column(modifier = Modifier.fillMaxSize()) {
-            // Header
+            // Header (drag handle + header support smooth downward-only dismiss without moving on list overscroll)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .then(headerDragToDismissModifier)
                     .padding(horizontal = 20.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
@@ -625,7 +704,10 @@ fun WallpaperSettingsSheet(
             AnimatedContent(
                 targetState = activeTab,
                 transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(120)) },
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .clipToBounds()
+                    .nestedScroll(verticalBoundaryScrollBlocker),
                 label = "wallpaper_studio_tab_content"
             ) { tab ->
                 when (tab) {
@@ -714,6 +796,7 @@ fun WallpaperSettingsSheet(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .navigationBarsPadding()
                     .padding(horizontal = 20.dp, vertical = 12.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalAlignment = Alignment.CenterVertically
@@ -829,7 +912,10 @@ private fun WallpaperLibraryTab(
         WallpaperCatalog.recommendMaxDimension(1080, isThumbnail = true, lowRamMode = lowRamMode)
     }
 
+    val gridState = rememberLazyGridState()
+
     LazyVerticalGrid(
+        state = gridState,
         columns = GridCells.Fixed(2),
         modifier = Modifier
             .fillMaxSize()

@@ -201,6 +201,8 @@ class ExampleRobolectricTest {
         v1Helper.execSQL("INSERT INTO `history` (`title`, `url`, `visitedAt`) VALUES ('Docs', 'https://docs.rs', 2000)")
         v1Helper.execSQL("INSERT INTO `downloads` (`fileName`, `url`, `localPath`, `mimeType`, `totalBytes`, `downloadedBytes`, `status`, `sha256`, `errorMessage`, `createdAt`) VALUES ('app.apk', 'https://github.com/a.apk', '/tmp/app.apk', 'application/vnd.android.package-archive', 10, 10, 'COMPLETED', '', '', 3000)")
         v1Helper.execSQL("INSERT INTO `kv_settings` (`key`, `value`) VALUES ('release_channel_v_1.12.0', 'beta')")
+        v1Helper.execSQL("INSERT INTO `kv_settings` (`key`, `value`) VALUES ('ai_usage_today_count', '5')")
+        v1Helper.execSQL("INSERT INTO `kv_settings` (`key`, `value`) VALUES ('aiModelId', 'gemini-4-hydrogen')")
         v1Helper.version = 1
         v1Helper.close()
 
@@ -210,7 +212,8 @@ class ExampleRobolectricTest {
             dbName
         ).addMigrations(
             com.example.core.BrowserDatabase.MIGRATION_1_2,
-            com.example.core.BrowserDatabase.MIGRATION_2_3
+            com.example.core.BrowserDatabase.MIGRATION_2_3,
+            com.example.core.BrowserDatabase.MIGRATION_3_4
         )
             .allowMainThreadQueries()
             .build()
@@ -220,7 +223,18 @@ class ExampleRobolectricTest {
                 assertEquals(1, migrated.bookmarkDao().countByUrlInFolder("https://rust-lang.org", "Dev"))
                 assertEquals(1, migrated.historyDao().search("docs").size)
                 assertEquals("beta", migrated.kvSettingDao().get("release_channel_v_1.12.0"))
+                assertEquals(null, migrated.kvSettingDao().get("ai_usage_today_count"))
+                assertEquals(null, migrated.kvSettingDao().get("aiModelId"))
                 assertEquals(null, migrated.kvSettingDao().get("missing_key"))
+            }
+
+            fun tableExists(table: String): Boolean {
+                migrated.openHelper.readableDatabase.query(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+                    arrayOf(table)
+                ).use { c ->
+                    return c.moveToFirst()
+                }
             }
 
             fun indexNames(table: String): Set<String> {
@@ -233,6 +247,8 @@ class ExampleRobolectricTest {
                 return out
             }
 
+            assertEquals(false, tableExists("ai_conversations"))
+            assertEquals(false, tableExists("ai_messages"))
             assert(indexNames("bookmarks").containsAll(setOf("index_bookmarks_url", "index_bookmarks_folder")))
             assert(indexNames("history").containsAll(setOf("index_history_visitedAt", "index_history_url")))
             assert(indexNames("downloads").containsAll(setOf("index_downloads_createdAt", "index_downloads_status")))

@@ -79,7 +79,6 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.Tune
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -273,8 +272,7 @@ fun BrowserScreen(
     onDismissTranslateBar: () -> Unit,
     onSelectReaderTheme: (ReaderTheme) -> Unit = {},
     onAdjustReaderFontSize: (Int) -> Unit = {},
-    onExitReaderMode: () -> Unit = {},
-    onOpenAiMode: () -> Unit = {}
+    onExitReaderMode: () -> Unit = {}
 ) {
     val strings = LocalAppStrings.current
     val context = LocalContext.current
@@ -1240,21 +1238,7 @@ fun BrowserScreen(
                                 }
 
                                 if (activeTab.isHome) {
-                                    if (!activeTab.isPrivate) {
-                                        IconButton(
-                                            onClick = onOpenAiMode,
-                                            modifier = Modifier.testTag("omnibox_ai_button")
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Default.AutoAwesome,
-                                                contentDescription = strings.aiModeTitle,
-                                                tint = MaterialTheme.colorScheme.primary,
-                                                modifier = Modifier.size(19.dp)
-                                            )
-                                        }
-                                    } else {
-                                        Spacer(Modifier.width(48.dp))
-                                    }
+                                    Spacer(Modifier.width(48.dp))
                                 } else {
                                     IconButton(
                                         onClick = onReloadOrStop,

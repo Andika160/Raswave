@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
@@ -11,6 +12,8 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeUp
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.core.BrowserDatabase
@@ -290,8 +293,50 @@ class WallpaperTest {
     }
 
     @Test
-    fun `version metadata is bumped to 1_23_1`() {
-        assertEquals("1.24.1", BuildConfig.VERSION_NAME)
-        assertEquals(1_024_001, BuildConfig.VERSION_CODE)
+    fun `wallpaper sheet stays anchored when library grid is overscrolled past bottom`() {
+        var dismissed = false
+        composeRule.setContent {
+            CompositionLocalProvider(LocalAppStrings provides EnglishStrings) {
+                RustLightTheme(darkTheme = true, dynamicColor = false) {
+                    WallpaperSettingsSheet(
+                        settings = BrowserSettings(),
+                        isDark = true,
+                        isImportingCustom = false,
+                        onDismiss = { dismissed = true },
+                        onApply = { _, _ -> },
+                        onLaunchCustomPicker = {},
+                        onRemoveCustomWallpaper = {}
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        val initialSheetBounds = composeRule.onNodeWithTag("wallpaper_settings_sheet").getUnclippedBoundsInRoot()
+        val initialApplyBounds = composeRule.onNodeWithTag("wallpaper_apply_button").getUnclippedBoundsInRoot()
+
+        composeRule.onNodeWithTag("wallpaper_library_grid")
+            .performScrollToNode(hasTestTag("wallpaper_item_aurora_mountains"))
+        composeRule.waitForIdle()
+
+        // Extra upward swipe past bottom edge ("scroll sampe mentok") must NOT shift the sheet or Apply button
+        composeRule.onNodeWithTag("wallpaper_library_grid")
+            .performTouchInput { swipeUp(startY = bottom * 0.85f, endY = top * 1.15f) }
+        composeRule.waitForIdle()
+
+        val afterSheetBounds = composeRule.onNodeWithTag("wallpaper_settings_sheet").getUnclippedBoundsInRoot()
+        val afterApplyBounds = composeRule.onNodeWithTag("wallpaper_apply_button").getUnclippedBoundsInRoot()
+
+        assertFalse("Overscrolling the library grid must not dismiss the sheet", dismissed)
+        assertEquals(initialSheetBounds.top, afterSheetBounds.top)
+        assertEquals(initialSheetBounds.bottom, afterSheetBounds.bottom)
+        assertEquals(initialApplyBounds.top, afterApplyBounds.top)
+        assertEquals(initialApplyBounds.bottom, afterApplyBounds.bottom)
+    }
+
+    @Test
+    fun `version metadata is bumped to 1_25_1`() {
+        assertEquals("1.25.1", BuildConfig.VERSION_NAME)
+        assertEquals(1_025_001, BuildConfig.VERSION_CODE)
     }
 }

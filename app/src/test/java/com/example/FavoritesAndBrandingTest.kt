@@ -176,19 +176,8 @@ class FavoritesAndBrandingTest {
     }
 
     @Test
-    fun `Raswave AI labels omit the word Mode in both English and Indonesian`() {
-        listOf(EnglishStrings, IndonesianStrings).forEach { s ->
-            assertEquals("Raswave AI", s.aiModeTitle)
-            assertEquals("Raswave AI", s.aiSettingsTitle)
-            assertFalse("Expected no 'Mode' in ${s.aiModeTitle}", s.aiModeTitle.contains("Mode", ignoreCase = true))
-            assertFalse("Expected no 'Mode' in ${s.aiSettingsTitle}", s.aiSettingsTitle.contains("Mode", ignoreCase = true))
-            assertFalse("Expected no 'AI Mode' in ${s.aiConfirmClearMessage}", s.aiConfirmClearMessage.contains("AI Mode", ignoreCase = true))
-        }
-    }
-
-    @Test
-    fun `version metadata is bumped to 1_23_1`() {
-        assertEquals("1.24.1", BuildConfig.VERSION_NAME)
-        assertEquals(1_024_001, BuildConfig.VERSION_CODE)
+    fun `version metadata is bumped to 1_25_1`() {
+        assertEquals("1.25.1", BuildConfig.VERSION_NAME)
+        assertEquals(1_025_001, BuildConfig.VERSION_CODE)
     }
 }

@@ -85,7 +85,6 @@ enum class ScreenRoute {
     DOWNLOADS,
     MEMORY,
     EXTENSIONS,
-    AI_MODE,
     SETTINGS,
     ABOUT,
     ONBOARDING
@@ -198,9 +197,6 @@ data class BrowserSettings(
     val betaUpdatesEnabled: Boolean = false,
     val readerTheme: ReaderTheme = ReaderTheme.DARK,
     val readerFontSizeSp: Int = 18,
-    val aiModelId: String = "gemini-4-hydrogen",
-    val aiSearchGroundingEnabled: Boolean = true,
-    val aiSaveHistoryEnabled: Boolean = true,
     val autoDeepFreezeEnabled: Boolean = true,
     val autoDeepFreezeDelaySecs: Long = 45L
 )

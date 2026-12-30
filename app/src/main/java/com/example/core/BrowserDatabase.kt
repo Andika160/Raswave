@@ -3,7 +3,6 @@ package com.example.core
 import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Entity
-import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
@@ -98,45 +97,6 @@ data class SavedTabEntity(
 data class KvSettingEntity(
     @PrimaryKey val key: String,
     val value: String
-)
-
-@Entity(
-    tableName = "ai_conversations",
-    indices = [Index(value = ["updatedAt"])]
-)
-data class AiConversationEntity(
-    @PrimaryKey(autoGenerate = true) val id: Long = 0,
-    val title: String,
-    val modeCode: String = "SEARCH",
-    val modelId: String = "gemini-4-hydrogen",
-    val pageUrl: String = "",
-    val pageTitle: String = "",
-    val createdAt: Long = System.currentTimeMillis(),
-    val updatedAt: Long = System.currentTimeMillis()
-)
-
-@Entity(
-    tableName = "ai_messages",
-    foreignKeys = [
-        ForeignKey(
-            entity = AiConversationEntity::class,
-            parentColumns = ["id"],
-            childColumns = ["conversationId"],
-            onDelete = ForeignKey.CASCADE
-        )
-    ],
-    indices = [Index(value = ["conversationId", "createdAt"])]
-)
-data class AiMessageEntity(
-    @PrimaryKey(autoGenerate = true) val id: Long = 0,
-    val conversationId: Long,
-    val role: String, // "user" or "model"
-    val content: String,
-    val groundingStatusCode: String = "GROUNDING_UNAVAILABLE",
-    val sourcesJson: String = "[]",
-    val followupsJson: String = "[]",
-    val isError: Boolean = false,
-    val createdAt: Long = System.currentTimeMillis()
 )
 
 @Dao
@@ -293,42 +253,6 @@ interface KvSettingDao {
     suspend fun countAll(): Int
 }
 
-@Dao
-interface AiConversationDao {
-    @Query("SELECT * FROM ai_conversations ORDER BY updatedAt DESC LIMIT 30")
-    fun observeConversations(): Flow<List<AiConversationEntity>>
-
-    @Query("SELECT * FROM ai_conversations WHERE id = :id LIMIT 1")
-    suspend fun getConversation(id: Long): AiConversationEntity?
-
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertConversation(entity: AiConversationEntity): Long
-
-    @Query("UPDATE ai_conversations SET updatedAt = :updatedAt, title = :title, modeCode = :modeCode, modelId = :modelId WHERE id = :id")
-    suspend fun touchConversation(id: Long, title: String, modeCode: String, modelId: String, updatedAt: Long)
-
-    @Query("DELETE FROM ai_conversations WHERE id = :id")
-    suspend fun deleteConversation(id: Long)
-
-    @Query("DELETE FROM ai_conversations")
-    suspend fun clearAllConversations()
-
-    @Query("DELETE FROM ai_conversations WHERE id NOT IN (SELECT id FROM ai_conversations ORDER BY updatedAt DESC LIMIT :maxCount)")
-    suspend fun pruneOldConversations(maxCount: Int)
-
-    @Query("SELECT * FROM ai_messages WHERE conversationId = :conversationId ORDER BY createdAt ASC, id ASC")
-    fun observeMessages(conversationId: Long): Flow<List<AiMessageEntity>>
-
-    @Query("SELECT * FROM ai_messages WHERE conversationId = :conversationId ORDER BY createdAt ASC, id ASC")
-    suspend fun getMessagesOnce(conversationId: Long): List<AiMessageEntity>
-
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertMessage(entity: AiMessageEntity): Long
-
-    @Query("DELETE FROM ai_messages WHERE conversationId = :conversationId")
-    suspend fun clearMessages(conversationId: Long)
-}
-
 @Database(
     entities = [
         BookmarkEntity::class,
@@ -338,11 +262,9 @@ interface AiConversationDao {
         FilterSubscriptionEntity::class,
         SiteSettingEntity::class,
         SavedTabEntity::class,
-        KvSettingEntity::class,
-        AiConversationEntity::class,
-        AiMessageEntity::class
+        KvSettingEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class BrowserDatabase : RoomDatabase() {
@@ -353,7 +275,6 @@ abstract class BrowserDatabase : RoomDatabase() {
     abstract fun siteSettingDao(): SiteSettingDao
     abstract fun savedTabDao(): SavedTabDao
     abstract fun kvSettingDao(): KvSettingDao
-    abstract fun aiConversationDao(): AiConversationDao
 
     companion object {
         val MIGRATION_1_2 = object : Migration(1, 2) {
@@ -401,6 +322,16 @@ abstract class BrowserDatabase : RoomDatabase() {
                     """.trimIndent()
                 )
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_ai_messages_conversationId_createdAt` ON `ai_messages` (`conversationId`, `createdAt`)")
+            }
+        }
+
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("DROP TABLE IF EXISTS `ai_messages`")
+                db.execSQL("DROP TABLE IF EXISTS `ai_conversations`")
+                db.execSQL(
+                    "DELETE FROM `kv_settings` WHERE `key` LIKE 'ai_%' OR `key` IN ('aiModelId', 'aiSearchGroundingEnabled', 'aiSaveHistoryEnabled')"
+                )
             }
         }
     }

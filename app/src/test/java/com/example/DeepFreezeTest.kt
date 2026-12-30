@@ -638,8 +638,8 @@ class DeepFreezeTest {
             assertEquals(1, vm.webViewPool.activeCount())
             assertFalse("Timer must stay off while browsing an active web tab", vm.isAutoDeepFreezeScheduled())
 
-            // Switch to a non-browsing route (AI Mode) -> countdown starts
-            vm.navigateTo(com.example.core.ScreenRoute.AI_MODE)
+            // Switch to a non-browsing route (Settings) -> countdown starts
+            vm.navigateTo(com.example.core.ScreenRoute.SETTINGS)
             assertTrue("Timer should schedule while user is away from active browsing", vm.isAutoDeepFreezeScheduled())
 
             // Return to browser BEFORE delay elapses -> countdown cancels and WebView remains alive

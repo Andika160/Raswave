@@ -36,7 +36,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DataSaverOn
@@ -89,7 +88,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import com.example.core.AppDownloadManager
-import com.example.core.ai.AiQuotaSnapshot
 import com.example.core.AppLanguage
 import com.example.core.BookmarkEntity
 import com.example.core.BrowserSettings
@@ -101,7 +99,6 @@ import com.example.core.MemoryMode
 import com.example.core.NativeBridge
 import com.example.core.SearchEngine
 import com.example.core.ThemeMode
-import com.example.core.ai.GeminiModelOption
 import com.example.core.UrlSanitizer
 import com.example.ui.components.EmptyStatePanel
 import com.example.ui.components.FaviconBadge
@@ -702,7 +699,6 @@ private enum class SettingsCategory {
     ADBLOCK,
     DNS,
     DATA_SAVER,
-    AI_MODE,
     ADVANCED
 }
 
@@ -718,15 +714,11 @@ fun SettingsScreen(
     onOpenAbout: () -> Unit,
     onClearAppCache: () -> Unit,
     onClearAllData: () -> Unit,
-    onClearAiHistory: () -> Unit = {},
-    aiQuotaSnapshot: AiQuotaSnapshot = AiQuotaSnapshot(),
-    onResetAiUsage: () -> Unit = {},
     onRestartOnboarding: () -> Unit = {}
 ) {
     val strings = LocalAppStrings.current
     var category by remember { mutableStateOf(SettingsCategory.ROOT) }
     var showClearAllConfirm by remember { mutableStateOf(false) }
-    var showClearAiConfirm by remember { mutableStateOf(false) }
     val s = state.settings
     var customDoh by remember(s.customDohEndpoint) { mutableStateOf(s.customDohEndpoint) }
     var customHome by remember(s.customHomepage) { mutableStateOf(s.customHomepage) }
@@ -747,7 +739,6 @@ fun SettingsScreen(
         SettingsCategory.ADBLOCK -> strings.settingsAdBlock
         SettingsCategory.DNS -> strings.settingsDns
         SettingsCategory.DATA_SAVER -> strings.dataSaver
-        SettingsCategory.AI_MODE -> strings.aiSettingsTitle
         SettingsCategory.ADVANCED -> strings.settingsAdvanced
     }
 
@@ -803,14 +794,6 @@ fun SettingsScreen(
                                 )
                                 GroupedSeparator(startPadding = 58.dp)
                                 GroupedNavRow(strings.settingsSearch, icon = Icons.Default.Search, valueText = s.searchEngine.label.split(' ').first(), onClick = { category = SettingsCategory.SEARCH })
-                                GroupedSeparator(startPadding = 58.dp)
-                                GroupedNavRow(
-                                    title = strings.aiSettingsTitle,
-                                    icon = Icons.Default.AutoAwesome,
-                                    valueText = GeminiModelOption.fromModelId(s.aiModelId).let { if (s.language == AppLanguage.INDONESIAN) it.labelId.substringBefore(" (") else it.labelEn.substringBefore(" (") },
-                                    onClick = { category = SettingsCategory.AI_MODE },
-                                    testTag = "settings_ai_mode_row"
-                                )
                                 GroupedSeparator(startPadding = 58.dp)
                                 GroupedNavRow(strings.settingsAppearance, icon = Icons.Default.Palette, valueText = s.themeMode.label, onClick = { category = SettingsCategory.APPEARANCE })
                             }
@@ -1150,85 +1133,6 @@ fun SettingsScreen(
                         }
                     }
 
-                    SettingsCategory.AI_MODE -> {
-                        val isIndo = s.language == AppLanguage.INDONESIAN
-                        item {
-                            InsetGroupedSection(header = strings.aiSettingsModelHeader) {
-                                GeminiModelOption.entries.forEachIndexed { idx, option ->
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clickable { onUpdateSettings { it.copy(aiModelId = option.modelId) } }
-                                            .padding(horizontal = 16.dp, vertical = 14.dp)
-                                            .testTag("ai_model_${option.name.lowercase()}"),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
-                                            Text(
-                                                text = if (isIndo) option.labelId else option.labelEn,
-                                                style = MaterialTheme.typography.bodyLarge
-                                            )
-                                            Text(
-                                                text = if (isIndo) option.summaryId else option.summaryEn,
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                        }
-                                        if (s.aiModelId == option.modelId) {
-                                            StatusPill(strings.selected, MaterialTheme.colorScheme.primary)
-                                        }
-                                    }
-                                    if (idx < GeminiModelOption.entries.lastIndex) GroupedSeparator()
-                                }
-                            }
-                        }
-                        item {
-                            InsetGroupedSection(footer = strings.aiSettingsFooter) {
-                                SettingToggleRow(
-                                    title = strings.aiSettingsGroundingTitle,
-                                    subtitle = strings.aiSettingsGroundingSubtitle,
-                                    checked = s.aiSearchGroundingEnabled,
-                                    onCheckedChange = { v -> onUpdateSettings { it.copy(aiSearchGroundingEnabled = v) } },
-                                    testTag = "set_ai_grounding"
-                                )
-                                GroupedSeparator()
-                                SettingToggleRow(
-                                    title = strings.aiSettingsSaveHistoryTitle,
-                                    subtitle = strings.aiSettingsSaveHistorySubtitle,
-                                    checked = s.aiSaveHistoryEnabled,
-                                    onCheckedChange = { v -> onUpdateSettings { it.copy(aiSaveHistoryEnabled = v) } },
-                                    testTag = "set_ai_save_history"
-                                )
-                            }
-                        }
-                        item {
-                            InsetGroupedSection(header = strings.aiQuotaTitle) {
-                                AiQuotaSummaryCard(
-                                    quota = aiQuotaSnapshot,
-                                    onReset = onResetAiUsage,
-                                    modifier = Modifier.padding(12.dp)
-                                )
-                            }
-                        }
-                        item {
-                            OutlinedButton(
-                                onClick = { showClearAiConfirm = true },
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier.fillMaxWidth().testTag("settings_clear_ai_history_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.DeleteSweep,
-                                    contentDescription = null,
-                                    tint = ThreatRedDark,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Text(strings.aiConfirmClearTitle.removeSuffix("?"), color = ThreatRedDark)
-                            }
-                        }
-                    }
-
                     SettingsCategory.ADVANCED -> item {
                         InsetGroupedSection(header = "Web Engine") {
                             SettingToggleRow("Allow JavaScript", "Global switch (override per site in Website Settings)", s.javascriptEnabled, { v -> onUpdateSettings { it.copy(javascriptEnabled = v) } }, "set_js")
@@ -1271,44 +1175,6 @@ fun SettingsScreen(
                 TextButton(
                     onClick = { showClearAllConfirm = false },
                     modifier = Modifier.testTag("cancel_clear_all_data_button")
-                ) {
-                    Text(strings.cancel)
-                }
-            }
-        )
-    }
-
-    if (showClearAiConfirm) {
-        AlertDialog(
-            onDismissRequest = { showClearAiConfirm = false },
-            icon = {
-                Icon(
-                    imageVector = Icons.Default.DeleteSweep,
-                    contentDescription = null,
-                    tint = ThreatRedDark
-                )
-            },
-            title = { Text(strings.aiConfirmClearTitle) },
-            text = { Text(strings.aiConfirmClearMessage) },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showClearAiConfirm = false
-                        onClearAiHistory()
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = ThreatRedDark,
-                        contentColor = Color.White
-                    ),
-                    modifier = Modifier.testTag("confirm_clear_ai_history_button")
-                ) {
-                    Text(strings.agreeLabel)
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = { showClearAiConfirm = false },
-                    modifier = Modifier.testTag("cancel_clear_ai_history_button")
                 ) {
                     Text(strings.cancel)
                 }

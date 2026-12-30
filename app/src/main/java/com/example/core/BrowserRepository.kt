@@ -32,10 +32,8 @@ class BrowserRepository(
     val customRules: Flow<List<CustomFilterRuleEntity>> = db.filterDao().observeCustomRules()
     val subscriptions: Flow<List<FilterSubscriptionEntity>> = db.filterDao().observeSubscriptions()
     val siteSettings: Flow<List<SiteSettingEntity>> = db.siteSettingDao().observeAll()
-    val aiConversations: Flow<List<AiConversationEntity>> = db.aiConversationDao().observeConversations()
 
     val downloadDao: DownloadDao get() = db.downloadDao()
-    val aiConversationDao: AiConversationDao get() = db.aiConversationDao()
 
     suspend fun loadBundledFilterRules(enabledSubIds: Set<Long>? = null): String = withContext(Dispatchers.IO) {
         val sb = StringBuilder(64 * 1024)
@@ -315,11 +313,6 @@ class BrowserRepository(
             betaUpdatesEnabled = map["betaUpdatesEnabled"]?.toBooleanStrictOrNull() ?: false,
             readerTheme = runCatching { ReaderTheme.valueOf(map["readerTheme"] ?: "DARK") }.getOrDefault(ReaderTheme.DARK),
             readerFontSizeSp = map["readerFontSizeSp"]?.toIntOrNull()?.coerceIn(14, 28) ?: 18,
-            aiModelId = map["aiModelId"]?.takeIf {
-                it in setOf("gemini-4-hydrogen", "gemini-3.5-flash-lite", "gemini-3.8-flash")
-            } ?: "gemini-4-hydrogen",
-            aiSearchGroundingEnabled = map["aiSearchGroundingEnabled"]?.toBooleanStrictOrNull() ?: true,
-            aiSaveHistoryEnabled = map["aiSaveHistoryEnabled"]?.toBooleanStrictOrNull() ?: true,
             autoDeepFreezeEnabled = map["autoDeepFreezeEnabled"]?.toBooleanStrictOrNull() ?: true,
             autoDeepFreezeDelaySecs = map["autoDeepFreezeDelaySecs"]?.toLongOrNull()?.coerceIn(30L, 60L) ?: 45L
         )
@@ -383,9 +376,6 @@ class BrowserRepository(
             "betaUpdatesEnabled" to s.betaUpdatesEnabled.toString(),
             "readerTheme" to s.readerTheme.name,
             "readerFontSizeSp" to s.readerFontSizeSp.coerceIn(14, 28).toString(),
-            "aiModelId" to s.aiModelId,
-            "aiSearchGroundingEnabled" to s.aiSearchGroundingEnabled.toString(),
-            "aiSaveHistoryEnabled" to s.aiSaveHistoryEnabled.toString(),
             "autoDeepFreezeEnabled" to s.autoDeepFreezeEnabled.toString(),
             "autoDeepFreezeDelaySecs" to s.autoDeepFreezeDelaySecs.coerceIn(30L, 60L).toString()
         ).map { KvSettingEntity(it.first, it.second) }
@@ -455,42 +445,6 @@ class BrowserRepository(
     }
 
     suspend fun clearFinishedDownloads() = db.downloadDao().clearFinished()
-
-    suspend fun clearAllAiHistory() = withContext(Dispatchers.IO) {
-        db.aiConversationDao().clearAllConversations()
-    }
-
-    suspend fun loadAiUsage(): com.example.core.ai.PersistedAiUsage = withContext(Dispatchers.IO) {
-        val map = db.kvSettingDao().getAll().associate { it.key to it.value }
-        val raw = com.example.core.ai.PersistedAiUsage(
-            usageDate = map["ai_usage_date"].orEmpty(),
-            requestsToday = map["ai_usage_today_count"]?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
-            groundedRequestsToday = map["ai_usage_today_grounded_count"]?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
-            totalRequestsAllTime = map["ai_usage_total_count"]?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L,
-            lastServerStatus = com.example.core.ai.AiServerQuotaStatus.fromCode(map["ai_usage_last_status"]),
-            lastServerDetail = map["ai_usage_last_detail"].orEmpty(),
-            lastServerEventMs = map["ai_usage_last_event_ms"]?.toLongOrNull() ?: 0L
-        )
-        raw.normalizedForToday()
-    }
-
-    suspend fun saveAiUsage(usage: com.example.core.ai.PersistedAiUsage) = withContext(Dispatchers.IO) {
-        val pairs = listOf(
-            "ai_usage_date" to usage.usageDate,
-            "ai_usage_today_count" to usage.requestsToday.coerceAtLeast(0).toString(),
-            "ai_usage_today_grounded_count" to usage.groundedRequestsToday.coerceAtLeast(0).toString(),
-            "ai_usage_total_count" to usage.totalRequestsAllTime.coerceAtLeast(0L).toString(),
-            "ai_usage_last_status" to usage.lastServerStatus.code,
-            "ai_usage_last_detail" to usage.lastServerDetail.take(160),
-            "ai_usage_last_event_ms" to usage.lastServerEventMs.coerceAtLeast(0L).toString()
-        ).map { KvSettingEntity(it.first, it.second) }
-        db.kvSettingDao().putAll(pairs)
-    }
-
-    suspend fun resetAiUsage() = withContext(Dispatchers.IO) {
-        val fresh = com.example.core.ai.PersistedAiUsage()
-        saveAiUsage(fresh)
-    }
 
     suspend fun loadOnboardingCompleted(): Boolean = withContext(Dispatchers.IO) {
         db.kvSettingDao().get(OnboardingManager.PREF_KEY_COMPLETED) == "true"
