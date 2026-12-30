@@ -46,6 +46,7 @@ object SharedHttpPool {
         followRedirects: Boolean = true,
         followSslRedirects: Boolean = followRedirects,
         retryOnFailure: Boolean = true,
+        pingIntervalSecs: Long = 0L,
         dns: Dns? = null
     ): OkHttpClient = baseClient.newBuilder().apply {
         connectTimeout(connectTimeoutSecs, TimeUnit.SECONDS)
@@ -54,8 +55,28 @@ object SharedHttpPool {
         followRedirects(followRedirects)
         followSslRedirects(followSslRedirects)
         retryOnConnectionFailure(retryOnFailure)
+        if (pingIntervalSecs > 0L) pingInterval(pingIntervalSecs, TimeUnit.SECONDS)
         if (dns != null) dns(dns)
     }.build()
+
+    /**
+     * Download-tuned client sharing the global ConnectionPool, HTTP/2 multiplexing, TLS defaults,
+     * and DNS cache, with longer read timeout and HTTP/2 ping keepalive for large transfers.
+     */
+    fun downloadClient(
+        connectTimeoutSecs: Long = 15L,
+        readTimeoutSecs: Long = 45L,
+        writeTimeoutSecs: Long = 30L,
+        pingIntervalSecs: Long = 20L
+    ): OkHttpClient = client(
+        connectTimeoutSecs = connectTimeoutSecs,
+        readTimeoutSecs = readTimeoutSecs,
+        writeTimeoutSecs = writeTimeoutSecs,
+        followRedirects = false,
+        followSslRedirects = false,
+        retryOnFailure = true,
+        pingIntervalSecs = pingIntervalSecs
+    )
 
     // Unified bounded DNS cache shared between DohResolver and DohWebTunnel.
     private const val MAX_DNS_ENTRIES = 256

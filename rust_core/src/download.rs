@@ -484,4 +484,350 @@ mod tests {
         assert_eq!(format_eta_seconds(3660, false), "1h 1m");
         assert_eq!(format_eta_seconds(3660, true), "1j 1m");
     }
+
+    #[test]
+    fn adaptive_policy_selects_connections_safely() {
+        // Small file always uses single connection
+        let small = recommend_download_policy(1_024 * 1024, true, true, NetworkTier::Wifi, false);
+        assert_eq!(small.segments_per_file, 1);
+        assert!(!small.use_multi_connection);
+
+        // Large file with Range + validator on Wi-Fi scales up to 4
+        let large_wifi = recommend_download_policy(50 * 1024 * 1024, true, true, NetworkTier::Wifi, false);
+        assert_eq!(large_wifi.segments_per_file, 4);
+        assert!(large_wifi.use_multi_connection);
+        assert_eq!(large_wifi.io_buffer_bytes, 64 * 1024);
+
+        // Large file without validator or Range falls back to single connection
+        let no_val = recommend_download_policy(50 * 1024 * 1024, true, false, NetworkTier::Wifi, false);
+        assert_eq!(no_val.segments_per_file, 1);
+        assert!(!no_val.use_multi_connection);
+
+        let no_range = recommend_download_policy(50 * 1024 * 1024, false, true, NetworkTier::Wifi, false);
+        assert_eq!(no_range.segments_per_file, 1);
+
+        // Low-RAM mode caps segments & buffer conservatively
+        let low_ram = recommend_download_policy(50 * 1024 * 1024, true, true, NetworkTier::Wifi, true);
+        assert_eq!(low_ram.segments_per_file, 2);
+        assert_eq!(low_ram.max_parallel_downloads, 1);
+        assert_eq!(low_ram.io_buffer_bytes, 32 * 1024);
+
+        // Cellular uses conservative parallelism
+        let cellular = recommend_download_policy(50 * 1024 * 1024, true, true, NetworkTier::Cellular, false);
+        assert_eq!(cellular.segments_per_file, 2);
+        assert_eq!(cellular.max_parallel_downloads, 2);
+    }
+
+    #[test]
+    fn segment_planner_partitions_exact_contiguous_ranges() {
+        let segs = plan_segments(10_000_001, 4, 512 * 1024);
+        assert_eq!(segs.len(), 4);
+        assert_eq!(segs[0].start, 0);
+        assert_eq!(segs.last().unwrap().end, 10_000_000);
+        let mut cursor = 0u64;
+        for seg in &segs {
+            assert_eq!(seg.start, cursor);
+            assert!(seg.end >= seg.start);
+            cursor = seg.end + 1;
+        }
+        assert_eq!(cursor, 10_000_001);
+        assert!(!validate_segments_complete(&segs, 10_000_001));
+
+        let completed: Vec<SegmentRange> = segs
+            .into_iter()
+            .map(|mut s| {
+                s.downloaded = s.len();
+                s
+            })
+            .collect();
+        assert_eq!(aggregate_segment_progress(&completed), 10_000_001);
+        assert!(validate_segments_complete(&completed, 10_000_001));
+    }
+
+    #[test]
+    fn validates_content_range_headers_strictly() {
+        assert!(validate_content_range("bytes 0-1023/4096", 0, 1023, Some(4096)));
+        assert!(validate_content_range("bytes 1024-2047/*", 1024, 2047, None));
+        assert!(!validate_content_range("bytes 0-1022/4096", 0, 1023, Some(4096)));
+        assert!(!validate_content_range("bytes 0-1023/9999", 0, 1023, Some(4096)));
+        assert!(!validate_content_range("items 0-1023/4096", 0, 1023, Some(4096)));
+    }
+
+    #[test]
+    fn adapts_connections_and_backoff() {
+        // Scale down if parallel speed is slower than baseline
+        assert_eq!(should_adapt_segment_count(4, 2_000_000, 1_500_000, 4), 2);
+        // Scale up if throughput gains clearly
+        assert_eq!(should_adapt_segment_count(2, 1_000_000, 1_600_000, 4), 3);
+        // Exponential backoff capped
+        assert_eq!(compute_retry_backoff_ms(0, 500, 8000), 500);
+        assert_eq!(compute_retry_backoff_ms(1, 500, 8000), 1000);
+        assert_eq!(compute_retry_backoff_ms(2, 500, 8000), 2000);
+        assert_eq!(compute_retry_backoff_ms(6, 500, 8000), 8000);
+    }
+}
+
+/// Network quality classification driving adaptive download concurrency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkTier {
+    Offline,
+    Slow,
+    Cellular,
+    Wifi,
+    UnmeteredFast,
+}
+
+impl NetworkTier {
+    pub fn from_code(code: &str) -> Self {
+        match code.trim().to_ascii_uppercase().as_str() {
+            "OFFLINE" => Self::Offline,
+            "SLOW" => Self::Slow,
+            "CELLULAR" => Self::Cellular,
+            "UNMETERED_FAST" => Self::UnmeteredFast,
+            "WIFI" => Self::Wifi,
+            _ => Self::Wifi,
+        }
+    }
+
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Offline => "OFFLINE",
+            Self::Slow => "SLOW",
+            Self::Cellular => "CELLULAR",
+            Self::Wifi => "WIFI",
+            Self::UnmeteredFast => "UNMETERED_FAST",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DownloadPolicyDecision {
+    pub max_parallel_downloads: u32,
+    pub segments_per_file: u32,
+    pub io_buffer_bytes: u32,
+    pub use_multi_connection: bool,
+    pub max_retries: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SegmentRange {
+    pub index: u32,
+    pub start: u64,
+    pub end: u64,
+    pub downloaded: u64,
+}
+
+impl SegmentRange {
+    pub fn len(&self) -> u64 {
+        if self.end >= self.start {
+            self.end - self.start + 1
+        } else {
+            0
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+const SMALL_FILE_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024;   // 2 MB
+const MEDIUM_FILE_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024; // 16 MB
+const LARGE_FILE_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024;  // 32 MB
+
+/// Computes conservative, memory-aware adaptive download parameters.
+/// Single-connection is always preserved as fallback when Range or validator is absent.
+pub fn recommend_download_policy(
+    file_size_bytes: u64,
+    accepts_range: bool,
+    has_validator: bool,
+    network_tier: NetworkTier,
+    low_ram_mode: bool,
+) -> DownloadPolicyDecision {
+    let max_parallel = match (network_tier, low_ram_mode) {
+        (NetworkTier::Offline, _) => 1,
+        (NetworkTier::Slow, _) | (_, true) => 1,
+        (NetworkTier::Cellular, false) => 2,
+        (NetworkTier::Wifi | NetworkTier::UnmeteredFast, false) => 3,
+    };
+
+    let io_buffer = if low_ram_mode || file_size_bytes < SMALL_FILE_THRESHOLD_BYTES {
+        32 * 1024
+    } else {
+        64 * 1024
+    };
+
+    let max_retries = match network_tier {
+        NetworkTier::Offline => 1,
+        NetworkTier::Slow | NetworkTier::Cellular => 4,
+        NetworkTier::Wifi | NetworkTier::UnmeteredFast => 3,
+    };
+
+    let can_segment = accepts_range
+        && has_validator
+        && file_size_bytes >= SMALL_FILE_THRESHOLD_BYTES
+        && !matches!(network_tier, NetworkTier::Offline | NetworkTier::Slow);
+
+    let segments = if !can_segment {
+        1
+    } else if low_ram_mode {
+        if file_size_bytes >= MEDIUM_FILE_THRESHOLD_BYTES { 2 } else { 1 }
+    } else {
+        match network_tier {
+            NetworkTier::Cellular => {
+                if file_size_bytes >= MEDIUM_FILE_THRESHOLD_BYTES { 2 } else { 1 }
+            }
+            NetworkTier::Wifi | NetworkTier::UnmeteredFast => {
+                if file_size_bytes >= LARGE_FILE_THRESHOLD_BYTES {
+                    4
+                } else if file_size_bytes >= MEDIUM_FILE_THRESHOLD_BYTES {
+                    3
+                } else {
+                    2
+                }
+            }
+            _ => 1,
+        }
+    };
+
+    DownloadPolicyDecision {
+        max_parallel_downloads: max_parallel,
+        segments_per_file: segments,
+        io_buffer_bytes: io_buffer,
+        use_multi_connection: segments > 1,
+        max_retries,
+    }
+}
+
+/// Partitions `total_bytes` into contiguous, non-overlapping inclusive byte ranges `[start, end]`.
+pub fn plan_segments(total_bytes: u64, requested_count: u32, min_segment_bytes: u64) -> Vec<SegmentRange> {
+    if total_bytes == 0 || requested_count == 0 {
+        return Vec::new();
+    }
+    let min_seg = min_segment_bytes.max(1);
+    let max_by_size = (total_bytes / min_seg).max(1) as u32;
+    let count = requested_count.min(max_by_size).clamp(1, 4);
+    let base_chunk = total_bytes / (count as u64);
+    let remainder = total_bytes % (count as u64);
+
+    let mut out = Vec::with_capacity(count as usize);
+    let mut start = 0u64;
+    for i in 0..count {
+        let extra = if (i as u64) < remainder { 1 } else { 0 };
+        let len = base_chunk + extra;
+        let end = start + len - 1;
+        out.push(SegmentRange {
+            index: i,
+            start,
+            end,
+            downloaded: 0,
+        });
+        start = end + 1;
+    }
+    out
+}
+
+pub fn aggregate_segment_progress(segments: &[SegmentRange]) -> u64 {
+    segments.iter().fold(0u64, |acc, seg| {
+        acc.saturating_add(seg.downloaded.min(seg.len()))
+    })
+}
+
+/// Verifies segments form an exact gapless cover of `[0, total_bytes - 1]` with all bytes downloaded.
+pub fn validate_segments_complete(segments: &[SegmentRange], total_bytes: u64) -> bool {
+    if total_bytes == 0 || segments.is_empty() {
+        return false;
+    }
+    let mut expected_start = 0u64;
+    for seg in segments {
+        if seg.start != expected_start || seg.end < seg.start {
+            return false;
+        }
+        let seg_len = seg.len();
+        if seg.downloaded != seg_len {
+            return false;
+        }
+        expected_start = seg.end.saturating_add(1);
+    }
+    expected_start == total_bytes
+}
+
+/// Strictly validates an HTTP `Content-Range: bytes start-end/total` response header.
+pub fn validate_content_range(
+    header: &str,
+    expected_start: u64,
+    expected_end: u64,
+    expected_total: Option<u64>,
+) -> bool {
+    let trimmed = header.trim();
+    let Some(rest) = trimmed.strip_prefix("bytes ").or_else(|| {
+        if trimmed.len() > 6 && trimmed[..6].eq_ignore_ascii_case("bytes ") {
+            Some(&trimmed[6..])
+        } else {
+            None
+        }
+    }) else {
+        return false;
+    };
+    let Some((range_part, total_part)) = rest.split_once('/') else {
+        return false;
+    };
+    let Some((start_s, end_s)) = range_part.split_once('-') else {
+        return false;
+    };
+    let Ok(start) = start_s.trim().parse::<u64>() else {
+        return false;
+    };
+    let Ok(end) = end_s.trim().parse::<u64>() else {
+        return false;
+    };
+    if start != expected_start || end != expected_end || end < start {
+        return false;
+    }
+    let total_clean = total_part.trim();
+    if let Some(exp_total) = expected_total {
+        if total_clean == "*" {
+            return false;
+        }
+        let Ok(parsed_total) = total_clean.parse::<u64>() else {
+            return false;
+        };
+        if parsed_total != exp_total {
+            return false;
+        }
+    } else if total_clean != "*" && total_clean.parse::<u64>().is_err() {
+        return false;
+    }
+    true
+}
+
+/// Exponential backoff bounded by `max_ms` (e.g., 500ms -> 1s -> 2s -> 4s -> 8s).
+pub fn compute_retry_backoff_ms(attempt: u32, base_ms: u64, max_ms: u64) -> u64 {
+    let shift = attempt.min(10);
+    let factor = 1u64.checked_shl(shift).unwrap_or(u64::MAX);
+    base_ms.saturating_mul(factor).min(max_ms.max(base_ms))
+}
+
+/// Dynamically adjusts active connections based on measured throughput vs single/previous baseline.
+/// Never keeps extra connections if they are slower.
+pub fn should_adapt_segment_count(
+    current_conns: u32,
+    baseline_bps: u64,
+    current_bps: u64,
+    max_conns: u32,
+) -> u32 {
+    let clamped_max = max_conns.clamp(1, 4);
+    let cur = current_conns.clamp(1, clamped_max);
+    if baseline_bps == 0 || current_bps == 0 {
+        return cur;
+    }
+    // If multi-connection throughput dropped >15% below baseline, scale down aggressively.
+    if cur > 1 && current_bps.saturating_mul(100) < baseline_bps.saturating_mul(85) {
+        return (cur / 2).max(1);
+    }
+    // If throughput improved >20% and headroom remains, allow +1 connection.
+    if cur < clamped_max && current_bps.saturating_mul(100) >= baseline_bps.saturating_mul(120) {
+        return cur + 1;
+    }
+    cur
 }

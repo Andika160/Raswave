@@ -388,7 +388,11 @@ fun DownloadsScreen(
     onDelete: (DownloadEntity) -> Unit,
     onClearFinished: () -> Unit,
     onInstallApk: (DownloadEntity) -> Unit,
-    onOpenFile: (DownloadEntity) -> Unit
+    onOpenFile: (DownloadEntity) -> Unit,
+    onRetry: (DownloadEntity) -> Unit = onResume,
+    onPauseAll: () -> Unit = {},
+    onResumeAll: () -> Unit = {},
+    onRetryFailed: () -> Unit = {}
 ) {
     val strings = LocalAppStrings.current
     val isIndonesian = appLanguage == com.example.core.AppLanguage.INDONESIAN
@@ -400,6 +404,9 @@ fun DownloadsScreen(
             downloads.filter { AppDownloadManager.categorizeFile(it.fileName, it.mimeType) == selectedCategory }
         }
     }
+    val hasActive = remember(downloads) { downloads.any { it.status == "DOWNLOADING" || it.status == "QUEUED" } }
+    val hasPaused = remember(downloads) { downloads.any { it.status == "PAUSED" } }
+    val hasFailed = remember(downloads) { downloads.any { it.status == "FAILED" || it.status == "CANCELLED" } }
 
     Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         TopScreenHeader(
@@ -438,6 +445,54 @@ fun DownloadsScreen(
                     )
                 }
             }
+
+            if (hasActive || hasPaused || hasFailed) {
+                LazyRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    contentPadding = PaddingValues(horizontal = 18.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (hasActive) {
+                        item(key = "pause_all") {
+                            OutlinedButton(
+                                onClick = onPauseAll,
+                                shape = RoundedCornerShape(999.dp),
+                                modifier = Modifier.testTag("downloads_pause_all_button")
+                            ) {
+                                Icon(Icons.Default.Pause, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(strings.pauseAllLabel)
+                            }
+                        }
+                    }
+                    if (hasPaused) {
+                        item(key = "resume_all") {
+                            FilledTonalButton(
+                                onClick = onResumeAll,
+                                shape = RoundedCornerShape(999.dp),
+                                modifier = Modifier.testTag("downloads_resume_all_button")
+                            ) {
+                                Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(strings.resumeAllLabel)
+                            }
+                        }
+                    }
+                    if (hasFailed) {
+                        item(key = "retry_failed") {
+                            OutlinedButton(
+                                onClick = onRetryFailed,
+                                shape = RoundedCornerShape(999.dp),
+                                modifier = Modifier.testTag("downloads_retry_failed_button")
+                            ) {
+                                Icon(Icons.Default.RestartAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(strings.retryFailedLabel)
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         if (downloads.isEmpty()) {
@@ -461,9 +516,42 @@ fun DownloadsScreen(
                 items(filteredDownloads, key = { it.id }) { dl ->
                     val isApk = dl.fileName.endsWith(".apk", ignoreCase = true)
                     val liveMetric = if (dl.status == "DOWNLOADING") downloadMetrics[dl.id] else null
-                    val speedEtaLabel = liveMetric?.let {
-                        AppDownloadManager.formatSpeedAndEta(it, isIndonesian)
+                    val percent = if (dl.totalBytes > 0L) {
+                        ((dl.downloadedBytes * 100L) / dl.totalBytes).toInt().coerceIn(0, 100)
+                    } else {
+                        -1
+                    }
+                    val sizeLine = buildString {
+                        append(formatBytes(dl.downloadedBytes))
+                        append(" / ")
+                        append(if (dl.totalBytes > 0L) formatBytes(dl.totalBytes) else strings.unknownSizeLabel)
+                        if (percent >= 0 && dl.status != "COMPLETED") {
+                            append(" · $percent%")
+                        }
+                    }
+                    val speedEtaLabel = liveMetric?.let { m ->
+                        val base = AppDownloadManager.formatSpeedAndEta(m, isIndonesian)
+                        if (m.avgSpeedBytesPerSec > 0L && base.isNotBlank()) {
+                            val avgText = "${AppDownloadManager.formatBytesShort(m.avgSpeedBytesPerSec)}/s"
+                            "$base · ${strings.avgSpeedPrefix} $avgText"
+                        } else {
+                            base
+                        }
                     }.orEmpty()
+                    val connStatusLabel = liveMetric?.let { m ->
+                        buildString {
+                            val label = m.connectionLabel.ifBlank { strings.connStatusSingle }
+                            append(label)
+                            if (m.isRetrying) {
+                                append(" · ")
+                                append(strings.retryingLabel)
+                                if (m.retryCount > 0) append(" (${m.retryCount})")
+                            } else if (m.retryCount > 0) {
+                                append(" · ${m.retryCount}x retry")
+                            }
+                        }
+                    }.orEmpty()
+
                     InsetGroupedSection {
                         Column(
                             modifier = Modifier
@@ -476,12 +564,18 @@ fun DownloadsScreen(
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(dl.fileName, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                     Text(
-                                        "${formatBytes(dl.downloadedBytes)} / ${if (dl.totalBytes > 0) formatBytes(dl.totalBytes) else strings.unknownSizeLabel}",
+                                        dl.fileName,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = sizeLine,
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.testTag("download_size_${dl.id}")
                                     )
                                     if (speedEtaLabel.isNotBlank()) {
                                         Text(
@@ -491,7 +585,16 @@ fun DownloadsScreen(
                                             modifier = Modifier.testTag("download_speed_eta_${dl.id}")
                                         )
                                     }
+                                    if (connStatusLabel.isNotBlank()) {
+                                        Text(
+                                            text = connStatusLabel,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (liveMetric?.isRetrying == true) WarnAmberDark else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.testTag("download_conn_${dl.id}")
+                                        )
+                                    }
                                 }
+                                Spacer(Modifier.width(8.dp))
                                 StatusPill(
                                     text = dl.status,
                                     color = when (dl.status) {
@@ -502,8 +605,8 @@ fun DownloadsScreen(
                                     }
                                 )
                             }
-                            if (dl.status == "DOWNLOADING" || dl.status == "PAUSED") {
-                                if (dl.totalBytes > 0) {
+                            if (dl.status == "DOWNLOADING" || dl.status == "PAUSED" || (dl.status == "QUEUED" && dl.downloadedBytes > 0L)) {
+                                if (dl.totalBytes > 0L) {
                                     val prog = (dl.downloadedBytes.toFloat() / dl.totalBytes).coerceIn(0f, 1f)
                                     LinearProgressIndicator(progress = { prog }, modifier = Modifier.fillMaxWidth())
                                 } else if (dl.status == "DOWNLOADING") {
@@ -529,31 +632,56 @@ fun DownloadsScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                if (dl.status == "DOWNLOADING") {
-                                    IconButton(onClick = { onPause(dl) }) { Icon(Icons.Default.Pause, contentDescription = strings.pauseDesc) }
-                                    IconButton(onClick = { onCancel(dl) }) { Icon(Icons.Default.Close, contentDescription = strings.cancelDesc) }
-                                } else if (dl.status == "PAUSED") {
-                                    IconButton(onClick = { onResume(dl) }) { Icon(Icons.Default.PlayArrow, contentDescription = strings.resumeDesc) }
-                                    IconButton(onClick = { onCancel(dl) }) { Icon(Icons.Default.Close, contentDescription = strings.cancelDesc) }
-                                } else if (dl.status == "COMPLETED") {
-                                    FilledTonalButton(
-                                        onClick = { if (isApk) onInstallApk(dl) else onOpenFile(dl) },
-                                        shape = RoundedCornerShape(999.dp),
-                                        modifier = Modifier.testTag("download_open_button_${dl.id}")
-                                    ) {
-                                        if (isApk) {
-                                            Icon(
-                                                imageVector = Icons.Default.SystemUpdate,
-                                                contentDescription = null,
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                            Spacer(Modifier.width(6.dp))
+                                when (dl.status) {
+                                    "DOWNLOADING", "QUEUED" -> {
+                                        IconButton(onClick = { onPause(dl) }) {
+                                            Icon(Icons.Default.Pause, contentDescription = strings.pauseDesc)
                                         }
-                                        Text(if (isApk) strings.installApkLabel else strings.openFileLabel)
+                                        IconButton(onClick = { onCancel(dl) }) {
+                                            Icon(Icons.Default.Close, contentDescription = strings.cancelDesc)
+                                        }
+                                    }
+                                    "PAUSED" -> {
+                                        IconButton(onClick = { onResume(dl) }) {
+                                            Icon(Icons.Default.PlayArrow, contentDescription = strings.resumeDesc)
+                                        }
+                                        IconButton(onClick = { onCancel(dl) }) {
+                                            Icon(Icons.Default.Close, contentDescription = strings.cancelDesc)
+                                        }
+                                    }
+                                    "FAILED", "CANCELLED" -> {
+                                        FilledTonalButton(
+                                            onClick = { onRetry(dl) },
+                                            shape = RoundedCornerShape(999.dp),
+                                            modifier = Modifier.testTag("download_retry_button_${dl.id}")
+                                        ) {
+                                            Icon(Icons.Default.RestartAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text(strings.retryDesc)
+                                        }
+                                    }
+                                    "COMPLETED" -> {
+                                        FilledTonalButton(
+                                            onClick = { if (isApk) onInstallApk(dl) else onOpenFile(dl) },
+                                            shape = RoundedCornerShape(999.dp),
+                                            modifier = Modifier.testTag("download_open_button_${dl.id}")
+                                        ) {
+                                            if (isApk) {
+                                                Icon(
+                                                    imageVector = Icons.Default.SystemUpdate,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                                Spacer(Modifier.width(6.dp))
+                                            }
+                                            Text(if (isApk) strings.installApkLabel else strings.openFileLabel)
+                                        }
                                     }
                                 }
                                 Spacer(Modifier.weight(1f))
-                                IconButton(onClick = { onDelete(dl) }) { Icon(Icons.Default.Delete, contentDescription = strings.deleteDownloadDesc) }
+                                IconButton(onClick = { onDelete(dl) }) {
+                                    Icon(Icons.Default.Delete, contentDescription = strings.deleteDownloadDesc)
+                                }
                             }
                         }
                     }

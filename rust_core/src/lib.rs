@@ -47,8 +47,11 @@ pub use dns_policy::{
     build_doh_failover_chain, unified_dns_cache_key, validate_doh_endpoint, DohEndpointValidity,
 };
 pub use download::{
-    build_mime_candidates, estimate_eta_seconds, format_bytes, format_eta_seconds, guess_file_name,
-    is_apk_file, resolve_mime_for_file_name, sha256_hex, update_ema_speed_bps,
+    aggregate_segment_progress, build_mime_candidates, compute_retry_backoff_ms,
+    estimate_eta_seconds, format_bytes, format_eta_seconds, guess_file_name, is_apk_file,
+    plan_segments, recommend_download_policy, resolve_mime_for_file_name, sha256_hex,
+    should_adapt_segment_count, update_ema_speed_bps, validate_content_range,
+    validate_segments_complete, DownloadPolicyDecision, NetworkTier, SegmentRange,
 };
 pub use error::{EngineError, EngineResult, ErrorTelemetry};
 pub use extension::{

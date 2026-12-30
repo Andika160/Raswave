@@ -246,6 +246,14 @@ interface AppStrings {
     val cancelDesc: String
     val deleteDownloadDesc: String
     val noDownloadsInCategory: String
+    val pauseAllLabel: String
+    val resumeAllLabel: String
+    val retryFailedLabel: String
+    val retryDesc: String
+    val avgSpeedPrefix: String
+    val retryingLabel: String
+    val queuedLabel: String
+    val connStatusSingle: String
 
     // Reader Mode controls
     val readerThemeLight: String
@@ -693,6 +701,14 @@ object EnglishStrings : AppStrings {
     override val cancelDesc = "Cancel"
     override val deleteDownloadDesc = "Delete download"
     override val noDownloadsInCategory = "No files in this category."
+    override val pauseAllLabel = "Pause All"
+    override val resumeAllLabel = "Resume All"
+    override val retryFailedLabel = "Retry Failed"
+    override val retryDesc = "Retry"
+    override val avgSpeedPrefix = "avg"
+    override val retryingLabel = "Retrying"
+    override val queuedLabel = "Queued"
+    override val connStatusSingle = "Single"
     override val readerThemeLight = "Light"
     override val readerThemeSepia = "Sepia"
     override val readerThemeDark = "Dark"
@@ -1132,6 +1148,14 @@ object IndonesianStrings : AppStrings {
     override val cancelDesc = "Batal"
     override val deleteDownloadDesc = "Hapus unduhan"
     override val noDownloadsInCategory = "Tidak ada file di kategori ini."
+    override val pauseAllLabel = "Jeda Semua"
+    override val resumeAllLabel = "Lanjutkan Semua"
+    override val retryFailedLabel = "Ulangi Gagal"
+    override val retryDesc = "Ulangi"
+    override val avgSpeedPrefix = "rata2"
+    override val retryingLabel = "Mencoba ulang"
+    override val queuedLabel = "Antre"
+    override val connStatusSingle = "Tunggal"
     override val readerThemeLight = "Terang"
     override val readerThemeSepia = "Sepia"
     override val readerThemeDark = "Gelap"

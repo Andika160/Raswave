@@ -114,7 +114,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
         },
-        isIndonesianProvider = { _uiState.value.settings.language == AppLanguage.INDONESIAN }
+        isIndonesianProvider = { _uiState.value.settings.language == AppLanguage.INDONESIAN },
+        lowRamModeProvider = { _uiState.value.settings.lowRamMode }
     )
     val webViewPool = WebViewPool(application, adBlockEngine, this)
 
@@ -3273,6 +3274,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         _fullscreenView.value = null
         webViewPool.cancelPendingFileChooser()
         webViewPool.destroyAll()
+        downloadManager.release()
         super.onCleared()
     }
 }

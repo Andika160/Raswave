@@ -17,8 +17,10 @@ use crate::data_saver::{estimate_data_saver_blocked_bytes, should_open_cross_sit
 use crate::diagnostics::DiagnosticsMonitor;
 use crate::dns::{parse_doh_json_response, DnsCache};
 use crate::download::{
-    build_mime_candidates, estimate_eta_seconds, format_bytes, format_eta_seconds, guess_file_name,
-    is_apk_file, resolve_mime_for_file_name, sha256_hex, update_ema_speed_bps,
+    build_mime_candidates, compute_retry_backoff_ms, estimate_eta_seconds, format_bytes,
+    format_eta_seconds, guess_file_name, is_apk_file, plan_segments, recommend_download_policy,
+    resolve_mime_for_file_name, sha256_hex, should_adapt_segment_count, update_ema_speed_bps,
+    validate_content_range, NetworkTier,
 };
 use crate::extension::{matches_any_pattern, parse_user_script};
 use crate::favicon::{extract_icon_candidates, parse_search_suggestions};
@@ -1483,6 +1485,115 @@ pub extern "system" fn Java_com_example_core_NativeBridge_nativeCalcWallpaperSam
         raw_width.max(0) as u32,
         raw_height.max(0) as u32,
         max_dimension.max(1) as u32,
+    ) as jint
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeRecommendDownloadPolicy(
+    mut env: JNIEnv,
+    _class: JClass,
+    file_size_bytes: jlong,
+    accepts_range: jboolean,
+    has_validator: jboolean,
+    network_tier: JString,
+    low_ram_mode: jboolean,
+) -> jstring {
+    let tier_str = jstring_to_string(&mut env, &network_tier);
+    let decision = recommend_download_policy(
+        file_size_bytes.max(0) as u64,
+        accepts_range != JNI_FALSE,
+        has_validator != JNI_FALSE,
+        NetworkTier::from_code(&tier_str),
+        low_ram_mode != JNI_FALSE,
+    );
+    let payload = format!(
+        "{}|{}|{}|{}|{}",
+        decision.max_parallel_downloads,
+        decision.segments_per_file,
+        decision.io_buffer_bytes,
+        if decision.use_multi_connection { 1 } else { 0 },
+        decision.max_retries
+    );
+    string_to_jstring(&env, payload)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativePlanDownloadSegments(
+    env: JNIEnv,
+    _class: JClass,
+    total_bytes: jlong,
+    requested_count: jint,
+    min_segment_bytes: jlong,
+) -> jstring {
+    let segs = plan_segments(
+        total_bytes.max(0) as u64,
+        requested_count.max(0) as u32,
+        min_segment_bytes.max(1) as u64,
+    );
+    let payload = segs
+        .iter()
+        .map(|s| format!("{}:{}:{}", s.index, s.start, s.end))
+        .collect::<Vec<_>>()
+        .join(",");
+    string_to_jstring(&env, payload)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeValidateContentRange(
+    mut env: JNIEnv,
+    _class: JClass,
+    header: JString,
+    expected_start: jlong,
+    expected_end: jlong,
+    expected_total: jlong,
+) -> jboolean {
+    let hdr = jstring_to_string(&mut env, &header);
+    let exp_total = if expected_total > 0 {
+        Some(expected_total as u64)
+    } else {
+        None
+    };
+    if validate_content_range(
+        &hdr,
+        expected_start.max(0) as u64,
+        expected_end.max(0) as u64,
+        exp_total,
+    ) {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeComputeRetryBackoffMs(
+    _env: JNIEnv,
+    _class: JClass,
+    attempt: jint,
+    base_ms: jlong,
+    max_ms: jlong,
+) -> jlong {
+    compute_retry_backoff_ms(
+        attempt.max(0) as u32,
+        base_ms.max(0) as u64,
+        max_ms.max(0) as u64,
+    ) as jlong
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeAdaptDownloadConnections(
+    _env: JNIEnv,
+    _class: JClass,
+    current_conns: jint,
+    baseline_bps: jlong,
+    current_bps: jlong,
+    max_conns: jint,
+) -> jint {
+    should_adapt_segment_count(
+        current_conns.max(1) as u32,
+        baseline_bps.max(0) as u64,
+        current_bps.max(0) as u64,
+        max_conns.max(1) as u32,
     ) as jint
 }
 

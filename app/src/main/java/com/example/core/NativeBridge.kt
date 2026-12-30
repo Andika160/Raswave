@@ -1387,4 +1387,126 @@ object NativeBridge {
         rawHeight: Int,
         maxDimension: Int
     ): Int
+
+    // ---------- Adaptive Download Engine Policy (v1.24.0) ----------
+
+    data class NativeDownloadPolicy(
+        val maxParallelDownloads: Int,
+        val segmentsPerFile: Int,
+        val ioBufferBytes: Int,
+        val useMultiConnection: Boolean,
+        val maxRetries: Int
+    )
+
+    data class NativeSegmentRange(
+        val index: Int,
+        val start: Long,
+        val end: Long
+    )
+
+    fun recommendDownloadPolicy(
+        fileSizeBytes: Long,
+        acceptsRange: Boolean,
+        hasValidator: Boolean,
+        networkTier: String,
+        lowRamMode: Boolean
+    ): NativeDownloadPolicy? {
+        if (!isRustNativeLoaded) return null
+        val raw = runCatching {
+            nativeRecommendDownloadPolicy(fileSizeBytes, acceptsRange, hasValidator, networkTier, lowRamMode)
+        }.getOrNull()?.takeIf { it.isNotEmpty() } ?: return null
+        val p = raw.split('|', limit = 5)
+        if (p.size < 5) return null
+        return NativeDownloadPolicy(
+            maxParallelDownloads = p[0].toIntOrNull()?.coerceIn(1, 3) ?: 1,
+            segmentsPerFile = p[1].toIntOrNull()?.coerceIn(1, 4) ?: 1,
+            ioBufferBytes = p[2].toIntOrNull()?.coerceIn(16 * 1024, 128 * 1024) ?: 32 * 1024,
+            useMultiConnection = p[3] == "1",
+            maxRetries = p[4].toIntOrNull()?.coerceIn(1, 6) ?: 3
+        )
+    }
+
+    fun planDownloadSegments(
+        totalBytes: Long,
+        requestedCount: Int,
+        minSegmentBytes: Long = 512L * 1024L
+    ): List<NativeSegmentRange>? {
+        if (!isRustNativeLoaded) return null
+        val raw = runCatching {
+            nativePlanDownloadSegments(totalBytes, requestedCount, minSegmentBytes)
+        }.getOrNull()?.takeIf { it.isNotEmpty() } ?: return null
+        return raw.split(',').mapNotNull { token ->
+            val parts = token.split(':')
+            if (parts.size != 3) return@mapNotNull null
+            val idx = parts[0].toIntOrNull() ?: return@mapNotNull null
+            val start = parts[1].toLongOrNull() ?: return@mapNotNull null
+            val end = parts[2].toLongOrNull() ?: return@mapNotNull null
+            NativeSegmentRange(idx, start, end)
+        }.takeIf { it.isNotEmpty() }
+    }
+
+    fun validateContentRange(
+        header: String,
+        expectedStart: Long,
+        expectedEnd: Long,
+        expectedTotal: Long = -1L
+    ): Boolean? {
+        if (!isRustNativeLoaded) return null
+        return runCatching {
+            nativeValidateContentRange(header, expectedStart, expectedEnd, expectedTotal)
+        }.getOrNull()
+    }
+
+    fun computeRetryBackoffMs(attempt: Int, baseMs: Long, maxMs: Long): Long? {
+        if (!isRustNativeLoaded) return null
+        return runCatching {
+            nativeComputeRetryBackoffMs(attempt, baseMs, maxMs)
+        }.getOrNull()?.takeIf { it >= 0L }
+    }
+
+    fun adaptDownloadConnections(
+        currentConns: Int,
+        baselineBps: Long,
+        currentBps: Long,
+        maxConns: Int
+    ): Int? {
+        if (!isRustNativeLoaded) return null
+        return runCatching {
+            nativeAdaptDownloadConnections(currentConns, baselineBps, currentBps, maxConns)
+        }.getOrNull()?.takeIf { it >= 1 }
+    }
+
+    private external fun nativeRecommendDownloadPolicy(
+        fileSizeBytes: Long,
+        acceptsRange: Boolean,
+        hasValidator: Boolean,
+        networkTier: String,
+        lowRamMode: Boolean
+    ): String
+
+    private external fun nativePlanDownloadSegments(
+        totalBytes: Long,
+        requestedCount: Int,
+        minSegmentBytes: Long
+    ): String
+
+    private external fun nativeValidateContentRange(
+        header: String,
+        expectedStart: Long,
+        expectedEnd: Long,
+        expectedTotal: Long
+    ): Boolean
+
+    private external fun nativeComputeRetryBackoffMs(
+        attempt: Int,
+        baseMs: Long,
+        maxMs: Long
+    ): Long
+
+    private external fun nativeAdaptDownloadConnections(
+        currentConns: Int,
+        baselineBps: Long,
+        currentBps: Long,
+        maxConns: Int
+    ): Int
 }

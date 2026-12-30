@@ -3,7 +3,6 @@ package com.example.core
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
-import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -12,7 +11,6 @@ import android.os.Environment
 import android.os.storage.StorageManager
 import android.provider.DocumentsContract
 import android.provider.MediaStore
-import android.webkit.CookieManager
 import android.webkit.MimeTypeMap
 import androidx.core.app.NotificationCompat
 import androidx.core.content.FileProvider
@@ -29,32 +27,46 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-import okhttp3.Request
-import okhttp3.Response
+import okhttp3.OkHttpClient
 import java.io.File
-import java.io.FileOutputStream
 import java.io.InputStream
-import java.io.OutputStream
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicLong
 
 data class DownloadTransferMetrics(
     val speedBytesPerSec: Long = 0L,
-    val etaSeconds: Long = -1L
+    val etaSeconds: Long = -1L,
+    val avgSpeedBytesPerSec: Long = 0L,
+    val peakSpeedBytesPerSec: Long = 0L,
+    val activeConnections: Int = 1,
+    val connectionLabel: String = "",
+    val firstByteLatencyMs: Long = -1L,
+    val retryCount: Int = 0,
+    val isRetrying: Boolean = false
 )
 
 /**
- * Real OkHttp multi-download queue with bounded concurrency, pause/resume HTTP Range support,
- * public Download folder (MediaStore), removable SD Card Download folder,
- * Storage Access Framework (SAF) custom folders, full SHA-256 verification, and Room persistence.
+ * Adaptive OkHttp download manager with:
+ * - Rust-backed policy, segment planner, Content-Range validator, and retry backoff
+ * - Segmented 2–4 connection parallel HTTP Range downloads with strict 206 & ETag/Last-Modified validation
+ * - Automatic single-connection fallback on non-Range, 429/503 limiting, or validator mismatch
+ * - Streaming merge with single-pass SHA-256 verification and pre-flight free-space checks
+ * - Priority queue, dynamic network-aware concurrency, Pause All / Resume All / Retry Failed
+ * - Atomic sidecar resume metadata persisting across app restarts
  */
 class AppDownloadManager(
     private val context: Context,
     private val downloadDao: DownloadDao,
     private val scope: CoroutineScope,
     private val onDownloadCompleted: ((localPath: String, fileName: String, mimeType: String) -> Unit)? = null,
-    private val isIndonesianProvider: () -> Boolean = { false }
+    private val isIndonesianProvider: () -> Boolean = { false },
+    private val lowRamModeProvider: () -> Boolean = { false },
+    customHttpClient: OkHttpClient? = null,
+    private val networkTierProviderOverride: (() -> DownloadNetworkTier)? = null,
+    private val availableSpaceProviderOverride: ((String) -> Long)? = null,
+    internal val allowLoopbackHttpForTests: Boolean = false,
+    internal val forceSingleConnection: Boolean = false
 ) {
     private data class QueuedDownload(
         val id: Long,
@@ -62,39 +74,136 @@ class AppDownloadManager(
         val fileName: String,
         val targetPathOrUri: String,
         val mimeType: String,
-        val resume: Boolean
+        val resume: Boolean,
+        val priority: DownloadPriority,
+        val enqueuedSeq: Long
     )
 
-    private data class DownloadRequestMeta(
+    internal data class DownloadRequestMeta(
         val userAgent: String? = null,
         val referer: String? = null,
         val isPrivate: Boolean = false
     )
 
-    private val client = SharedHttpPool.client(
-        connectTimeoutSecs = 12L,
-        readTimeoutSecs = 30L
+    private val httpClient: OkHttpClient = customHttpClient ?: SharedHttpPool.downloadClient(
+        connectTimeoutSecs = 15L,
+        readTimeoutSecs = 45L,
+        writeTimeoutSecs = 30L,
+        pingIntervalSecs = 20L
     )
 
-    private val noRedirectClient by lazy {
-        client.newBuilder()
-            .followRedirects(false)
-            .followSslRedirects(false)
-            .build()
+    internal val metadataStore = DownloadMetadataStore(context)
+    private val networkMonitor = DownloadNetworkMonitor(context) { _ ->
+        synchronized(queueLock) { drainQueueLocked() }
     }
 
     private val queueLock = Any()
+    private val queueSeq = AtomicLong(0L)
     private val activeJobs = ConcurrentHashMap<Long, Job>()
-    private val pendingQueue = ConcurrentLinkedQueue<QueuedDownload>()
+    private val pendingQueue = mutableListOf<QueuedDownload>()
     private val pausedFlags = ConcurrentHashMap<Long, Boolean>()
+    private val priorities = ConcurrentHashMap<Long, DownloadPriority>()
     private val liveProgress = ConcurrentHashMap<Long, Pair<Long, Long>>()
     private val requestMeta = ConcurrentHashMap<Long, DownloadRequestMeta>()
+
     private val _downloadMetrics = MutableStateFlow<Map<Long, DownloadTransferMetrics>>(emptyMap())
     val downloadMetrics: StateFlow<Map<Long, DownloadTransferMetrics>> = _downloadMetrics.asStateFlow()
+
+    private val _networkTier = MutableStateFlow(DownloadNetworkTier.WIFI)
+    val networkTier: StateFlow<DownloadNetworkTier> = _networkTier.asStateFlow()
+
     private val channelId = "rustlight_downloads"
+
+    private val transferEngine = AdaptiveDownloadTransfer(
+        context = context,
+        httpClient = httpClient,
+        metadataStore = metadataStore,
+        networkTierProvider = { currentNetworkTier() },
+        lowRamModeProvider = lowRamModeProvider,
+        availableSpaceProvider = { path -> queryAvailableSpaceBytes(path) },
+        allowLoopbackHttpForTests = allowLoopbackHttpForTests,
+        forceSingleConnection = forceSingleConnection,
+        maxRedirects = MAX_REDIRECTS,
+        dbEmitIntervalMs = DB_EMIT_INTERVAL_MS,
+        dbEmitByteDelta = DB_EMIT_BYTE_DELTA,
+        uiEmitIntervalMs = UI_EMIT_INTERVAL_MS,
+        notifEmitIntervalMs = NOTIF_EMIT_INTERVAL_MS,
+        isPaused = { id -> pausedFlags[id] == true },
+        onLocalPathChanged = { id, path -> downloadDao.updateLocalPath(id, path) },
+        onProgress = { id, downloaded, total, metrics, persistDb, notify ->
+            liveProgress[id] = downloaded to total
+            if (metrics != null) {
+                setLiveMetrics(id, metrics)
+            }
+            if (persistDb) {
+                downloadDao.updateProgress(id, downloaded, total, "DOWNLOADING")
+            }
+            if (notify) {
+                val activeName = activeFileNames[id].orEmpty()
+                if (activeName.isNotBlank()) {
+                    notifyProgress(id.toInt(), activeName, downloaded, total, metrics)
+                }
+            }
+        }
+    )
+
+    private val activeFileNames = ConcurrentHashMap<Long, String>()
 
     init {
         ensureNotificationChannel()
+        if (networkTierProviderOverride == null) {
+            networkMonitor.register()
+        }
+        _networkTier.value = currentNetworkTier()
+    }
+
+    fun release() {
+        networkMonitor.unregister()
+        synchronized(queueLock) {
+            pendingQueue.clear()
+            activeJobs.values.forEach { it.cancel() }
+            activeJobs.clear()
+        }
+    }
+
+    private fun currentNetworkTier(): DownloadNetworkTier {
+        val tier = networkTierProviderOverride?.invoke() ?: networkMonitor.currentTier()
+        _networkTier.value = tier
+        return tier
+    }
+
+    private fun currentMaxConcurrentDownloads(): Int {
+        return DownloadEnginePolicy.recommendPolicy(
+            fileSizeBytes = 0L,
+            acceptsRange = false,
+            hasValidator = false,
+            networkTier = currentNetworkTier(),
+            lowRamMode = lowRamModeProvider()
+        ).maxParallelDownloads.coerceIn(1, MAX_CONCURRENT_DOWNLOADS)
+    }
+
+    private fun queryAvailableSpaceBytes(targetPathOrUri: String): Long {
+        availableSpaceProviderOverride?.let { return it(targetPathOrUri) }
+        return runCatching {
+            when {
+                targetPathOrUri == PUBLIC_MEDIASTORE_DOWNLOADS || targetPathOrUri.startsWith("content://") ->
+                    Environment.getExternalStorageDirectory().usableSpace
+                else -> {
+                    val f = File(targetPathOrUri)
+                    val dir = f.parentFile ?: f
+                    if (!dir.exists()) dir.mkdirs()
+                    dir.usableSpace
+                }
+            }
+        }.getOrDefault(Long.MAX_VALUE)
+    }
+
+    private fun isUrlAllowedForEngine(rawUrl: String): Boolean {
+        if (isAllowedDownloadUrl(rawUrl)) return true
+        if (!allowLoopbackHttpForTests) return false
+        val parsed = rawUrl.trim().toHttpUrlOrNull() ?: return false
+        return parsed.scheme.equals("http", ignoreCase = true) &&
+            (parsed.host == "127.0.0.1" || parsed.host.equals("localhost", ignoreCase = true))
     }
 
     private fun setLiveMetrics(id: Long, metrics: DownloadTransferMetrics) {
@@ -123,7 +232,6 @@ class AppDownloadManager(
     ): List<DownloadStorageOption> {
         val options = mutableListOf<DownloadStorageOption>()
 
-        // 1. Primary public Download folder
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val primaryFree = runCatching {
                 Environment.getExternalStorageDirectory().usableSpace
@@ -159,13 +267,8 @@ class AppDownloadManager(
             )
         }
 
-        // 2. Removable SD Card (only if physically inserted & mounted) -> SD Card Download folder
-        val sdCardOption = detectSdCardDownloadOption()
-        if (sdCardOption != null) {
-            options.add(sdCardOption)
-        }
+        detectSdCardDownloadOption()?.let { options.add(it) }
 
-        // 3. Previously selected SAF custom folder (if permission still persisted)
         if (customTreeUri.isNotBlank() && hasPersistedTreePermission(customTreeUri)) {
             options.add(
                 DownloadStorageOption(
@@ -181,7 +284,6 @@ class AppDownloadManager(
     }
 
     private fun detectSdCardDownloadOption(): DownloadStorageOption? {
-        // Check StorageManager removable volumes first
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val sm = context.getSystemService(StorageManager::class.java)
             val removableVol = sm?.storageVolumes?.firstOrNull {
@@ -204,7 +306,6 @@ class AppDownloadManager(
             }
         }
 
-        // Fallback to secondary external files Download directory on removable SD card
         val externalDirs = context.getExternalFilesDirs(Environment.DIRECTORY_DOWNLOADS)
         for (index in 1 until externalDirs.size) {
             val dir = externalDirs[index] ?: continue
@@ -234,11 +335,42 @@ class AppDownloadManager(
     fun sanitizeFileName(raw: String): String =
         Companion.sanitizeFileName(raw)
 
+    fun getPriority(downloadId: Long): DownloadPriority =
+        priorities[downloadId] ?: metadataStore.load(downloadId)?.priority ?: DownloadPriority.NORMAL
+
+    fun setPriority(item: DownloadEntity, priority: DownloadPriority) {
+        priorities[item.id] = priority
+        scope.launch(Dispatchers.IO) {
+            val existing = metadataStore.load(item.id)
+            if (existing != null) {
+                metadataStore.save(existing.copy(priority = priority))
+            } else {
+                metadataStore.save(
+                    DownloadResumeMeta(
+                        downloadId = item.id,
+                        url = item.url,
+                        totalBytes = item.totalBytes,
+                        priority = priority
+                    )
+                )
+            }
+            synchronized(queueLock) {
+                val idx = pendingQueue.indexOfFirst { it.id == item.id }
+                if (idx >= 0) {
+                    val updated = pendingQueue.removeAt(idx).copy(priority = priority)
+                    pendingQueue.add(updated)
+                    sortPendingLocked()
+                }
+            }
+        }
+    }
+
     companion object {
         const val PUBLIC_MEDIASTORE_DOWNLOADS = "mediastore://downloads"
         const val MAX_CONCURRENT_DOWNLOADS = 3
         private const val DB_EMIT_INTERVAL_MS = 750L
         private const val DB_EMIT_BYTE_DELTA = 256L * 1024L
+        private const val UI_EMIT_INTERVAL_MS = 400L
         private const val NOTIF_EMIT_INTERVAL_MS = 800L
         private const val MAX_REDIRECTS = 5
 
@@ -443,9 +575,7 @@ class AppDownloadManager(
             val extLower = baseName.substringAfterLast('.', "").lowercase()
             val hasKnownExt = baseName.contains('.') && extLower in KnownExtensions
 
-            if (hasKnownExt) {
-                return baseName
-            }
+            if (hasKnownExt) return baseName
 
             val mimeExt = resolveExtensionFromMime(mimeType)
             val urlHintExt = resolveExtensionHintFromUrl(url)
@@ -553,10 +683,11 @@ class AppDownloadManager(
         estimatedSizeBytes: Long = 0L,
         userAgent: String? = null,
         referer: String? = null,
-        isPrivate: Boolean = false
+        isPrivate: Boolean = false,
+        priority: DownloadPriority = DownloadPriority.NORMAL
     ): String? {
         val safeUrl = url.trim()
-        if (!isAllowedDownloadUrl(safeUrl)) return null
+        if (!isUrlAllowedForEngine(safeUrl)) return null
 
         val chosenName = if (!customFileName.isNullOrBlank()) {
             sanitizeFileName(customFileName)
@@ -586,6 +717,7 @@ class AppDownloadManager(
                     status = "QUEUED"
                 )
             )
+            priorities[id] = priority
             requestMeta[id] = DownloadRequestMeta(
                 userAgent = userAgent?.takeIf { it.isNotBlank() },
                 referer = referer?.takeIf { it.startsWith("https://", ignoreCase = true) },
@@ -598,7 +730,9 @@ class AppDownloadManager(
                     fileName = chosenName,
                     targetPathOrUri = initialLocalPath,
                     mimeType = resolvedMime,
-                    resume = false
+                    resume = false,
+                    priority = priority,
+                    enqueuedSeq = queueSeq.incrementAndGet()
                 )
             )
         }
@@ -619,7 +753,6 @@ class AppDownloadManager(
                 return candidate.absolutePath
             }
         }
-        // Default: public Download folder
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             PUBLIC_MEDIASTORE_DOWNLOADS
         } else {
@@ -636,7 +769,9 @@ class AppDownloadManager(
 
     fun pause(item: DownloadEntity) {
         pausedFlags[item.id] = true
-        pendingQueue.removeAll { it.id == item.id }
+        synchronized(queueLock) {
+            pendingQueue.removeAll { it.id == item.id }
+        }
         clearLiveMetrics(item.id)
         val jobToCancel = synchronized(queueLock) { activeJobs.remove(item.id) }
         jobToCancel?.cancel()
@@ -650,8 +785,34 @@ class AppDownloadManager(
         }
     }
 
+    fun pauseAll() {
+        val toPause: List<Pair<Long, Job?>>
+        val queuedIds: List<Long>
+        synchronized(queueLock) {
+            toPause = activeJobs.entries.map { it.key to it.value }
+            activeJobs.clear()
+            queuedIds = pendingQueue.map { it.id }
+            pendingQueue.clear()
+        }
+        (toPause.map { it.first } + queuedIds).forEach { id ->
+            pausedFlags[id] = true
+            clearLiveMetrics(id)
+        }
+        toPause.forEach { it.second?.cancel() }
+        scope.launch(Dispatchers.IO) {
+            (toPause.map { it.first } + queuedIds).forEach { id ->
+                val (dl, tot) = liveProgress[id] ?: (0L to 0L)
+                val name = activeFileNames[id].orEmpty().ifBlank { "Download" }
+                if (pausedFlags[id] == true) {
+                    downloadDao.updateProgress(id, dl, tot, "PAUSED")
+                    notifyState(id.toInt(), name, "Paused · Tap to manage")
+                }
+            }
+        }
+    }
+
     fun resume(item: DownloadEntity) {
-        if (!isAllowedDownloadUrl(item.url)) {
+        if (!isUrlAllowedForEngine(item.url)) {
             scope.launch(Dispatchers.IO) {
                 downloadDao.updateProgress(
                     item.id,
@@ -671,20 +832,70 @@ class AppDownloadManager(
                 fileName = item.fileName,
                 targetPathOrUri = item.localPath,
                 mimeType = item.mimeType,
-                resume = true
+                resume = true,
+                priority = getPriority(item.id),
+                enqueuedSeq = queueSeq.incrementAndGet()
             )
         )
     }
 
+    fun resumeAll(items: List<DownloadEntity>) {
+        items
+            .filter { it.status == "PAUSED" }
+            .sortedBy { getPriority(it.id).rank }
+            .forEach { resume(it) }
+    }
+
+    fun retry(item: DownloadEntity) {
+        if (!isUrlAllowedForEngine(item.url)) {
+            scope.launch(Dispatchers.IO) {
+                downloadDao.updateProgress(
+                    item.id,
+                    item.downloadedBytes,
+                    item.totalBytes,
+                    "FAILED",
+                    err = "Only HTTPS downloads are supported"
+                )
+            }
+            return
+        }
+        pausedFlags.remove(item.id)
+        val shouldResume = item.status == "FAILED" && item.downloadedBytes > 0L
+        enqueueOrStart(
+            QueuedDownload(
+                id = item.id,
+                url = item.url,
+                fileName = item.fileName,
+                targetPathOrUri = item.localPath,
+                mimeType = item.mimeType,
+                resume = shouldResume,
+                priority = getPriority(item.id),
+                enqueuedSeq = queueSeq.incrementAndGet()
+            )
+        )
+    }
+
+    fun retryFailed(items: List<DownloadEntity>) {
+        items
+            .filter { it.status == "FAILED" || it.status == "CANCELLED" }
+            .sortedBy { getPriority(it.id).rank }
+            .forEach { retry(it) }
+    }
+
     fun cancel(item: DownloadEntity) {
         pausedFlags.remove(item.id)
-        pendingQueue.removeAll { it.id == item.id }
+        synchronized(queueLock) {
+            pendingQueue.removeAll { it.id == item.id }
+        }
         clearLiveMetrics(item.id)
         val jobToCancel = synchronized(queueLock) { activeJobs.remove(item.id) }
         jobToCancel?.cancel()
         val (liveDownloaded, liveTotal) = liveProgress.remove(item.id) ?: (item.downloadedBytes to item.totalBytes)
         requestMeta.remove(item.id)
+        priorities.remove(item.id)
+        activeFileNames.remove(item.id)
         scope.launch(Dispatchers.IO) {
+            metadataStore.cleanupTempAndMeta(item.id)
             deleteLocalTarget(item.localPath)
             downloadDao.updateProgress(item.id, liveDownloaded, liveTotal, "CANCELLED")
             cancelNotification(item.id.toInt())
@@ -694,13 +905,18 @@ class AppDownloadManager(
 
     fun delete(item: DownloadEntity) {
         pausedFlags.remove(item.id)
-        pendingQueue.removeAll { it.id == item.id }
+        synchronized(queueLock) {
+            pendingQueue.removeAll { it.id == item.id }
+        }
         clearLiveMetrics(item.id)
         val jobToCancel = synchronized(queueLock) { activeJobs.remove(item.id) }
         jobToCancel?.cancel()
         liveProgress.remove(item.id)
         requestMeta.remove(item.id)
+        priorities.remove(item.id)
+        activeFileNames.remove(item.id)
         scope.launch(Dispatchers.IO) {
+            metadataStore.cleanupTempAndMeta(item.id)
             deleteLocalTarget(item.localPath)
             downloadDao.deleteById(item.id)
             cancelNotification(item.id.toInt())
@@ -708,16 +924,22 @@ class AppDownloadManager(
         }
     }
 
+    private fun sortPendingLocked() {
+        pendingQueue.sortWith(compareBy<QueuedDownload> { it.priority.rank }.thenBy { it.enqueuedSeq })
+    }
+
     private fun enqueueOrStart(req: QueuedDownload) {
         val queued = synchronized(queueLock) {
             if (activeJobs.containsKey(req.id) || pendingQueue.any { it.id == req.id }) {
                 return
             }
-            if (activeJobs.size < MAX_CONCURRENT_DOWNLOADS) {
+            val limit = currentMaxConcurrentDownloads()
+            if (activeJobs.size < limit) {
                 startDownloadLocked(req)
                 false
             } else {
                 pendingQueue.add(req)
+                sortPendingLocked()
                 true
             }
         }
@@ -731,8 +953,9 @@ class AppDownloadManager(
     }
 
     private fun drainQueueLocked() {
-        while (activeJobs.size < MAX_CONCURRENT_DOWNLOADS) {
-            val next = pendingQueue.poll() ?: break
+        val limit = currentMaxConcurrentDownloads()
+        while (activeJobs.size < limit && pendingQueue.isNotEmpty()) {
+            val next = pendingQueue.removeAt(0)
             if (pausedFlags[next.id] == true || activeJobs.containsKey(next.id)) continue
             startDownloadLocked(next)
         }
@@ -770,265 +993,101 @@ class AppDownloadManager(
         }.getOrDefault(true)
     }
 
-    private fun executeWithSafeRedirects(
-        initialUrl: String,
-        existingBytes: Long,
-        meta: DownloadRequestMeta
-    ): Response {
-        var currentUrl = initialUrl
-        val initialHost = UrlSanitizer.extractHost(initialUrl)
-
-        for (hop in 0..MAX_REDIRECTS) {
-            val parsed = currentUrl.toHttpUrlOrNull()
-                ?: throw SecurityException("Invalid download URL")
-            if (!parsed.isHttps) {
-                throw SecurityException("Non-HTTPS redirect blocked")
-            }
-            val currentHost = UrlSanitizer.extractHost(currentUrl)
-            val sameSite = initialHost.isNotBlank() && UrlSanitizer.isSameSite(initialHost, currentHost)
-
-            val reqBuilder = Request.Builder().url(parsed)
-            if (existingBytes > 0L) {
-                reqBuilder.header("Range", "bytes=$existingBytes-")
-            }
-            meta.userAgent?.let { ua -> reqBuilder.header("User-Agent", ua) }
-            meta.referer?.let { ref ->
-                if (sameSite) {
-                    reqBuilder.header("Referer", ref)
-                } else {
-                    val refHttp = ref.toHttpUrlOrNull()
-                    if (refHttp != null && refHttp.isHttps) {
-                        reqBuilder.header("Referer", "https://${refHttp.host}/")
-                    }
-                }
-            }
-            if (!meta.isPrivate && sameSite) {
-                val cookie = runCatching { CookieManager.getInstance().getCookie(currentUrl) }.getOrNull()
-                if (!cookie.isNullOrBlank()) {
-                    reqBuilder.header("Cookie", cookie)
-                }
-            }
-
-            val response = noRedirectClient.newCall(reqBuilder.build()).execute()
-            if (response.code in listOf(301, 302, 303, 307, 308)) {
-                val location = response.header("Location")
-                response.close()
-                if (location.isNullOrBlank() || hop == MAX_REDIRECTS) {
-                    throw IllegalStateException("Too many redirects")
-                }
-                val resolved = parsed.resolve(location)
-                    ?: throw IllegalStateException("Invalid redirect target")
-                if (!resolved.isHttps) {
-                    throw SecurityException("Non-HTTPS redirect blocked")
-                }
-                currentUrl = resolved.toString()
-                continue
-            }
-            return response
-        }
-        throw IllegalStateException("Too many redirects")
-    }
-
     private fun startDownloadLocked(req: QueuedDownload) {
         val id = req.id
-        val url = req.url
-        val fileName = req.fileName
-        val targetPathOrUri = req.targetPathOrUri
-        val mimeType = req.mimeType
-        val resume = req.resume
         val notifId = id.toInt()
         val meta = requestMeta[id] ?: DownloadRequestMeta()
+        activeFileNames[id] = req.fileName
 
         val job = scope.launch(Dispatchers.IO) {
-            var activeLocalPath = targetPathOrUri
-            var isMediaStorePending = resume && isMediaStoreUriPending(activeLocalPath)
-            var createdThisAttempt = false
-            var writtenBytes = 0L
-            var currentTotal = 0L
             var finishedCleanly = false
+            var lastWrittenBytes = 0L
+            var lastTotalBytes = 0L
             try {
-                val existingBytes = if (resume) getExistingSize(activeLocalPath) else 0L
-                liveProgress[id] = existingBytes to 0L
-                notifyProgress(notifId, fileName, existingBytes, 0L)
-
-                executeWithSafeRedirects(url, existingBytes, meta).use { response ->
-                    if (!response.isSuccessful && response.code != 206) {
-                        downloadDao.updateProgress(id, existingBytes, 0L, "FAILED", err = "HTTP ${response.code}")
-                        notifyState(notifId, fileName, "Failed (HTTP ${response.code})")
-                        return@launch
-                    }
-
-                    val body = response.body ?: run {
-                        downloadDao.updateProgress(id, existingBytes, 0L, "FAILED", err = "Empty body")
-                        notifyState(notifId, fileName, "Failed (empty response)")
-                        return@launch
-                    }
-
-                    val contentLen = body.contentLength()
-                    val append = response.code == 206 && existingBytes > 0L
-                    val total = when {
-                        contentLen > 0 && append -> existingBytes + contentLen
-                        contentLen > 0 -> contentLen
-                        else -> 0L
-                    }
-                    currentTotal = total
-                    val resolvedMime = resolveMimeForFileName(
-                        fileName,
-                        response.header("Content-Type")?.substringBefore(';')?.trim() ?: mimeType
-                    )
-
-                    val outputStream: OutputStream = when {
-                        activeLocalPath == PUBLIC_MEDIASTORE_DOWNLOADS && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> {
-                            val values = ContentValues().apply {
-                                put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
-                                put(MediaStore.MediaColumns.MIME_TYPE, resolvedMime)
-                                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
-                                put(MediaStore.MediaColumns.IS_PENDING, 1)
-                            }
-                            val inserted = context.contentResolver.insert(
-                                MediaStore.Downloads.EXTERNAL_CONTENT_URI,
-                                values
-                            ) ?: error("Cannot create file in Download folder")
-                            activeLocalPath = inserted.toString()
-                            isMediaStorePending = true
-                            createdThisAttempt = true
-                            downloadDao.updateLocalPath(id, activeLocalPath)
-                            context.contentResolver.openOutputStream(inserted, "w")
-                                ?: error("Cannot open Download output stream")
+                val existingBytes = if (req.resume) {
+                    val segMeta = metadataStore.load(id)
+                    if (segMeta?.isSegmented == true && segMeta.segments.isNotEmpty()) {
+                        segMeta.segments.sumOf { seg ->
+                            val f = metadataStore.segmentFile(id, seg.index)
+                            if (f.exists()) f.length().coerceIn(0L, seg.length) else 0L
                         }
-
-                        activeLocalPath.startsWith("content://") && !resume -> {
-                            val treeUri = Uri.parse(activeLocalPath)
-                            val docId = DocumentsContract.getTreeDocumentId(treeUri)
-                            val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
-                            val createdUri = DocumentsContract.createDocument(
-                                context.contentResolver,
-                                parentUri,
-                                resolvedMime,
-                                fileName
-                            ) ?: error("Cannot create file in selected folder")
-                            activeLocalPath = createdUri.toString()
-                            createdThisAttempt = true
-                            downloadDao.updateLocalPath(id, activeLocalPath)
-                            context.contentResolver.openOutputStream(createdUri, "w")
-                                ?: error("Cannot open selected folder stream")
-                        }
-
-                        activeLocalPath.startsWith("content://") && resume -> {
-                            val existingUri = Uri.parse(activeLocalPath)
-                            context.contentResolver.openOutputStream(existingUri, if (append) "wa" else "wt")
-                                ?: error("Cannot resume download")
-                        }
-
-                        else -> {
-                            val destFile = File(activeLocalPath)
-                            destFile.parentFile?.mkdirs()
-                            createdThisAttempt = !resume
-                            FileOutputStream(destFile, append)
-                        }
+                    } else {
+                        getExistingSize(req.targetPathOrUri)
                     }
-
-                    var downloaded = if (append) existingBytes else 0L
-                    writtenBytes = downloaded
-                    liveProgress[id] = downloaded to total
-                    downloadDao.updateProgress(id, downloaded, total, "DOWNLOADING")
-                    notifyProgress(notifId, fileName, downloaded, total)
-
-                    body.byteStream().use { input ->
-                        outputStream.use { output ->
-                            val buf = ByteArray(16 * 1024)
-                            var lastDbEmit = System.currentTimeMillis()
-                            var lastDbBytes = downloaded
-                            var lastNotifEmit = lastDbEmit
-                            var lastMetricBytes = downloaded
-                            var smoothedSpeedBps = 0L
-                            while (true) {
-                                if (pausedFlags[id] == true) {
-                                    clearLiveMetrics(id)
-                                    withContext(NonCancellable) {
-                                        downloadDao.updateProgress(id, downloaded, total, "PAUSED")
-                                        notifyState(notifId, fileName, "Paused · Tap to manage")
-                                    }
-                                    return@launch
-                                }
-                                val read = input.read(buf)
-                                if (read == -1) break
-                                output.write(buf, 0, read)
-                                downloaded += read
-                                writtenBytes = downloaded
-                                liveProgress[id] = downloaded to total
-                                val now = System.currentTimeMillis()
-                                if (now - lastDbEmit >= DB_EMIT_INTERVAL_MS || (downloaded - lastDbBytes) >= DB_EMIT_BYTE_DELTA) {
-                                    downloadDao.updateProgress(id, downloaded, total, "DOWNLOADING")
-                                    lastDbEmit = now
-                                    lastDbBytes = downloaded
-                                }
-                                if (now - lastNotifEmit >= NOTIF_EMIT_INTERVAL_MS) {
-                                    val elapsedMs = (now - lastNotifEmit).coerceAtLeast(1L)
-                                    val deltaBytes = (downloaded - lastMetricBytes).coerceAtLeast(0L)
-                                    val metrics = computeMetrics(
-                                        prevSpeedBps = smoothedSpeedBps,
-                                        deltaBytes = deltaBytes,
-                                        elapsedMs = elapsedMs,
-                                        downloadedBytes = downloaded,
-                                        totalBytes = total
-                                    )
-                                    smoothedSpeedBps = metrics.speedBytesPerSec
-                                    setLiveMetrics(id, metrics)
-                                    notifyProgress(notifId, fileName, downloaded, total, metrics)
-                                    lastNotifEmit = now
-                                    lastMetricBytes = downloaded
-                                }
-                            }
-                            output.flush()
-                        }
-                    }
-
-                    if (isMediaStorePending && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        val finalizeValues = ContentValues().apply {
-                            put(MediaStore.MediaColumns.IS_PENDING, 0)
-                        }
-                        context.contentResolver.update(Uri.parse(activeLocalPath), finalizeValues, null, null)
-                        isMediaStorePending = false
-                    }
-
-                    val hash = computeSha256(activeLocalPath)
-                    val finalTotal = total.coerceAtLeast(downloaded)
-                    downloadDao.updateProgress(id, downloaded, finalTotal, "COMPLETED", sha = hash)
-                    finishedCleanly = true
-                    notifyCompleted(notifId, fileName, activeLocalPath, resolvedMime, downloaded)
-                    onDownloadCompleted?.invoke(activeLocalPath, fileName, resolvedMime)
+                } else {
+                    0L
                 }
+                lastWrittenBytes = existingBytes
+                liveProgress[id] = existingBytes to 0L
+                downloadDao.updateProgress(id, existingBytes, 0L, "DOWNLOADING")
+                notifyProgress(notifId, req.fileName, existingBytes, 0L)
+
+                val outcome = transferEngine.execute(
+                    id = id,
+                    url = req.url,
+                    fileName = req.fileName,
+                    initialTargetPathOrUri = req.targetPathOrUri,
+                    mimeType = req.mimeType,
+                    resume = req.resume,
+                    priority = req.priority,
+                    requestMeta = meta,
+                    existingSizeProvider = ::getExistingSize,
+                    isMediaStorePendingProvider = ::isMediaStoreUriPending,
+                    sha256FromTarget = ::computeSha256
+                )
+                lastWrittenBytes = outcome.downloadedBytes
+                lastTotalBytes = outcome.totalBytes
+
+                if (outcome.paused || pausedFlags[id] == true) {
+                    withContext(NonCancellable) {
+                        clearLiveMetrics(id)
+                        downloadDao.updateProgress(id, outcome.downloadedBytes, outcome.totalBytes, "PAUSED")
+                        notifyState(notifId, req.fileName, "Paused · Tap to manage")
+                    }
+                    return@launch
+                }
+
+                val finalTotal = outcome.totalBytes.coerceAtLeast(outcome.downloadedBytes)
+                downloadDao.updateProgress(
+                    id = id,
+                    downloaded = outcome.downloadedBytes,
+                    total = finalTotal,
+                    status = "COMPLETED",
+                    sha = outcome.sha256
+                )
+                finishedCleanly = true
+                notifyCompleted(notifId, req.fileName, outcome.finalLocalPath, outcome.mimeType, outcome.downloadedBytes)
+                onDownloadCompleted?.invoke(outcome.finalLocalPath, req.fileName, outcome.mimeType)
             } catch (e: CancellationException) {
                 if (pausedFlags[id] == true) {
                     withContext(NonCancellable) {
-                        val savedBytes = writtenBytes.coerceAtLeast(getExistingSize(activeLocalPath))
-                        downloadDao.updateProgress(id, savedBytes, currentTotal, "PAUSED")
-                        notifyState(notifId, fileName, "Paused · Tap to manage")
+                        val (liveDl, liveTot) = liveProgress[id] ?: (lastWrittenBytes to lastTotalBytes)
+                        downloadDao.updateProgress(id, liveDl.coerceAtLeast(lastWrittenBytes), liveTot.coerceAtLeast(lastTotalBytes), "PAUSED")
+                        notifyState(notifId, req.fileName, "Paused · Tap to manage")
                     }
                 }
                 throw e
             } catch (e: Exception) {
-                if (isMediaStorePending && createdThisAttempt && writtenBytes <= 0L) {
-                    runCatching { context.contentResolver.delete(Uri.parse(activeLocalPath), null, null) }
-                }
                 if (pausedFlags[id] != true) {
-                    val errText = e.message?.take(80) ?: "Network error"
+                    val errText = e.message?.take(100) ?: "Network error"
+                    val (liveDl, liveTot) = liveProgress[id] ?: (lastWrittenBytes to lastTotalBytes)
                     downloadDao.updateProgress(
-                        id,
-                        writtenBytes.coerceAtLeast(getExistingSize(activeLocalPath)),
-                        currentTotal,
-                        "FAILED",
+                        id = id,
+                        downloaded = liveDl.coerceAtLeast(getExistingSize(req.targetPathOrUri)),
+                        total = liveTot,
+                        status = "FAILED",
                         err = errText
                     )
-                    notifyState(notifId, fileName, "Failed · $errText")
+                    notifyState(notifId, req.fileName, "Failed · $errText")
                 }
             } finally {
                 clearLiveMetrics(id)
                 if (finishedCleanly) {
                     pausedFlags.remove(id)
                     requestMeta.remove(id)
+                    priorities.remove(id)
                     liveProgress.remove(id)
+                    activeFileNames.remove(id)
                 } else if (pausedFlags[id] != true) {
                     liveProgress.remove(id)
                 }
@@ -1119,7 +1178,7 @@ class AppDownloadManager(
                 if (!f.exists()) return@runCatching null
                 FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", f)
             }
-            val resolvedMime = AppDownloadManager.resolveMimeForFileName(fileName, mimeType)
+            val resolvedMime = Companion.resolveMimeForFileName(fileName, mimeType)
             Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(uri, resolvedMime)
                 clipData = runCatching { android.content.ClipData.newRawUri(fileName, uri) }.getOrNull()
@@ -1158,7 +1217,8 @@ class AppDownloadManager(
                 "${formatSizeShort(downloaded)} downloaded"
             }
             val speedSummary = metrics?.let { formatSpeedAndEta(it, isIndonesianProvider()) }.orEmpty()
-            val text = if (speedSummary.isNotBlank()) "$baseText · $speedSummary" else baseText
+            val connSuffix = metrics?.connectionLabel?.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+            val text = if (speedSummary.isNotBlank()) "$baseText · $speedSummary$connSuffix" else "$baseText$connSuffix"
             val n = NotificationCompat.Builder(context, channelId)
                 .setSmallIcon(android.R.drawable.stat_sys_download)
                 .setContentTitle(fileName)

@@ -574,7 +574,11 @@ class MainActivity : ComponentActivity() {
                                     onDelete = viewModel.downloadManager::delete,
                                     onClearFinished = viewModel::clearFinishedDownloads,
                                     onInstallApk = viewModel::installDownloadedApk,
-                                    onOpenFile = { dl -> viewModel.openDownloadedFile(dl) }
+                                    onOpenFile = { dl -> viewModel.openDownloadedFile(dl) },
+                                    onRetry = viewModel.downloadManager::retry,
+                                    onPauseAll = viewModel.downloadManager::pauseAll,
+                                    onResumeAll = { viewModel.downloadManager.resumeAll(downloads) },
+                                    onRetryFailed = { viewModel.downloadManager.retryFailed(downloads) }
                                 )
                             }
 

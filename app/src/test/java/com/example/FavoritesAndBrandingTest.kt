@@ -188,7 +188,7 @@ class FavoritesAndBrandingTest {
 
     @Test
     fun `version metadata is bumped to 1_23_1`() {
-        assertEquals("1.23.1", BuildConfig.VERSION_NAME)
-        assertEquals(1_023_001, BuildConfig.VERSION_CODE)
+        assertEquals("1.24.0", BuildConfig.VERSION_NAME)
+        assertEquals(1_024_000, BuildConfig.VERSION_CODE)
     }
 }
