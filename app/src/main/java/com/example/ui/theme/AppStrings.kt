@@ -397,6 +397,11 @@ interface AppStrings {
     // Start Page Voice & Visual Search
     val voiceSearchLabel: String
     val voiceSearchPrompt: String
+    val voiceSearchListening: String
+    val voiceSearchNoMatch: String
+    val voiceSearchPermissionDenied: String
+    val voiceSearchRetry: String
+    val voiceSearchTypeInstead: String
     val voiceSearchUnavailable: String
     val imageSearchLabel: String
     val imageSearchSheetTitle: String
@@ -769,7 +774,12 @@ object EnglishStrings : AppStrings {
     override val wallpaperActiveLabel = "Active"
     override val voiceSearchLabel = "Voice search"
     override val voiceSearchPrompt = "Speak to search"
-    override val voiceSearchUnavailable = "Voice search is not available on this device"
+    override val voiceSearchListening = "Listening..."
+    override val voiceSearchNoMatch = "Didn't catch that. Tap mic to try again."
+    override val voiceSearchPermissionDenied = "Microphone permission is needed for voice search"
+    override val voiceSearchRetry = "Try again"
+    override val voiceSearchTypeInstead = "Type instead"
+    override val voiceSearchUnavailable = "Voice search unavailable — use keyboard mic or type"
     override val imageSearchLabel = "Search by image"
     override val imageSearchSheetTitle = "Search by image"
     override val imageSearchTakePhoto = "Take a photo"
@@ -1141,7 +1151,12 @@ object IndonesianStrings : AppStrings {
     override val wallpaperActiveLabel = "Aktif"
     override val voiceSearchLabel = "Pencarian suara"
     override val voiceSearchPrompt = "Ucapkan yang ingin dicari"
-    override val voiceSearchUnavailable = "Pencarian suara tidak tersedia di perangkat ini"
+    override val voiceSearchListening = "Mendengarkan..."
+    override val voiceSearchNoMatch = "Suara kurang jelas. Ketuk mikrofon untuk ulangi."
+    override val voiceSearchRetry = "Coba lagi"
+    override val voiceSearchPermissionDenied = "Izin mikrofon diperlukan untuk pencarian suara"
+    override val voiceSearchTypeInstead = "Ketik saja"
+    override val voiceSearchUnavailable = "Pencarian suara tidak tersedia — ketik atau pakai mic keyboard"
     override val imageSearchLabel = "Cari dengan gambar"
     override val imageSearchSheetTitle = "Cari dengan gambar"
     override val imageSearchTakePhoto = "Ambil foto"

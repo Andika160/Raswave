@@ -1,3 +1,10 @@
+## Raswave v1.25.6
+
+### Perbaikan
+- Menyamakan ekstensi dan format asli gambar wallpaper bawaan menjadi JPG agar tidak lagi memicu salah deteksi keamanan/malware.
+- Memperbaiki fitur pencarian suara (mikrofon) di Beranda agar mendukung layanan suara bawaan langsung di dalam aplikasi maupun lewat aplikasi suara sistem.
+- Memperbaiki pencarian gambar Google Lens agar cookie sesi, User-Agent, dan orientasi foto ikut terkirim sehingga gambar yang dicari serta hasilnya tampil normal.
+
 ## Raswave v1.25.5
 
 ### Perbaikan
@@ -16,23 +23,3 @@
 - Menambahkan jam digital 24 jam dan tanggal lengkap di bagian atas Beranda, tepat di atas FavWeb.
 - Warna jam, tanggal, dan kolom pencarian otomatis menyesuaikan wallpaper serta tema terang atau gelap agar tetap mudah dibaca.
 - Kolom pencarian di Beranda kini dilengkapi pencarian suara dan pencarian gambar (dari galeri atau kamera).
-
-## Raswave v1.25.2
-
-### Perbaikan
-- Memperbaiki crash saat membuka tautan di tab baru (seperti tautan dari hasil pencarian Google ke You.com).
-- Tampilan tab yang masih memuat kini lebih rapi dengan ikon dan teks "Memuat..." alih-alih tulisan "about" dengan ikon gembok terbuka.
-- Proses login dan popup penting tetap berjalan normal dan lebih stabil.
-
-## Raswave v1.25.1
-
-### Perbaikan
-- Memperbaiki panel Wallpaper & Background yang sempat melompat atau bergeser saat galeri digulir sampai mentok.
-- Tombol Reset dan Apply kini tetap diam rapi di bagian bawah layar.
-- Panel tetap mudah ditutup lewat tombol tutup atau dengan menggeser bagian atas panel ke bawah.
-
-## Raswave v1.25.0
-
-### Perubahan
-- Menghapus fitur Raswave AI sepenuhnya agar aplikasi lebih ringan, bersih, dan fokus sebagai browser.
-- Fitur browser lainnya tetap berjalan normal tanpa perubahan.

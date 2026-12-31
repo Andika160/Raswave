@@ -53,7 +53,7 @@ class WallpaperTest {
     val composeRule = createComposeRule()
 
     @Test
-    fun `builtin catalog contains all 10 curated wallpapers with real bundled webp assets`() {
+    fun `builtin catalog contains all 10 curated wallpapers with real bundled jpg assets`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val items = WallpaperCatalog.items
 
@@ -75,9 +75,16 @@ class WallpaperTest {
         assertEquals(expectedTitles, items.map { it.title }.toSet())
 
         items.forEach { item ->
-            assertTrue("Expected webp asset for ${item.id}", item.assetPath.endsWith(".webp"))
+            assertTrue("Expected jpg asset for ${item.id}", item.assetPath.endsWith(".jpg"))
             val bytes = context.assets.open(item.assetPath).use { it.readBytes() }
             assertTrue("Expected non-empty asset for ${item.id}", bytes.size > 1024)
+            assertTrue(
+                "Expected JPEG magic bytes FF D8 FF for ${item.assetPath}",
+                bytes.size >= 3 &&
+                    bytes[0] == 0xFF.toByte() &&
+                    bytes[1] == 0xD8.toByte() &&
+                    bytes[2] == 0xFF.toByte()
+            )
             assertNotNull(WallpaperCatalog.findById(item.id.uppercase()))
         }
 
@@ -335,8 +342,8 @@ class WallpaperTest {
     }
 
     @Test
-    fun `version metadata is bumped to 1_25_5`() {
-        assertEquals("1.25.5", BuildConfig.VERSION_NAME)
-        assertEquals(1_025_005, BuildConfig.VERSION_CODE)
+    fun `version metadata is bumped to 1_25_6`() {
+        assertEquals("1.25.6", BuildConfig.VERSION_NAME)
+        assertEquals(1_025_006, BuildConfig.VERSION_CODE)
     }
 }

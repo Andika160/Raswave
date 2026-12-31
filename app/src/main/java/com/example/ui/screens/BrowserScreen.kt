@@ -9,6 +9,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.view.ViewGroup
 import android.widget.Toast
 import androidx.core.content.ContextCompat
@@ -188,6 +189,7 @@ import com.example.ui.components.SettingToggleRow
 import com.example.ui.components.StartPageClockHeader
 import com.example.ui.components.StartPageSearchBar
 import com.example.ui.components.VisualSearchSourceSheet
+import com.example.ui.components.VoiceSearchDialog
 import com.example.ui.components.createBlurredBackdropImage
 import com.example.ui.components.formatBytes
 import com.example.ui.components.formatTimeShort
@@ -313,6 +315,7 @@ fun BrowserScreen(
     var isImportingWallpaper by remember { mutableStateOf(false) }
     var showTranslateLanguageSheet by remember { mutableStateOf(false) }
     var showVisualSearchSheet by remember { mutableStateOf(false) }
+    var showVoiceSearchDialog by remember { mutableStateOf(false) }
     var isUploadingVisualSearch by remember { mutableStateOf(false) }
     var pendingVisualCameraUri by remember { mutableStateOf<Uri?>(null) }
     var pendingVisualCameraPath by remember { mutableStateOf<String?>(null) }
@@ -410,37 +413,82 @@ fun BrowserScreen(
             }
         }
     }
-    val launchVoiceSearch: () -> Unit = {
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+    val launchExternalSpeechActivity: () -> Boolean = {
+        val localeTag = if (state.settings.language == AppLanguage.INDONESIAN) "id-ID" else "en-US"
+        val primaryIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(
-                RecognizerIntent.EXTRA_LANGUAGE,
-                if (state.settings.language == AppLanguage.INDONESIAN) "id-ID" else "en-US"
-            )
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, localeTag)
             putExtra(RecognizerIntent.EXTRA_PROMPT, strings.voiceSearchPrompt)
         }
-        val launched = runCatching {
-            if (intent.resolveActivity(context.packageManager) != null) {
-                voiceSearchLauncher.launch(intent)
+        val handsFreeIntent = Intent(RecognizerIntent.ACTION_VOICE_SEARCH_HANDS_FREE).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, localeTag)
+            putExtra(RecognizerIntent.EXTRA_PROMPT, strings.voiceSearchPrompt)
+        }
+        runCatching {
+            voiceSearchLauncher.launch(primaryIntent)
+            true
+        }.getOrElse {
+            runCatching {
+                voiceSearchLauncher.launch(handsFreeIntent)
                 true
-            } else {
-                false
-            }
+            }.getOrDefault(false)
+        }
+    }
+    val openOmniboxForFallback: () -> Unit = {
+        searchInput = ""
+        isEditing = true
+    }
+    val voicePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            showVoiceSearchDialog = true
+        } else if (!launchExternalSpeechActivity()) {
+            Toast.makeText(context, strings.voiceSearchPermissionDenied, Toast.LENGTH_SHORT).show()
+            openOmniboxForFallback()
+        }
+    }
+    val launchVoiceSearch: () -> Unit = {
+        val hasRecognizerService = runCatching {
+            SpeechRecognizer.isRecognitionAvailable(context)
         }.getOrDefault(false)
-        if (!launched) {
+        if (hasRecognizerService) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            if (granted) {
+                showVoiceSearchDialog = true
+            } else {
+                val requested = runCatching {
+                    voicePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                }.isSuccess
+                if (!requested && !launchExternalSpeechActivity()) {
+                    Toast.makeText(context, strings.voiceSearchUnavailable, Toast.LENGTH_SHORT).show()
+                    openOmniboxForFallback()
+                }
+            }
+        } else if (!launchExternalSpeechActivity()) {
             Toast.makeText(context, strings.voiceSearchUnavailable, Toast.LENGTH_SHORT).show()
+            openOmniboxForFallback()
         }
     }
 
     val submitVisualSearchImage: (Uri, String?) -> Unit = { uri, tempPath ->
         if (!isUploadingVisualSearch) {
             isUploadingVisualSearch = true
+            val searchEngine = state.settings.searchEngine
+            val appLang = state.settings.language
+            val tabPrivate = activeTab.isPrivate
             coroutineScope.launch {
                 val result = withContext(Dispatchers.IO) {
                     VisualSearchHelper.uploadAndResolveSearchUrl(
                         context = context,
                         uri = uri,
-                        engine = state.settings.searchEngine,
+                        engine = searchEngine,
+                        language = appLang,
+                        isPrivate = tabPrivate,
                         tempCameraFilePath = tempPath
                     )
                 }
@@ -1770,6 +1818,22 @@ fun BrowserScreen(
             onDismiss = { showVisualSearchSheet = false },
             onTakePhoto = requestVisualCamera,
             onChooseFromGallery = launchVisualGalleryPicker
+        )
+    }
+
+    if (showVoiceSearchDialog) {
+        VoiceSearchDialog(
+            language = state.settings.language,
+            reduceMotion = state.settings.reduceMotion,
+            onResult = { spoken ->
+                showVoiceSearchDialog = false
+                onSubmitUrl(spoken)
+            },
+            onTypeInstead = {
+                showVoiceSearchDialog = false
+                openOmniboxForFallback()
+            },
+            onDismiss = { showVoiceSearchDialog = false }
         )
     }
 }

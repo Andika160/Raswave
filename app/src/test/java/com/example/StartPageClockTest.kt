@@ -142,6 +142,35 @@ class StartPageClockTest {
         assertEquals("https://www.bing.com/images/search", VisualSearchHelper.fallbackVisualSearchUrl(SearchEngine.BING))
         assertEquals("https://yandex.com/images/", VisualSearchHelper.fallbackVisualSearchUrl(SearchEngine.YANDEX))
         assertEquals("https://lens.google.com/", VisualSearchHelper.fallbackVisualSearchUrl(SearchEngine.GOOGLE))
+
+        // 303 Location redirect must be preserved directly without server-side pre-consumption
+        assertEquals(
+            "https://www.google.com/search?vsrid=abc123&udm=26",
+            VisualSearchHelper.resolveResponseUrl(
+                responseCode = 303,
+                requestUrl = "https://lens.google.com/v3/upload?hl=id-ID&re=df",
+                locationHeader = "https://www.google.com/search?vsrid=abc123&udm=26",
+                bodyHtml = null
+            )
+        )
+        assertNull(
+            VisualSearchHelper.resolveResponseUrl(
+                responseCode = 303,
+                requestUrl = "https://lens.google.com/v3/upload",
+                locationHeader = "https://lens.google.com/v3/upload",
+                bodyHtml = null
+            )
+        )
+
+        // Cookie merge keeps insertion order while deduplicating overlapping names
+        assertEquals(
+            "NID=new123; 1P_JAR=2026; SID=xyz",
+            VisualSearchHelper.mergeCookieStrings(
+                "NID=old; 1P_JAR=2026",
+                "NID=new123; SID=xyz",
+                "  "
+            )
+        )
     }
 
     @Test
@@ -215,8 +244,8 @@ class StartPageClockTest {
     }
 
     @Test
-    fun `version metadata is bumped to 1_25_5`() {
-        assertEquals("1.25.5", BuildConfig.VERSION_NAME)
-        assertEquals(1_025_005, BuildConfig.VERSION_CODE)
+    fun `version metadata is bumped to 1_25_6`() {
+        assertEquals("1.25.6", BuildConfig.VERSION_NAME)
+        assertEquals(1_025_006, BuildConfig.VERSION_CODE)
     }
 }

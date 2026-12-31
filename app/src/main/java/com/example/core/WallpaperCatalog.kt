@@ -96,7 +96,7 @@ object WallpaperCatalog {
             id = "mountain_lake_dawn",
             title = "Mountain Lake Dawn",
             category = WallpaperCategory.NATURE,
-            assetPath = "wallpapers/mountain_lake_dawn.webp",
+            assetPath = "wallpapers/mountain_lake_dawn.jpg",
             accentHex = 0xFFE8A27A,
             prefersDarkOverlay = true
         ),
@@ -104,7 +104,7 @@ object WallpaperCatalog {
             id = "electric_blue_flow",
             title = "Electric Blue Flow",
             category = WallpaperCategory.ABSTRACT,
-            assetPath = "wallpapers/electric_blue_flow.webp",
+            assetPath = "wallpapers/electric_blue_flow.jpg",
             accentHex = 0xFF1A8BFF,
             prefersDarkOverlay = true
         ),
@@ -112,7 +112,7 @@ object WallpaperCatalog {
             id = "blue_purple_waves",
             title = "Blue Purple Wave",
             category = WallpaperCategory.ABSTRACT,
-            assetPath = "wallpapers/blue_purple_waves.webp",
+            assetPath = "wallpapers/blue_purple_waves.jpg",
             accentHex = 0xFF7B5CFF,
             prefersDarkOverlay = true
         ),
@@ -120,7 +120,7 @@ object WallpaperCatalog {
             id = "milky_way_lake",
             title = "Milky Way Lake",
             category = WallpaperCategory.NIGHT_SKY,
-            assetPath = "wallpapers/milky_way_lake.webp",
+            assetPath = "wallpapers/milky_way_lake.jpg",
             accentHex = 0xFF8B7AE8,
             prefersDarkOverlay = true
         ),
@@ -128,7 +128,7 @@ object WallpaperCatalog {
             id = "minimal_sunset",
             title = "Minimal Sunset",
             category = WallpaperCategory.MINIMAL,
-            assetPath = "wallpapers/minimal_sunset.webp",
+            assetPath = "wallpapers/minimal_sunset.jpg",
             accentHex = 0xFFF2C6A0,
             prefersDarkOverlay = true
         ),
@@ -136,7 +136,7 @@ object WallpaperCatalog {
             id = "cloudscape",
             title = "Cloudscape",
             category = WallpaperCategory.NATURE,
-            assetPath = "wallpapers/cloudscape.webp",
+            assetPath = "wallpapers/cloudscape.jpg",
             accentHex = 0xFF5FA2E3,
             prefersDarkOverlay = true
         ),
@@ -144,7 +144,7 @@ object WallpaperCatalog {
             id = "golden_abstract",
             title = "Golden Abstract",
             category = WallpaperCategory.ABSTRACT,
-            assetPath = "wallpapers/golden_abstract.webp",
+            assetPath = "wallpapers/golden_abstract.jpg",
             accentHex = 0xFFE8B468,
             prefersDarkOverlay = true
         ),
@@ -152,7 +152,7 @@ object WallpaperCatalog {
             id = "ocean_sunset",
             title = "Ocean Sunset",
             category = WallpaperCategory.NATURE,
-            assetPath = "wallpapers/ocean_sunset.webp",
+            assetPath = "wallpapers/ocean_sunset.jpg",
             accentHex = 0xFFFF964F,
             prefersDarkOverlay = true
         ),
@@ -160,7 +160,7 @@ object WallpaperCatalog {
             id = "midnight_flower",
             title = "Midnight Flower",
             category = WallpaperCategory.DARK_ART,
-            assetPath = "wallpapers/midnight_flower.webp",
+            assetPath = "wallpapers/midnight_flower.jpg",
             accentHex = 0xFF8EA5D8,
             prefersDarkOverlay = true
         ),
@@ -168,7 +168,7 @@ object WallpaperCatalog {
             id = "aurora_mountains",
             title = "Aurora Mountains",
             category = WallpaperCategory.NIGHT_SKY,
-            assetPath = "wallpapers/aurora_mountains.webp",
+            assetPath = "wallpapers/aurora_mountains.jpg",
             accentHex = 0xFF2BE0B8,
             prefersDarkOverlay = true
         )

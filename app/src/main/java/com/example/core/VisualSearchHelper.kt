@@ -3,9 +3,14 @@ package com.example.core
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
-import android.graphics.ImageDecoder
+import android.webkit.CookieManager
+import android.webkit.WebSettings
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.Request
@@ -21,18 +26,27 @@ data class VisualSearchResult(
 /**
  * Lightweight, memory-safe visual search helper.
  * Downsamples user-selected or captured images to at most 1024px JPEG on IO before uploading
- * via the shared OkHttp connection pool over strict HTTPS.
+ * via the shared OkHttp connection pool over strict HTTPS, preserving WebView session cookies
+ * and User-Agent without pre-consuming the Google Lens 303 redirect.
  */
 object VisualSearchHelper {
 
     private const val MAX_UPLOAD_DIMENSION = 1024
-    private const val JPEG_QUALITY = 82
-    private const val LENS_UPLOAD_ENDPOINT = "https://lens.google.com/v3/upload"
+    private const val JPEG_QUALITY = 85
+    private const val LENS_UPLOAD_BASE = "https://lens.google.com/v3/upload"
+    private const val LENS_ORIGIN = "https://lens.google.com"
+    private const val GOOGLE_WEB_URL = "https://www.google.com/"
     private const val UPLOAD_USER_AGENT =
-        "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+        "Mozilla/5.0 (Linux; Android 14; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
     private val LENS_RESULT_URL_REGEX = Regex(
         """https://(?:lens\.google\.com/search|www\.google\.com/search)[^"'<>\s\\]*""",
         RegexOption.IGNORE_CASE
+    )
+
+    internal data class EncodedUploadImage(
+        val bytes: ByteArray,
+        val width: Int,
+        val height: Int
     )
 
     fun fallbackVisualSearchUrl(engine: SearchEngine): String = when (engine) {
@@ -57,13 +71,59 @@ object VisualSearchHelper {
             .takeIf { it.startsWith("https://", ignoreCase = true) }
     }
 
-    fun encodeImageForUpload(context: Context, uri: Uri): ByteArray? {
+    internal fun resolveResponseUrl(
+        responseCode: Int,
+        requestUrl: String,
+        locationHeader: String?,
+        bodyHtml: String?
+    ): String? {
+        if (responseCode in listOf(301, 302, 303, 307, 308) && !locationHeader.isNullOrBlank()) {
+            val resolved = requestUrl.toHttpUrlOrNull()?.resolve(locationHeader.trim())?.toString()
+                ?: locationHeader.trim()
+            if (resolved.startsWith("https://", ignoreCase = true) &&
+                !resolved.contains("/v3/upload", ignoreCase = true)
+            ) {
+                return resolved
+            }
+        }
+        if (responseCode in 200..299) {
+            return extractLensResultUrl(requestUrl, bodyHtml)
+        }
+        return null
+    }
+
+    internal fun mergeCookieStrings(vararg cookieHeaders: String?): String {
+        val merged = LinkedHashMap<String, String>()
+        cookieHeaders.forEach { raw ->
+            if (raw.isNullOrBlank()) return@forEach
+            raw.split(';').forEach { part ->
+                val trimmed = part.trim()
+                val eq = trimmed.indexOf('=')
+                if (eq > 0) {
+                    val name = trimmed.substring(0, eq).trim()
+                    if (name.isNotEmpty()) {
+                        merged[name] = trimmed
+                    }
+                }
+            }
+        }
+        return merged.values.joinToString("; ")
+    }
+
+    fun encodeImageForUpload(context: Context, uri: Uri): ByteArray? =
+        encodeImageForUploadWithDimensions(context, uri)?.bytes
+
+    private fun encodeImageForUploadWithDimensions(
+        context: Context,
+        uri: Uri
+    ): EncodedUploadImage? {
         val appContext = context.applicationContext
         val bitmap = decodeDownsampled(appContext, uri, MAX_UPLOAD_DIMENSION) ?: return null
         return try {
             val out = ByteArrayOutputStream(64 * 1024)
             val ok = bitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
-            if (ok && out.size() > 0) out.toByteArray() else null
+            val bytes = if (ok && out.size() > 0) out.toByteArray() else null
+            bytes?.let { EncodedUploadImage(bytes = it, width = bitmap.width, height = bitmap.height) }
         } catch (_: Throwable) {
             null
         } finally {
@@ -77,52 +137,113 @@ object VisualSearchHelper {
         context: Context,
         uri: Uri,
         engine: SearchEngine,
+        language: AppLanguage = AppLanguage.ENGLISH,
+        isPrivate: Boolean = false,
         tempCameraFilePath: String? = null
     ): VisualSearchResult {
         val fallback = fallbackVisualSearchUrl(engine)
-        val jpegBytes = try {
-            encodeImageForUpload(context, uri)
+        val encoded = try {
+            encodeImageForUploadWithDimensions(context, uri)
         } finally {
             if (!tempCameraFilePath.isNullOrBlank()) {
                 runCatching { File(tempCameraFilePath).delete() }
             }
         }
-        if (jpegBytes == null || jpegBytes.isEmpty()) {
+        if (encoded == null || encoded.bytes.isEmpty()) {
             return VisualSearchResult(url = fallback, uploaded = false)
         }
 
+        val appContext = context.applicationContext
+        val dm = appContext.resources.displayMetrics
+        val vpw = (dm.widthPixels / dm.density.coerceAtLeast(1f)).toInt().coerceIn(320, 1440)
+        val vph = (dm.heightPixels / dm.density.coerceAtLeast(1f)).toInt().coerceIn(480, 2400)
+        val hl = if (language == AppLanguage.INDONESIAN) "id-ID" else "en-US"
+        val endpointUrl = buildString {
+            append(LENS_UPLOAD_BASE)
+            append("?hl=").append(hl)
+            append("&re=df")
+            append("&st=").append(System.currentTimeMillis())
+            append("&vpw=").append(vpw)
+            append("&vph=").append(vph)
+            append("&ep=gisbubu")
+        }
+
+        val userAgent = runCatching {
+            WebSettings.getDefaultUserAgent(appContext)
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: UPLOAD_USER_AGENT
+
+        val cookieHeader = if (!isPrivate) {
+            runCatching {
+                val cm = CookieManager.getInstance()
+                mergeCookieStrings(
+                    cm.getCookie("$LENS_ORIGIN/"),
+                    cm.getCookie(GOOGLE_WEB_URL)
+                )
+            }.getOrNull()
+        } else {
+            null
+        }
+
+        // Never follow redirects server-side: preserve the upload session cookies & let WebView
+        // open the returned Google Lens search URL directly with matching UA and cookies.
         val client = SharedHttpPool.client(
             connectTimeoutSecs = 10L,
             readTimeoutSecs = 20L,
             writeTimeoutSecs = 20L,
-            followRedirects = true,
-            followSslRedirects = true
+            followRedirects = false,
+            followSslRedirects = false
         )
         val requestBody = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
             .addFormDataPart(
                 "encoded_image",
                 "search.jpg",
-                jpegBytes.toRequestBody("image/jpeg".toMediaType())
+                encoded.bytes.toRequestBody("image/jpeg".toMediaType())
+            )
+            .addFormDataPart(
+                "processed_image_dimensions",
+                "${encoded.width},${encoded.height}"
             )
             .build()
-        val request = Request.Builder()
-            .url(LENS_UPLOAD_ENDPOINT)
-            .header("User-Agent", UPLOAD_USER_AGENT)
+        val requestBuilder = Request.Builder()
+            .url(endpointUrl)
+            .header("User-Agent", userAgent)
+            .header("Origin", LENS_ORIGIN)
+            .header("Referer", "$LENS_ORIGIN/")
             .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-            .post(requestBody)
-            .build()
+            .header("Accept-Language", language.acceptLanguageHeader)
+        if (!cookieHeader.isNullOrBlank()) {
+            requestBuilder.header("Cookie", cookieHeader)
+        }
+        val request = requestBuilder.post(requestBody).build()
 
         return runCatching {
             client.newCall(request).execute().use { response ->
-                val finalUrl = response.request.url.toString()
-                val htmlSnippet = if (response.isSuccessful) {
+                val setCookies = response.headers("Set-Cookie")
+                if (!isPrivate && setCookies.isNotEmpty()) {
+                    runCatching {
+                        val cm = CookieManager.getInstance()
+                        cm.setAcceptCookie(true)
+                        setCookies.forEach { cookie ->
+                            cm.setCookie("$LENS_ORIGIN/", cookie)
+                            cm.setCookie(GOOGLE_WEB_URL, cookie)
+                        }
+                        cm.flush()
+                    }
+                }
+                val location = response.header("Location")
+                val bodySnippet = if (response.isSuccessful) {
                     response.peekBody(128 * 1024L).string()
                 } else {
                     null
                 }
-                val resolved = extractLensResultUrl(finalUrl, htmlSnippet)
-                if (response.isSuccessful && resolved != null) {
+                val resolved = resolveResponseUrl(
+                    responseCode = response.code,
+                    requestUrl = response.request.url.toString(),
+                    locationHeader = location,
+                    bodyHtml = bodySnippet
+                )
+                if (resolved != null) {
                     VisualSearchResult(url = resolved, uploaded = true)
                 } else {
                     VisualSearchResult(url = fallback, uploaded = false)
@@ -147,6 +268,15 @@ object VisualSearchHelper {
                     decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
                 }
             } else {
+                val orientation = runCatching {
+                    context.contentResolver.openInputStream(uri)?.use { stream ->
+                        ExifInterface(stream).getAttributeInt(
+                            ExifInterface.TAG_ORIENTATION,
+                            ExifInterface.ORIENTATION_NORMAL
+                        )
+                    } ?: ExifInterface.ORIENTATION_NORMAL
+                }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
                 val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 context.contentResolver.openInputStream(uri)?.use { stream ->
                     BitmapFactory.decodeStream(stream, null, bounds)
@@ -160,10 +290,38 @@ object VisualSearchHelper {
                     )
                     inPreferredConfig = Bitmap.Config.ARGB_8888
                 }
-                context.contentResolver.openInputStream(uri)?.use { stream ->
+                val raw = context.contentResolver.openInputStream(uri)?.use { stream ->
                     BitmapFactory.decodeStream(stream, null, opts)
-                }
+                } ?: return null
+                applyExifOrientation(raw, orientation)
             }
         }.getOrNull()
+    }
+
+    private fun applyExifOrientation(bitmap: Bitmap, orientation: Int): Bitmap {
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.preScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.preScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.postRotate(90f)
+                matrix.preScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.postRotate(270f)
+                matrix.preScale(-1f, 1f)
+            }
+            else -> return bitmap
+        }
+        return runCatching {
+            val rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+            if (rotated != bitmap && !bitmap.isRecycled) {
+                bitmap.recycle()
+            }
+            rotated
+        }.getOrDefault(bitmap)
     }
 }
