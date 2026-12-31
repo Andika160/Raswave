@@ -1,11 +1,13 @@
 package com.example.core
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.MutableContextWrapper
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.net.Uri
 import android.net.http.SslError
@@ -13,6 +15,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
+import androidx.core.content.ContextCompat
 import android.view.ContextThemeWrapper
 import android.view.MotionEvent
 import android.view.View
@@ -20,6 +23,7 @@ import android.view.ViewConfiguration
 import android.content.res.Configuration
 import android.webkit.CookieManager
 import android.webkit.GeolocationPermissions
+import android.webkit.JavascriptInterface
 import android.webkit.MimeTypeMap
 import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
@@ -368,6 +372,32 @@ interface WebViewCallbacks {
     )
     fun onShowFileChooser(request: WebFileChooserRequest): Boolean
     fun onWebContextMenu(request: WebContextMenuRequest)
+    fun onSitePermissionState(
+        tabId: Long,
+        originUrl: String,
+        category: SitePermissionCategory
+    ): PermissionState = category.defaultState
+    fun onEvaluateSitePermission(
+        tabId: Long,
+        originUrl: String,
+        permissionCode: String,
+        androidRuntimeGranted: Boolean
+    ): SitePermissionPolicyOutcome = SitePermissionPolicyEngine.evaluate(
+        originUrl = originUrl,
+        permissionCode = permissionCode,
+        siteState = null,
+        defaultState = SitePermissionCategory.fromCode(permissionCode)?.defaultState ?: PermissionState.BLOCK,
+        isPrivate = isTabPrivate(tabId),
+        androidRuntimeGranted = androidRuntimeGranted
+    )
+    fun onRequestWebPermissionPrompt(prompt: PendingWebPermissionPrompt) {}
+    fun onDismissWebPermissionPrompt(requestId: Long) {}
+    fun onPermissionDeniedNotice(
+        tabId: Long,
+        originUrl: String,
+        categories: List<SitePermissionCategory>,
+        reason: String
+    ) {}
 }
 
 /**
@@ -402,6 +432,9 @@ class WebViewPool(
         val isDesktop: Boolean,
         val isPrivate: Boolean,
         val blockPopups: Boolean,
+        val autoplayAllowed: Boolean,
+        val siteStorageAllowed: Boolean,
+        val cookiesAllowed: Boolean,
         val textZoomPercent: Int,
         val blockImages: Boolean,
         val cacheMode: Int,
@@ -410,6 +443,52 @@ class WebViewPool(
         val isDarkActive: Boolean,
         val algorithmicDarkeningAllowed: Boolean
     )
+
+    private sealed class ActiveWebPermission {
+        abstract val requestId: Long
+        abstract val tabId: Long
+        abstract val origin: String
+        abstract val promptType: WebPermissionPromptType
+
+        data class Media(
+            override val requestId: Long,
+            override val tabId: Long,
+            override val origin: String,
+            val request: PermissionRequest,
+            val resources: List<String>,
+            val categories: List<SitePermissionCategory>
+        ) : ActiveWebPermission() {
+            override val promptType: WebPermissionPromptType = WebPermissionPromptType.MEDIA_CAPTURE
+        }
+
+        data class Geolocation(
+            override val requestId: Long,
+            override val tabId: Long,
+            override val origin: String,
+            val rawOrigin: String,
+            val callback: GeolocationPermissions.Callback
+        ) : ActiveWebPermission() {
+            override val promptType: WebPermissionPromptType = WebPermissionPromptType.GEOLOCATION
+        }
+
+        data class FileAccess(
+            override val requestId: Long,
+            override val tabId: Long,
+            override val origin: String,
+            val fileRequest: WebFileChooserRequest
+        ) : ActiveWebPermission() {
+            override val promptType: WebPermissionPromptType = WebPermissionPromptType.FILE_ACCESS
+        }
+
+        data class Notifications(
+            override val requestId: Long,
+            override val tabId: Long,
+            override val origin: String,
+            val jsCallbackId: String
+        ) : ActiveWebPermission() {
+            override val promptType: WebPermissionPromptType = WebPermissionPromptType.NOTIFICATIONS
+        }
+    }
 
     private val lastStateSaveMeta = ConcurrentHashMap<Long, Pair<String, Long>>()
     private val lastAppliedWebViewConfig = ConcurrentHashMap<Long, AppliedWebViewConfig>()
@@ -421,6 +500,8 @@ class WebViewPool(
     @Volatile
     private var activeFullscreenTabId: Long? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val permissionSeq = AtomicLong(1L)
+    private val activePermissions = ConcurrentHashMap<Long, ActiveWebPermission>()
     private val fileChooserLock = Any()
     private var pendingFileChooserCallback: ValueCallback<Array<Uri>>? = null
     private var pendingFileChooserTabId: Long? = null
@@ -700,8 +781,44 @@ class WebViewPool(
 
     @SuppressLint("SetJavaScriptEnabled")
     fun applySettings(wv: WebView, tab: TabItem, settings: BrowserSettings) {
+        val currentUrl = runCatching {
+            if (Looper.myLooper() == Looper.getMainLooper()) wv.url else null
+        }.getOrNull()
+        val effectiveUrl = currentUrl?.takeIf { UrlSanitizer.isSafeWebUrl(it) }
+            ?: lastMainFrameUrl[tab.id]?.takeIf { UrlSanitizer.isSafeWebUrl(it) }
+            ?: tab.url
+        val canonicalOrigin = SitePermissionOriginValidator.canonicalize(effectiveUrl)?.origin.orEmpty()
         val siteOverride = callbacks.onSiteSettingsLookup(tab.host)
-        val jsAllowed = siteOverride?.javascriptAllowed ?: settings.javascriptEnabled
+
+        val jsState = if (canonicalOrigin.isNotEmpty()) {
+            callbacks.onSitePermissionState(tab.id, canonicalOrigin, SitePermissionCategory.JAVASCRIPT)
+        } else {
+            if (siteOverride?.javascriptAllowed ?: settings.javascriptEnabled) PermissionState.ALLOW else PermissionState.BLOCK
+        }
+        val jsAllowed = jsState == PermissionState.ALLOW
+
+        val popupState = if (canonicalOrigin.isNotEmpty()) {
+            callbacks.onSitePermissionState(tab.id, canonicalOrigin, SitePermissionCategory.POPUPS)
+        } else {
+            if (settings.blockPopups) PermissionState.BLOCK else PermissionState.ALLOW
+        }
+        val blockPopups = popupState != PermissionState.ALLOW
+
+        val autoplayState = if (canonicalOrigin.isNotEmpty()) {
+            callbacks.onSitePermissionState(tab.id, canonicalOrigin, SitePermissionCategory.AUTOPLAY)
+        } else {
+            settings.defaultPermAutoplay
+        }
+        val autoplayAllowed = autoplayState == PermissionState.ALLOW
+
+        val storageState = if (canonicalOrigin.isNotEmpty()) {
+            callbacks.onSitePermissionState(tab.id, canonicalOrigin, SitePermissionCategory.SITE_STORAGE)
+        } else {
+            settings.defaultPermSiteStorage
+        }
+        val siteStorageAllowed = storageState == PermissionState.ALLOW
+
+        val cookiesAllowed = settings.defaultPermCookies == PermissionState.ALLOW
         val isDesktop = siteOverride?.desktopMode ?: tab.desktopMode
         val isPrivate = tab.isPrivate
         val blockImages = settings.dataSaverEnabled && settings.dataSaverBlockImages
@@ -712,7 +829,7 @@ class WebViewPool(
             settings.dataSaverEnabled && settings.dataSaverPreferCache -> WebSettings.LOAD_CACHE_ELSE_NETWORK
             else -> WebSettings.LOAD_DEFAULT
         }
-        val acceptThirdPartyCookies = !isPrivate && !settings.blockThirdPartyCookies
+        val acceptThirdPartyCookies = !isPrivate && cookiesAllowed && !settings.blockThirdPartyCookies
         val isDarkActive = isDarkThemeActive(settings)
         val algorithmicDarkeningAllowed = settings.webDarkModeEnabled && isDarkActive
 
@@ -720,7 +837,10 @@ class WebViewPool(
             jsAllowed = jsAllowed,
             isDesktop = isDesktop,
             isPrivate = isPrivate,
-            blockPopups = settings.blockPopups,
+            blockPopups = blockPopups,
+            autoplayAllowed = autoplayAllowed,
+            siteStorageAllowed = siteStorageAllowed,
+            cookiesAllowed = cookiesAllowed,
             textZoomPercent = targetTextZoom,
             blockImages = blockImages,
             cacheMode = targetCacheMode,
@@ -735,14 +855,14 @@ class WebViewPool(
 
         wv.settings.apply {
             javaScriptEnabled = jsAllowed
-            domStorageEnabled = true
-            databaseEnabled = !isPrivate
+            domStorageEnabled = siteStorageAllowed
+            databaseEnabled = !isPrivate && siteStorageAllowed
             allowFileAccess = false
             allowContentAccess = false
             allowFileAccessFromFileURLs = false
             allowUniversalAccessFromFileURLs = false
-            javaScriptCanOpenWindowsAutomatically = !settings.blockPopups
-            mediaPlaybackRequiresUserGesture = true
+            javaScriptCanOpenWindowsAutomatically = !blockPopups
+            mediaPlaybackRequiresUserGesture = !autoplayAllowed
             setSupportMultipleWindows(true)
             setSupportZoom(true)
             builtInZoomControls = true
@@ -768,12 +888,10 @@ class WebViewPool(
             saveFormData = false
         }
 
-        // Do NOT mutate global CookieManager.setAcceptCookie(!isPrivate) here:
-        // Android WebView shares a single CookieManager singleton across all instances,
-        // so flipping it breaks cookies for open normal tabs and leaks state back into private tabs.
-        // Keep third-party cookies strictly blocked on private tabs and honor user preference on normal tabs.
+        // Android WebView shares a process-global CookieManager singleton across instances.
+        // We honor global cookie allowance and third-party cookie isolation per WebView.
         CookieManager.getInstance().apply {
-            setAcceptCookie(true)
+            setAcceptCookie(cookiesAllowed)
             setAcceptThirdPartyCookies(wv, acceptThirdPartyCookies)
         }
 
@@ -796,10 +914,11 @@ class WebViewPool(
         lastAppliedWebViewConfig[tab.id] = nextConfig
     }
 
-    @SuppressLint("ClickableViewAccessibility")
+    @SuppressLint("ClickableViewAccessibility", "AddJavascriptInterface")
     private fun configureWebView(wv: WebView, tab: TabItem) {
         val tabId = tab.id
         applySettings(wv, tab, callbacks.getCurrentSettings())
+        runCatching { wv.addJavascriptInterface(NotificationJsBridge(tabId), "__rwNotifBridge") }
 
         wv.setOnTouchListener { _, event ->
             if (event.actionMasked == MotionEvent.ACTION_UP) {
@@ -1096,6 +1215,7 @@ class WebViewPool(
                 }
 
                 if (request?.isForMainFrame != false) {
+                    cancelPendingPermissionsForTab(tabId, onlyIfOriginMismatchWithUrl = finalUrl)
                     recordMainFrameUrl(tabId, rawUrl, clearPrevious = !isRedirect)
                     if (finalUrl != rawUrl) {
                         recordMainFrameUrl(tabId, finalUrl, clearPrevious = false)
@@ -1115,6 +1235,9 @@ class WebViewPool(
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 if (!pool.containsKey(tabId)) return
                 val u = url.orEmpty()
+                if (u.isNotBlank() && !u.startsWith("about:")) {
+                    cancelPendingPermissionsForTab(tabId, onlyIfOriginMismatchWithUrl = u)
+                }
                 if (recoveryShownForTabUrl[tabId] != u) {
                     recoveryShownForTabUrl.remove(tabId)
                 }
@@ -1151,7 +1274,13 @@ class WebViewPool(
                 if (!pool.containsKey(tabId)) return
                 val u = url.orEmpty()
                 val settings = callbacks.getCurrentSettings()
-                if (settings.javascriptEnabled && u.startsWith("http")) {
+                val canonicalOrigin = SitePermissionOriginValidator.canonicalize(u)?.origin.orEmpty()
+                val jsEnabledForOrigin = if (canonicalOrigin.isNotEmpty()) {
+                    callbacks.onSitePermissionState(tabId, canonicalOrigin, SitePermissionCategory.JAVASCRIPT) == PermissionState.ALLOW
+                } else {
+                    settings.javascriptEnabled
+                }
+                if (jsEnabledForOrigin && u.startsWith("http")) {
                     val commitHost = UrlSanitizer.extractHost(u)
                     if (settings.fingerprintProtectionEnabled && !isAuthHost(commitHost)) {
                         val strict = settings.protectionLevel == ProtectionLevel.STRICT
@@ -1159,6 +1288,15 @@ class WebViewPool(
                             FingerprintShield.buildMitigationScript(strict, settings.sendDoNotTrack),
                             null
                         )
+                    }
+                    if (canonicalOrigin.isNotEmpty() &&
+                        callbacks.onSitePermissionState(tabId, canonicalOrigin, SitePermissionCategory.CLIPBOARD) == PermissionState.BLOCK
+                    ) {
+                        view?.evaluateJavascript(FingerprintShield.buildClipboardGuardScript(), null)
+                    }
+                    if (canonicalOrigin.isNotEmpty()) {
+                        val notifJsState = currentNotificationJsState(tabId, canonicalOrigin)
+                        view?.evaluateJavascript(FingerprintShield.buildNotificationBridgeScript(notifJsState), null)
                     }
                     if (view != null) {
                         injectMatchingExtensions(view, u, ExtensionRunAt.DOCUMENT_START)
@@ -1208,6 +1346,13 @@ class WebViewPool(
                     canForward = view?.canGoForward() ?: false
                 )
                 if (view != null && u.startsWith("http") && callbacks.getCurrentSettings().javascriptEnabled) {
+                    val finishedOrigin = SitePermissionOriginValidator.canonicalize(u)?.origin.orEmpty()
+                    if (finishedOrigin.isNotEmpty() &&
+                        callbacks.onSitePermissionState(tabId, finishedOrigin, SitePermissionCategory.JAVASCRIPT) == PermissionState.ALLOW
+                    ) {
+                        val notifJsState = currentNotificationJsState(tabId, finishedOrigin)
+                        view.evaluateJavascript(FingerprintShield.buildNotificationBridgeScript(notifJsState), null)
+                    }
                     injectMatchingExtensions(view, u, ExtensionRunAt.DOCUMENT_END)
                 }
                 val isRecoveryPage = recoveryShownForTabUrl[tabId] == u
@@ -1367,35 +1512,31 @@ class WebViewPool(
 
             override fun onPermissionRequest(request: PermissionRequest?) {
                 if (request == null) return
-                val origin = request.origin?.toString().orEmpty()
-                val isPrivate = callbacks.isTabPrivate(tabId)
-                val resources = request.resources ?: emptyArray()
-                val allowedResources = resources.filter { res ->
-                    when (res) {
-                        PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID -> {
-                            if (isPrivate) {
-                                false
-                            } else {
-                                NativeBridge.evaluateSitePermission(origin, "PROTECTED_MEDIA", isPrivate = false)?.allowed
-                                    ?: false
-                            }
-                        }
-                        else -> {
-                            val code = when (res) {
-                                PermissionRequest.RESOURCE_VIDEO_CAPTURE -> "CAMERA"
-                                PermissionRequest.RESOURCE_AUDIO_CAPTURE -> "MICROPHONE"
-                                else -> "MEDIA"
-                            }
-                            NativeBridge.evaluateSitePermission(origin, code, isPrivate)
-                            false
-                        }
+                val handle = {
+                    handleWebPermissionRequest(tabId, request)
+                }
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    handle()
+                } else {
+                    mainHandler.post { handle() }
+                }
+            }
+
+            override fun onPermissionRequestCanceled(request: PermissionRequest?) {
+                if (request == null) return
+                val handle = {
+                    val matching = activePermissions.values.firstOrNull {
+                        it is ActiveWebPermission.Media && it.tabId == tabId && it.request === request
+                    }
+                    if (matching != null) {
+                        activePermissions.remove(matching.requestId)
+                        callbacks.onDismissWebPermissionPrompt(matching.requestId)
                     }
                 }
-                if (allowedResources.isNotEmpty() && allowedResources.size == resources.size) {
-                    request.grant(allowedResources.toTypedArray())
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    handle()
                 } else {
-                    NativeBridge.recordSecurityEvent("PERMISSION", "denied origin=$origin")
-                    request.deny()
+                    mainHandler.post { handle() }
                 }
             }
 
@@ -1403,10 +1544,32 @@ class WebViewPool(
                 origin: String?,
                 callback: GeolocationPermissions.Callback?
             ) {
-                val safeOrigin = origin.orEmpty()
-                NativeBridge.evaluateSitePermission(safeOrigin, "GEOLOCATION", callbacks.isTabPrivate(tabId))
-                NativeBridge.recordSecurityEvent("PERMISSION", "denied_geo origin=$safeOrigin")
-                callback?.invoke(origin, false, false)
+                if (callback == null) return
+                val handle = {
+                    handleGeolocationRequest(tabId, origin.orEmpty(), callback)
+                }
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    handle()
+                } else {
+                    mainHandler.post { handle() }
+                }
+            }
+
+            override fun onGeolocationPermissionsHidePrompt() {
+                val handle = {
+                    activePermissions.values
+                        .filterIsInstance<ActiveWebPermission.Geolocation>()
+                        .filter { it.tabId == tabId }
+                        .forEach { geo ->
+                            activePermissions.remove(geo.requestId)
+                            callbacks.onDismissWebPermissionPrompt(geo.requestId)
+                        }
+                }
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    handle()
+                } else {
+                    mainHandler.post { handle() }
+                }
             }
 
             @SuppressLint("SetJavaScriptEnabled")
@@ -1419,7 +1582,15 @@ class WebViewPool(
                 val parent = view ?: return false
                 val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
                 val settings = callbacks.getCurrentSettings()
-                if (!isUserGesture && settings.blockPopups) {
+                val parentUrl = parent.url?.takeIf { UrlSanitizer.isSafeWebUrl(it) }
+                    ?: lastMainFrameUrl[tabId].orEmpty()
+                val parentOrigin = SitePermissionOriginValidator.canonicalize(parentUrl)?.origin.orEmpty()
+                val popupPolicy = if (parentOrigin.isNotEmpty()) {
+                    callbacks.onSitePermissionState(tabId, parentOrigin, SitePermissionCategory.POPUPS)
+                } else {
+                    if (settings.blockPopups) PermissionState.BLOCK else PermissionState.ALLOW
+                }
+                if (!isUserGesture && popupPolicy != PermissionState.ALLOW) {
                     return false
                 }
 
@@ -1486,6 +1657,10 @@ class WebViewPool(
                 fileChooserParams: FileChooserParams?
             ): Boolean {
                 if (filePathCallback == null) return false
+                val pageUrl = webView?.url?.takeIf { UrlSanitizer.isSafeWebUrl(it) }
+                    ?: lastMainFrameUrl[tabId].orEmpty()
+                val originInfo = SitePermissionOriginValidator.canonicalize(pageUrl)
+
                 // Always resolve any previously pending callback with null so uploads never hang.
                 cancelPendingFileChooser()
                 synchronized(fileChooserLock) {
@@ -1509,6 +1684,51 @@ class WebViewPool(
                     captureEnabled = captureEnabled,
                     prefersCamera = prefersCamera
                 )
+
+                if (originInfo != null) {
+                    val outcome = callbacks.onEvaluateSitePermission(
+                        tabId = tabId,
+                        originUrl = originInfo.origin,
+                        permissionCode = SitePermissionCategory.FILE_ACCESS.code,
+                        androidRuntimeGranted = true
+                    )
+                    when (outcome.action) {
+                        PolicyAction.DENY, PolicyAction.UNSUPPORTED -> {
+                            cancelPendingFileChooser(onlyForTabId = tabId)
+                            callbacks.onPermissionDeniedNotice(
+                                tabId = tabId,
+                                originUrl = originInfo.origin,
+                                categories = listOf(SitePermissionCategory.FILE_ACCESS),
+                                reason = outcome.reason
+                            )
+                            return false
+                        }
+                        PolicyAction.PROMPT_SITE -> {
+                            val reqId = permissionSeq.incrementAndGet()
+                            activePermissions[reqId] = ActiveWebPermission.FileAccess(
+                                requestId = reqId,
+                                tabId = tabId,
+                                origin = originInfo.origin,
+                                fileRequest = request
+                            )
+                            callbacks.onRequestWebPermissionPrompt(
+                                PendingWebPermissionPrompt(
+                                    requestId = reqId,
+                                    tabId = tabId,
+                                    origin = originInfo.origin,
+                                    host = originInfo.host,
+                                    isHttps = originInfo.isHttps,
+                                    isPrivate = callbacks.isTabPrivate(tabId),
+                                    promptType = WebPermissionPromptType.FILE_ACCESS,
+                                    categories = listOf(SitePermissionCategory.FILE_ACCESS)
+                                )
+                            )
+                            return true
+                        }
+                        PolicyAction.ALLOW, PolicyAction.PROMPT_ANDROID -> Unit
+                    }
+                }
+
                 val launched = runCatching { callbacks.onShowFileChooser(request) }.getOrDefault(false)
                 if (!launched) {
                     cancelPendingFileChooser(onlyForTabId = tabId)
@@ -1516,6 +1736,451 @@ class WebViewPool(
                 }
                 return true
             }
+        }
+    }
+
+    private fun hasAndroidPermission(permission: String): Boolean =
+        ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+
+    private fun hasAnyLocationPermission(): Boolean =
+        hasAndroidPermission(Manifest.permission.ACCESS_FINE_LOCATION) ||
+            hasAndroidPermission(Manifest.permission.ACCESS_COARSE_LOCATION)
+
+    private fun mapResourceToCategoryAndPerm(resource: String): Pair<String, Boolean>? = when (resource) {
+        PermissionRequest.RESOURCE_VIDEO_CAPTURE ->
+            SitePermissionCategory.CAMERA.code to hasAndroidPermission(Manifest.permission.CAMERA)
+        PermissionRequest.RESOURCE_AUDIO_CAPTURE ->
+            SitePermissionCategory.MICROPHONE.code to hasAndroidPermission(Manifest.permission.RECORD_AUDIO)
+        PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID ->
+            "PROTECTED_MEDIA" to true
+        else -> null
+    }
+
+    private fun handleWebPermissionRequest(tabId: Long, request: PermissionRequest) {
+        if (!pool.containsKey(tabId)) {
+            runCatching { request.deny() }
+            return
+        }
+        val originRaw = request.origin?.toString().orEmpty()
+        val originInfo = SitePermissionOriginValidator.canonicalize(originRaw)
+        if (originInfo == null) {
+            NativeBridge.recordSecurityEvent("PERMISSION", "denied_invalid_origin")
+            runCatching { request.deny() }
+            return
+        }
+        val resources = request.resources?.toList().orEmpty()
+        if (resources.isEmpty()) {
+            runCatching { request.deny() }
+            return
+        }
+
+        val mapped = resources.map { res -> res to mapResourceToCategoryAndPerm(res) }
+        if (mapped.any { it.second == null }) {
+            NativeBridge.recordSecurityEvent("PERMISSION", "denied_unknown_resource origin=${originInfo.origin}")
+            runCatching { request.deny() }
+            return
+        }
+
+        val categories = linkedSetOf<SitePermissionCategory>()
+        val missingAndroid = linkedSetOf<String>()
+        var allAllow = true
+
+        for ((res, pair) in mapped) {
+            val (permCode, androidGranted) = pair!!
+            SitePermissionCategory.fromCode(permCode)?.let { categories.add(it) }
+            val outcome = callbacks.onEvaluateSitePermission(
+                tabId = tabId,
+                originUrl = originInfo.origin,
+                permissionCode = permCode,
+                androidRuntimeGranted = androidGranted
+            )
+            when (outcome.action) {
+                PolicyAction.DENY, PolicyAction.UNSUPPORTED -> {
+                    NativeBridge.recordSecurityEvent("PERMISSION", "denied origin=${originInfo.origin} reason=${outcome.reason}")
+                    runCatching { request.deny() }
+                    callbacks.onPermissionDeniedNotice(
+                        tabId = tabId,
+                        originUrl = originInfo.origin,
+                        categories = categories.toList(),
+                        reason = outcome.reason
+                    )
+                    return
+                }
+                PolicyAction.ALLOW -> Unit
+                PolicyAction.PROMPT_SITE, PolicyAction.PROMPT_ANDROID -> {
+                    allAllow = false
+                    if (!androidGranted) {
+                        when (res) {
+                            PermissionRequest.RESOURCE_VIDEO_CAPTURE -> missingAndroid.add(Manifest.permission.CAMERA)
+                            PermissionRequest.RESOURCE_AUDIO_CAPTURE -> missingAndroid.add(Manifest.permission.RECORD_AUDIO)
+                        }
+                    }
+                }
+            }
+        }
+
+        if (allAllow) {
+            runCatching { request.grant(resources.toTypedArray()) }
+                .onFailure { runCatching { request.deny() } }
+            return
+        }
+
+        cancelPendingPermissionsForTab(tabId, onlyTypes = setOf(WebPermissionPromptType.MEDIA_CAPTURE))
+        val reqId = permissionSeq.incrementAndGet()
+        activePermissions[reqId] = ActiveWebPermission.Media(
+            requestId = reqId,
+            tabId = tabId,
+            origin = originInfo.origin,
+            request = request,
+            resources = resources,
+            categories = categories.toList()
+        )
+        callbacks.onRequestWebPermissionPrompt(
+            PendingWebPermissionPrompt(
+                requestId = reqId,
+                tabId = tabId,
+                origin = originInfo.origin,
+                host = originInfo.host,
+                isHttps = originInfo.isHttps,
+                isPrivate = callbacks.isTabPrivate(tabId),
+                promptType = WebPermissionPromptType.MEDIA_CAPTURE,
+                categories = categories.toList(),
+                requestedResources = resources,
+                missingAndroidPermissions = missingAndroid.toList()
+            )
+        )
+    }
+
+    private fun handleGeolocationRequest(
+        tabId: Long,
+        rawOrigin: String,
+        callback: GeolocationPermissions.Callback
+    ) {
+        if (!pool.containsKey(tabId)) {
+            runCatching { callback.invoke(rawOrigin, false, false) }
+            return
+        }
+        val originInfo = SitePermissionOriginValidator.canonicalize(rawOrigin)
+        if (originInfo == null) {
+            NativeBridge.recordSecurityEvent("PERMISSION", "denied_geo_invalid_origin")
+            runCatching { callback.invoke(rawOrigin, false, false) }
+            return
+        }
+        val androidGranted = hasAnyLocationPermission()
+        val outcome = callbacks.onEvaluateSitePermission(
+            tabId = tabId,
+            originUrl = originInfo.origin,
+            permissionCode = SitePermissionCategory.LOCATION.code,
+            androidRuntimeGranted = androidGranted
+        )
+        when (outcome.action) {
+            PolicyAction.DENY, PolicyAction.UNSUPPORTED -> {
+                NativeBridge.recordSecurityEvent("PERMISSION", "denied_geo origin=${originInfo.origin} reason=${outcome.reason}")
+                runCatching { callback.invoke(rawOrigin, false, false) }
+                callbacks.onPermissionDeniedNotice(
+                    tabId = tabId,
+                    originUrl = originInfo.origin,
+                    categories = listOf(SitePermissionCategory.LOCATION),
+                    reason = outcome.reason
+                )
+            }
+            PolicyAction.ALLOW -> {
+                runCatching { callback.invoke(rawOrigin, true, false) }
+            }
+            PolicyAction.PROMPT_SITE, PolicyAction.PROMPT_ANDROID -> {
+                cancelPendingPermissionsForTab(tabId, onlyTypes = setOf(WebPermissionPromptType.GEOLOCATION))
+                val missing = if (androidGranted) {
+                    emptyList()
+                } else {
+                    listOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+                }
+                val reqId = permissionSeq.incrementAndGet()
+                activePermissions[reqId] = ActiveWebPermission.Geolocation(
+                    requestId = reqId,
+                    tabId = tabId,
+                    origin = originInfo.origin,
+                    rawOrigin = rawOrigin,
+                    callback = callback
+                )
+                callbacks.onRequestWebPermissionPrompt(
+                    PendingWebPermissionPrompt(
+                        requestId = reqId,
+                        tabId = tabId,
+                        origin = originInfo.origin,
+                        host = originInfo.host,
+                        isHttps = originInfo.isHttps,
+                        isPrivate = callbacks.isTabPrivate(tabId),
+                        promptType = WebPermissionPromptType.GEOLOCATION,
+                        categories = listOf(SitePermissionCategory.LOCATION),
+                        missingAndroidPermissions = missing
+                    )
+                )
+            }
+        }
+    }
+
+    private inner class NotificationJsBridge(private val tabId: Long) {
+        @JavascriptInterface
+        fun requestPermission(callbackKey: String?) {
+            val cleanKey = callbackKey?.trim().orEmpty()
+            if (cleanKey.isEmpty() || cleanKey.length > 48 || !cleanKey.all { it.isLetterOrDigit() || it == '_' }) {
+                return
+            }
+            mainHandler.post {
+                handleJsNotificationRequestPermission(tabId, cleanKey)
+            }
+        }
+
+        @JavascriptInterface
+        fun showNotification(title: String?, body: String?, tag: String?): Boolean {
+            if (!pool.containsKey(tabId)) return false
+            val originUrl = lastMainFrameUrl[tabId].orEmpty()
+            val originInfo = SitePermissionOriginValidator.canonicalize(originUrl) ?: return false
+            if (!originInfo.isSecureContext || originInfo.isSuspiciousPunycode) return false
+            val hasOs = SiteNotificationDispatcher.hasRuntimeNotificationPermission(context)
+            val outcome = callbacks.onEvaluateSitePermission(
+                tabId = tabId,
+                originUrl = originInfo.origin,
+                permissionCode = SitePermissionCategory.NOTIFICATIONS.code,
+                androidRuntimeGranted = hasOs
+            )
+            if (outcome.action != PolicyAction.ALLOW) return false
+            return SiteNotificationDispatcher.showNotification(
+                context = context,
+                originUrl = originInfo.origin,
+                title = title.orEmpty(),
+                body = body.orEmpty(),
+                tag = tag.orEmpty()
+            )
+        }
+
+        @JavascriptInterface
+        fun closeNotification(tag: String?) {
+            if (!pool.containsKey(tabId)) return
+            val originUrl = lastMainFrameUrl[tabId].orEmpty()
+            if (originUrl.isBlank()) return
+            SiteNotificationDispatcher.closeNotification(context, originUrl, tag.orEmpty())
+        }
+    }
+
+    private fun currentNotificationJsState(tabId: Long, canonicalOrigin: String): String {
+        if (canonicalOrigin.isBlank()) return "denied"
+        val originInfo = SitePermissionOriginValidator.canonicalize(canonicalOrigin) ?: return "denied"
+        if (!originInfo.isSecureContext || originInfo.isSuspiciousPunycode) return "denied"
+        val hasOs = SiteNotificationDispatcher.hasRuntimeNotificationPermission(context)
+        val outcome = callbacks.onEvaluateSitePermission(
+            tabId = tabId,
+            originUrl = originInfo.origin,
+            permissionCode = SitePermissionCategory.NOTIFICATIONS.code,
+            androidRuntimeGranted = hasOs
+        )
+        return when (outcome.action) {
+            PolicyAction.ALLOW -> "granted"
+            PolicyAction.DENY, PolicyAction.UNSUPPORTED -> "denied"
+            PolicyAction.PROMPT_SITE, PolicyAction.PROMPT_ANDROID -> "default"
+        }
+    }
+
+    private fun resolveJsNotificationCallback(tabId: Long, callbackKey: String, permResult: String) {
+        val wv = pool[tabId] ?: return
+        if (isInstanceDestroyed(wv)) return
+        val safePerm = when (permResult) {
+            "granted", "denied" -> permResult
+            else -> "default"
+        }
+        val safeKey = callbackKey.filter { it.isLetterOrDigit() || it == '_' }
+        if (safeKey.isEmpty()) return
+        wv.evaluateJavascript("window.__rwResolveNotifPerm && window.__rwResolveNotifPerm('$safeKey', '$safePerm');", null)
+    }
+
+    private fun handleJsNotificationRequestPermission(tabId: Long, callbackKey: String) {
+        val wv = pool[tabId]
+        if (wv == null || isInstanceDestroyed(wv)) return
+        val currentUrl = wv.url?.takeIf { UrlSanitizer.isSafeWebUrl(it) }
+            ?: lastMainFrameUrl[tabId].orEmpty()
+        val originInfo = SitePermissionOriginValidator.canonicalize(currentUrl)
+        if (originInfo == null) {
+            NativeBridge.recordSecurityEvent("PERMISSION", "denied_notif_invalid_origin")
+            resolveJsNotificationCallback(tabId, callbackKey, "denied")
+            return
+        }
+        val hasOs = SiteNotificationDispatcher.hasRuntimeNotificationPermission(context)
+        val outcome = callbacks.onEvaluateSitePermission(
+            tabId = tabId,
+            originUrl = originInfo.origin,
+            permissionCode = SitePermissionCategory.NOTIFICATIONS.code,
+            androidRuntimeGranted = hasOs
+        )
+        when (outcome.action) {
+            PolicyAction.ALLOW -> {
+                resolveJsNotificationCallback(tabId, callbackKey, "granted")
+            }
+            PolicyAction.DENY, PolicyAction.UNSUPPORTED -> {
+                NativeBridge.recordSecurityEvent("PERMISSION", "denied_notif origin=${originInfo.origin} reason=${outcome.reason}")
+                resolveJsNotificationCallback(tabId, callbackKey, "denied")
+                callbacks.onPermissionDeniedNotice(
+                    tabId = tabId,
+                    originUrl = originInfo.origin,
+                    categories = listOf(SitePermissionCategory.NOTIFICATIONS),
+                    reason = outcome.reason
+                )
+            }
+            PolicyAction.PROMPT_SITE, PolicyAction.PROMPT_ANDROID -> {
+                cancelPendingPermissionsForTab(tabId, onlyTypes = setOf(WebPermissionPromptType.NOTIFICATIONS))
+                val missing = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    !hasAndroidPermission(Manifest.permission.POST_NOTIFICATIONS)
+                ) {
+                    listOf(Manifest.permission.POST_NOTIFICATIONS)
+                } else {
+                    emptyList()
+                }
+                val reqId = permissionSeq.incrementAndGet()
+                activePermissions[reqId] = ActiveWebPermission.Notifications(
+                    requestId = reqId,
+                    tabId = tabId,
+                    origin = originInfo.origin,
+                    jsCallbackId = callbackKey
+                )
+                callbacks.onRequestWebPermissionPrompt(
+                    PendingWebPermissionPrompt(
+                        requestId = reqId,
+                        tabId = tabId,
+                        origin = originInfo.origin,
+                        host = originInfo.host,
+                        isHttps = originInfo.isHttps,
+                        isPrivate = callbacks.isTabPrivate(tabId),
+                        promptType = WebPermissionPromptType.NOTIFICATIONS,
+                        categories = listOf(SitePermissionCategory.NOTIFICATIONS),
+                        missingAndroidPermissions = missing
+                    )
+                )
+            }
+        }
+    }
+
+    fun resolvePendingPermission(requestId: Long, granted: Boolean) {
+        val handle = activePermissions.remove(requestId) ?: return
+        val runOnMain = {
+            val wv = pool[handle.tabId]
+            val currentUrl = wv?.url?.takeIf { UrlSanitizer.isSafeWebUrl(it) }
+                ?: lastMainFrameUrl[handle.tabId].orEmpty()
+            val tabAlive = wv != null && !isInstanceDestroyed(wv)
+            val sameOrigin = currentUrl.isBlank() || SitePermissionOriginValidator.isSameOrigin(currentUrl, handle.origin)
+            val finalGranted = granted && tabAlive && sameOrigin
+
+            when (handle) {
+                is ActiveWebPermission.Media -> {
+                    val hasAllOs = handle.categories.all { cat ->
+                        when (cat) {
+                            SitePermissionCategory.CAMERA -> hasAndroidPermission(Manifest.permission.CAMERA)
+                            SitePermissionCategory.MICROPHONE -> hasAndroidPermission(Manifest.permission.RECORD_AUDIO)
+                            else -> true
+                        }
+                    }
+                    if (finalGranted && hasAllOs) {
+                        runCatching { handle.request.grant(handle.resources.toTypedArray()) }
+                            .onFailure { runCatching { handle.request.deny() } }
+                    } else {
+                        runCatching { handle.request.deny() }
+                    }
+                }
+                is ActiveWebPermission.Geolocation -> {
+                    if (finalGranted && hasAnyLocationPermission()) {
+                        runCatching { handle.callback.invoke(handle.rawOrigin, true, false) }
+                    } else {
+                        runCatching { handle.callback.invoke(handle.rawOrigin, false, false) }
+                    }
+                }
+                is ActiveWebPermission.FileAccess -> {
+                    if (finalGranted) {
+                        val launched = runCatching { callbacks.onShowFileChooser(handle.fileRequest) }.getOrDefault(false)
+                        if (!launched) {
+                            cancelPendingFileChooser(onlyForTabId = handle.tabId)
+                        }
+                    } else {
+                        cancelPendingFileChooser(onlyForTabId = handle.tabId)
+                    }
+                }
+                is ActiveWebPermission.Notifications -> {
+                    val hasOs = SiteNotificationDispatcher.hasRuntimeNotificationPermission(context)
+                    val result = if (finalGranted && hasOs) "granted" else "denied"
+                    resolveJsNotificationCallback(handle.tabId, handle.jsCallbackId, result)
+                }
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            runOnMain()
+        } else {
+            mainHandler.post { runOnMain() }
+        }
+    }
+
+    fun cancelPendingPermissionsForTab(
+        tabId: Long,
+        onlyIfOriginMismatchWithUrl: String? = null,
+        onlyTypes: Set<WebPermissionPromptType>? = null
+    ) {
+        val matching = activePermissions.values.filter { handle ->
+            if (handle.tabId != tabId) return@filter false
+            if (onlyTypes != null && handle.promptType !in onlyTypes) return@filter false
+            if (onlyIfOriginMismatchWithUrl != null) {
+                !SitePermissionOriginValidator.isSameOrigin(handle.origin, onlyIfOriginMismatchWithUrl)
+            } else {
+                true
+            }
+        }
+        matching.forEach { handle ->
+            if (activePermissions.remove(handle.requestId, handle)) {
+                callbacks.onDismissWebPermissionPrompt(handle.requestId)
+                val deny = {
+                    when (handle) {
+                        is ActiveWebPermission.Media -> runCatching { handle.request.deny() }
+                        is ActiveWebPermission.Geolocation -> runCatching { handle.callback.invoke(handle.rawOrigin, false, false) }
+                        is ActiveWebPermission.FileAccess -> cancelPendingFileChooser(onlyForTabId = handle.tabId)
+                        is ActiveWebPermission.Notifications -> resolveJsNotificationCallback(handle.tabId, handle.jsCallbackId, "default")
+                    }
+                    Unit
+                }
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    deny()
+                } else {
+                    mainHandler.post { deny() }
+                }
+            }
+        }
+    }
+
+    fun enforceOriginPermissionUpdate(
+        origin: String,
+        tabs: List<TabItem>,
+        settings: BrowserSettings,
+        clearGeolocationGrant: Boolean = false,
+        clearWebStorage: Boolean = false,
+        reloadMatchingTabs: Boolean = false
+    ) {
+        val runOnMain = {
+            if (clearGeolocationGrant && origin.isNotBlank()) {
+                runCatching { GeolocationPermissions.getInstance().clear(origin) }
+            }
+            if (clearWebStorage && origin.isNotBlank()) {
+                runCatching { WebStorage.getInstance().deleteOrigin(origin) }
+            }
+            tabs.forEach { tab ->
+                val wv = pool[tab.id] ?: return@forEach
+                val tabUrl = wv.url?.takeIf { UrlSanitizer.isSafeWebUrl(it) } ?: tab.url
+                if (origin.isBlank() || SitePermissionOriginValidator.isSameOrigin(tabUrl, origin)) {
+                    lastAppliedWebViewConfig.remove(tab.id)
+                    applySettings(wv, tab, settings)
+                    if (reloadMatchingTabs && !tab.isHome && !isInstanceDestroyed(wv)) {
+                        wv.reload()
+                    }
+                }
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            runOnMain()
+        } else {
+            mainHandler.post { runOnMain() }
         }
     }
 
@@ -1648,6 +2313,7 @@ class WebViewPool(
             if (removed > 0) callbacks.onParamsStripped(removed)
         }
         currentPageHosts[tab.id] = UrlSanitizer.extractHost(target)
+        cancelPendingPermissionsForTab(tab.id, onlyIfOriginMismatchWithUrl = target)
         recordMainFrameUrl(tab.id, target, clearPrevious = true)
         val wv = getOrCreate(tab, hostContext)
         if (target.startsWith("https://", true)) {
@@ -2127,6 +2793,7 @@ class WebViewPool(
         pendingStateSaves.remove(tabId)?.let { mainHandler.removeCallbacks(it) }
         lastStateSaveMeta.remove(tabId)
         lastAppliedWebViewConfig.remove(tabId)
+        cancelPendingPermissionsForTab(tabId)
         cancelPendingFileChooser(onlyForTabId = tabId)
         clearTabUrlTracking(tabId)
         currentPageHosts.remove(tabId)
@@ -2157,6 +2824,7 @@ class WebViewPool(
                 wv.resumeTimers()
             }
             applyRendererPriority(wv, isActive = false)
+            runCatching { wv.removeJavascriptInterface("__rwNotifBridge") }
             wv.setDownloadListener(null)
             wv.setOnTouchListener(null)
             wv.setOnLongClickListener(null)
@@ -2261,6 +2929,9 @@ class WebViewPool(
     }
 
     fun destroyAll() {
+        activePermissions.keys.toList().forEach { reqId ->
+            resolvePendingPermission(reqId, granted = false)
+        }
         cancelPendingFileChooser()
         val ids = pool.keys.toList()
         ids.forEach { suspendTab(it) }

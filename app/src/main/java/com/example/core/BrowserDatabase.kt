@@ -81,6 +81,66 @@ data class SiteSettingEntity(
     val desktopMode: Boolean = false
 )
 
+@Entity(
+    tableName = "site_permissions",
+    indices = [Index(value = ["host"]), Index(value = ["updatedAt"])]
+)
+data class SitePermissionEntity(
+    @PrimaryKey val origin: String,
+    val host: String,
+    val camera: String? = null,
+    val microphone: String? = null,
+    val location: String? = null,
+    val notifications: String? = null,
+    val clipboard: String? = null,
+    val popups: String? = null,
+    val autoDownload: String? = null,
+    val autoplay: String? = null,
+    val javascript: String? = null,
+    val cookies: String? = null,
+    val siteStorage: String? = null,
+    val fileAccess: String? = null,
+    val updatedAt: Long = System.currentTimeMillis()
+) {
+    fun toSnapshot(): SitePermissionSnapshot = SitePermissionSnapshot(
+        origin = origin,
+        host = host,
+        camera = PermissionState.fromCode(camera),
+        microphone = PermissionState.fromCode(microphone),
+        location = PermissionState.fromCode(location),
+        notifications = PermissionState.fromCode(notifications),
+        clipboard = PermissionState.fromCode(clipboard),
+        popups = PermissionState.fromCode(popups),
+        autoDownload = PermissionState.fromCode(autoDownload),
+        autoplay = PermissionState.fromCode(autoplay),
+        javascript = PermissionState.fromCode(javascript),
+        cookies = PermissionState.fromCode(cookies),
+        siteStorage = PermissionState.fromCode(siteStorage),
+        fileAccess = PermissionState.fromCode(fileAccess),
+        updatedAt = updatedAt
+    )
+
+    companion object {
+        fun fromSnapshot(snap: SitePermissionSnapshot): SitePermissionEntity = SitePermissionEntity(
+            origin = snap.origin,
+            host = snap.host,
+            camera = snap.camera?.code,
+            microphone = snap.microphone?.code,
+            location = snap.location?.code,
+            notifications = snap.notifications?.code,
+            clipboard = snap.clipboard?.code,
+            popups = snap.popups?.code,
+            autoDownload = snap.autoDownload?.code,
+            autoplay = snap.autoplay?.code,
+            javascript = snap.javascript?.code,
+            cookies = snap.cookies?.code,
+            siteStorage = snap.siteStorage?.code,
+            fileAccess = snap.fileAccess?.code,
+            updatedAt = snap.updatedAt.takeIf { it > 0L } ?: System.currentTimeMillis()
+        )
+    }
+}
+
 @Entity(tableName = "saved_tabs")
 data class SavedTabEntity(
     @PrimaryKey val id: Long,
@@ -221,6 +281,27 @@ interface SiteSettingDao {
 }
 
 @Dao
+interface SitePermissionDao {
+    @Query("SELECT * FROM site_permissions ORDER BY updatedAt DESC, origin ASC")
+    fun observeAll(): Flow<List<SitePermissionEntity>>
+
+    @Query("SELECT * FROM site_permissions WHERE origin = :origin LIMIT 1")
+    suspend fun getByOrigin(origin: String): SitePermissionEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: SitePermissionEntity)
+
+    @Query("DELETE FROM site_permissions WHERE origin = :origin")
+    suspend fun deleteByOrigin(origin: String)
+
+    @Query("DELETE FROM site_permissions WHERE host = :host")
+    suspend fun deleteByHost(host: String)
+
+    @Query("DELETE FROM site_permissions")
+    suspend fun clearAll()
+}
+
+@Dao
 interface SavedTabDao {
     @Query("SELECT * FROM saved_tabs ORDER BY isPinned DESC, lastActiveAt DESC")
     suspend fun getAll(): List<SavedTabEntity>
@@ -261,10 +342,11 @@ interface KvSettingDao {
         CustomFilterRuleEntity::class,
         FilterSubscriptionEntity::class,
         SiteSettingEntity::class,
+        SitePermissionEntity::class,
         SavedTabEntity::class,
         KvSettingEntity::class
     ],
-    version = 4,
+    version = 5,
     exportSchema = false
 )
 abstract class BrowserDatabase : RoomDatabase() {
@@ -273,6 +355,7 @@ abstract class BrowserDatabase : RoomDatabase() {
     abstract fun downloadDao(): DownloadDao
     abstract fun filterDao(): FilterDao
     abstract fun siteSettingDao(): SiteSettingDao
+    abstract fun sitePermissionDao(): SitePermissionDao
     abstract fun savedTabDao(): SavedTabDao
     abstract fun kvSettingDao(): KvSettingDao
 
@@ -332,6 +415,34 @@ abstract class BrowserDatabase : RoomDatabase() {
                 db.execSQL(
                     "DELETE FROM `kv_settings` WHERE `key` LIKE 'ai_%' OR `key` IN ('aiModelId', 'aiSearchGroundingEnabled', 'aiSaveHistoryEnabled')"
                 )
+            }
+        }
+
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `site_permissions` (
+                        `origin` TEXT NOT NULL PRIMARY KEY,
+                        `host` TEXT NOT NULL,
+                        `camera` TEXT,
+                        `microphone` TEXT,
+                        `location` TEXT,
+                        `notifications` TEXT,
+                        `clipboard` TEXT,
+                        `popups` TEXT,
+                        `autoDownload` TEXT,
+                        `autoplay` TEXT,
+                        `javascript` TEXT,
+                        `cookies` TEXT,
+                        `siteStorage` TEXT,
+                        `fileAccess` TEXT,
+                        `updatedAt` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_site_permissions_host` ON `site_permissions` (`host`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_site_permissions_updatedAt` ON `site_permissions` (`updatedAt`)")
             }
         }
     }

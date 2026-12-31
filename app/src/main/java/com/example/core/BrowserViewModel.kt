@@ -1,12 +1,16 @@
 package com.example.core
 
+import android.Manifest
 import android.app.Application
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.view.View
 import android.webkit.CookieManager
+import android.webkit.GeolocationPermissions
 import android.webkit.WebChromeClient
 import android.webkit.WebStorage
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ui.theme.appStringsFor
@@ -46,6 +50,11 @@ data class BrowserUiState(
     val shieldSheetVisible: Boolean = false,
     val menuSheetVisible: Boolean = false,
     val siteSettingsMap: Map<String, SiteSettingEntity> = emptyMap(),
+    val sitePermissionsMap: Map<String, SitePermissionSnapshot> = emptyMap(),
+    val privateSessionPermissions: Map<Long, Map<String, SitePermissionSnapshot>> = emptyMap(),
+    val pendingWebPermissionPrompt: PendingWebPermissionPrompt? = null,
+    val pendingAndroidPermissionGrant: PendingAndroidPermissionGrant? = null,
+    val selectedSitePermissionOrigin: String? = null,
     val protectedSiteCounts: Map<String, Int> = emptyMap(),
     val pendingDownload: PendingDownloadPrompt? = null,
     val extensions: List<BrowserExtension> = emptyList(),
@@ -397,6 +406,20 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     val map = rows.associateBy { it.host }
                     _uiState.update { it.copy(siteSettingsMap = map) }
                     rows.forEach { adBlockEngine.setWhitelisted(it.host, !it.shieldsEnabled) }
+                }
+            }
+
+            // Observe per-origin site permissions
+            launch {
+                repository.sitePermissions.collect { rows ->
+                    val map = rows.mapNotNull { entity ->
+                        val canonical = SitePermissionOriginValidator.canonicalize(entity.origin) ?: return@mapNotNull null
+                        canonical.origin to entity.toSnapshot().copy(
+                            origin = canonical.origin,
+                            host = canonical.host
+                        )
+                    }.toMap()
+                    _uiState.update { it.copy(sitePermissionsMap = map) }
                 }
             }
 
@@ -920,6 +943,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val state = _uiState.value
         val target = state.tabs.firstOrNull { it.id == tabId } ?: return
         clearTranslationForTab(tabId)
+        webViewPool.cancelPendingPermissionsForTab(tabId)
         synchronized(blockedLock) { pendingTabBlocked.remove(tabId) }
         VisualCache.removeThumbnail(tabId)
         TabStateStore.delete(app, tabId)
@@ -944,7 +968,14 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         if (remaining.isEmpty()) {
             val replacement = TabItem(id = tabIdSeq.incrementAndGet(), title = "New Tab")
             _uiState.update {
-                it.copy(tabs = listOf(replacement), activeTabId = replacement.id, closedTabStack = newClosed)
+                it.copy(
+                    tabs = listOf(replacement),
+                    activeTabId = replacement.id,
+                    closedTabStack = newClosed,
+                    privateSessionPermissions = it.privateSessionPermissions - tabId,
+                    pendingWebPermissionPrompt = it.pendingWebPermissionPrompt?.takeUnless { p -> p.tabId == tabId },
+                    pendingAndroidPermissionGrant = it.pendingAndroidPermissionGrant?.takeUnless { p -> p.tabId == tabId }
+                )
             }
         } else {
             val nextActive = if (state.activeTabId == tabId) {
@@ -957,7 +988,14 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 state.activeTabId
             }
             _uiState.update {
-                it.copy(tabs = remaining, activeTabId = nextActive, closedTabStack = newClosed)
+                it.copy(
+                    tabs = remaining,
+                    activeTabId = nextActive,
+                    closedTabStack = newClosed,
+                    privateSessionPermissions = it.privateSessionPermissions - tabId,
+                    pendingWebPermissionPrompt = it.pendingWebPermissionPrompt?.takeUnless { p -> p.tabId == tabId },
+                    pendingAndroidPermissionGrant = it.pendingAndroidPermissionGrant?.takeUnless { p -> p.tabId == tabId }
+                )
             }
         }
         persistNormalTabs()
@@ -983,12 +1021,14 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun closeAllTabs(privateOnly: Boolean = false) {
         val state = _uiState.value
         val toClose = if (privateOnly) state.tabs.filter { it.isPrivate } else state.tabs
+        val closedIds = toClose.map { it.id }.toSet()
         val privateIds = toClose.filter { it.isPrivate }.map { it.id }.toSet()
         synchronized(blockedLock) {
             toClose.forEach { pendingTabBlocked.remove(it.id) }
         }
         toClose.forEach {
             clearTranslationForTab(it.id)
+            webViewPool.cancelPendingPermissionsForTab(it.id)
             VisualCache.removeThumbnail(it.id)
             if (privateOnly) TabStateStore.delete(app, it.id)
             webViewPool.suspendTab(it.id)
@@ -1009,7 +1049,14 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             it.copy(
                 tabs = finalTabs,
                 activeTabId = finalTabs.last().id,
-                currentRoute = ScreenRoute.BROWSER
+                currentRoute = ScreenRoute.BROWSER,
+                privateSessionPermissions = if (privateOnly) {
+                    it.privateSessionPermissions - privateIds
+                } else {
+                    emptyMap()
+                },
+                pendingWebPermissionPrompt = it.pendingWebPermissionPrompt?.takeUnless { p -> p.tabId in closedIds },
+                pendingAndroidPermissionGrant = it.pendingAndroidPermissionGrant?.takeUnless { p -> p.tabId in closedIds }
             )
         }
         persistNormalTabs()
@@ -1026,6 +1073,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
         privateTabs.forEach {
             clearTranslationForTab(it.id)
+            webViewPool.cancelPendingPermissionsForTab(it.id)
             VisualCache.removeThumbnail(it.id)
             TabStateStore.delete(app, it.id)
             webViewPool.suspendTab(it.id)
@@ -1043,6 +1091,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 activeTabId = nextActive,
                 currentRoute = ScreenRoute.BROWSER,
                 menuSheetVisible = false,
+                privateSessionPermissions = it.privateSessionPermissions - privateIds,
+                pendingWebPermissionPrompt = it.pendingWebPermissionPrompt?.takeUnless { p -> p.tabId in privateIds },
+                pendingAndroidPermissionGrant = it.pendingAndroidPermissionGrant?.takeUnless { p -> p.tabId in privateIds },
                 statusMessage = "Private Mode off · Session cleared"
             )
         }
@@ -1436,7 +1487,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         updateSettings { s ->
             s.copy(
                 preferredDownloadStoragePath = storagePath,
-                askWhereToDownload = if (dontShowAgain) false else s.askWhereToDownload
+                askWhereToDownload = if (dontShowAgain) false else s.askWhereToDownload,
+                defaultPermAutoDownload = if (dontShowAgain) PermissionState.ALLOW else s.defaultPermAutoDownload
             )
         }
         val savedName = downloadManager.enqueue(
@@ -1751,17 +1803,416 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun toggleSiteJavascript(host: String) {
         val norm = UrlSanitizer.normalizeHost(host)
         if (norm.isBlank()) return
+        val active = _uiState.value.activeTab
         val existing = _uiState.value.siteSettingsMap[norm] ?: SiteSettingEntity(norm)
-        val updated = existing.copy(javascriptAllowed = !existing.javascriptAllowed)
+        val nextAllowed = !existing.javascriptAllowed
+        val updated = existing.copy(javascriptAllowed = nextAllowed)
         _uiState.update { st -> st.copy(siteSettingsMap = st.siteSettingsMap + (norm to updated)) }
-        viewModelScope.launch {
-            repository.upsertSiteSetting(updated)
-            val tab = _uiState.value.activeTab
-            webViewPool.getExisting(tab.id)?.let {
-                webViewPool.applySettings(it, tab, _uiState.value.settings)
+        if (!active.isPrivate) {
+            viewModelScope.launch { repository.upsertSiteSetting(updated) }
+        }
+        val targetOrigin = SitePermissionOriginValidator.canonicalize(active.url)?.takeIf {
+            UrlSanitizer.normalizeHost(it.host) == norm
+        }?.origin
+        if (targetOrigin != null) {
+            setSitePermissionState(
+                originUrl = targetOrigin,
+                category = SitePermissionCategory.JAVASCRIPT,
+                newState = if (nextAllowed) PermissionState.ALLOW else PermissionState.BLOCK,
+                isPrivateTab = active.isPrivate,
+                tabId = active.id
+            )
+        } else {
+            webViewPool.getExisting(active.id)?.let {
+                webViewPool.applySettings(it, active, _uiState.value.settings)
                 it.reload()
             }
         }
+    }
+
+    fun openSiteSettings(originUrl: String? = null) {
+        val canonical = originUrl?.let { SitePermissionOriginValidator.canonicalize(it)?.origin }
+        _uiState.update {
+            it.copy(
+                selectedSitePermissionOrigin = canonical,
+                shieldSheetVisible = false,
+                menuSheetVisible = false,
+                currentRoute = ScreenRoute.SITE_SETTINGS
+            )
+        }
+        rescheduleAutoDeepFreezeIfNeeded()
+    }
+
+    fun selectSitePermissionOrigin(originUrl: String?) {
+        val canonical = originUrl?.let { SitePermissionOriginValidator.canonicalize(it)?.origin }
+        _uiState.update { it.copy(selectedSitePermissionOrigin = canonical) }
+    }
+
+    fun setSitePermissionState(
+        originUrl: String,
+        category: SitePermissionCategory,
+        newState: PermissionState?,
+        isPrivateTab: Boolean = false,
+        tabId: Long = _uiState.value.activeTabId
+    ) {
+        if (category.capabilitySupport == WebViewCapabilitySupport.UNSUPPORTED) return
+        val originInfo = SitePermissionOriginValidator.canonicalize(originUrl) ?: return
+        val normalizedState = newState?.let { category.coerceSupportedState(it) }
+        val now = System.currentTimeMillis()
+        val state = _uiState.value
+
+        if (isPrivateTab) {
+            val currentTabMap = state.privateSessionPermissions[tabId].orEmpty()
+            val baseSnap = currentTabMap[originInfo.origin] ?: SitePermissionSnapshot(
+                origin = originInfo.origin,
+                host = originInfo.host,
+                updatedAt = now
+            )
+            val updatedSnap = baseSnap.withCategoryState(category, normalizedState, now)
+            val nextTabMap = if (updatedSnap.hasAnyExplicitRule()) {
+                currentTabMap + (originInfo.origin to updatedSnap)
+            } else {
+                currentTabMap - originInfo.origin
+            }
+            _uiState.update { st ->
+                val nextPriv = if (nextTabMap.isEmpty()) {
+                    st.privateSessionPermissions - tabId
+                } else {
+                    st.privateSessionPermissions + (tabId to nextTabMap)
+                }
+                st.copy(privateSessionPermissions = nextPriv)
+            }
+        } else {
+            val baseSnap = state.sitePermissionsMap[originInfo.origin] ?: SitePermissionSnapshot(
+                origin = originInfo.origin,
+                host = originInfo.host,
+                updatedAt = now
+            )
+            val updatedSnap = baseSnap.withCategoryState(category, normalizedState, now)
+            val hasExplicit = updatedSnap.hasAnyExplicitRule()
+            _uiState.update { st ->
+                val nextMap = if (hasExplicit) {
+                    st.sitePermissionsMap + (originInfo.origin to updatedSnap)
+                } else {
+                    st.sitePermissionsMap - originInfo.origin
+                }
+                var nextSiteSettings = st.siteSettingsMap
+                if (category == SitePermissionCategory.JAVASCRIPT) {
+                    val hostKey = UrlSanitizer.normalizeHost(originInfo.host)
+                    if (hostKey.isNotBlank()) {
+                        val existingHost = st.siteSettingsMap[hostKey] ?: SiteSettingEntity(hostKey)
+                        val allowJs = (normalizedState ?: SitePermissionPolicyEngine.defaultStateFor(category, st.settings)) != PermissionState.BLOCK
+                        nextSiteSettings = st.siteSettingsMap + (hostKey to existingHost.copy(javascriptAllowed = allowJs))
+                    }
+                }
+                st.copy(sitePermissionsMap = nextMap, siteSettingsMap = nextSiteSettings)
+            }
+            viewModelScope.launch {
+                if (hasExplicit) {
+                    repository.upsertSitePermission(SitePermissionEntity.fromSnapshot(updatedSnap))
+                } else {
+                    repository.deleteSitePermissionByOrigin(originInfo.origin)
+                }
+                if (category == SitePermissionCategory.JAVASCRIPT) {
+                    val hostKey = UrlSanitizer.normalizeHost(originInfo.host)
+                    if (hostKey.isNotBlank()) {
+                        val updatedHost = _uiState.value.siteSettingsMap[hostKey]
+                        if (updatedHost != null) {
+                            repository.upsertSiteSetting(updatedHost)
+                        }
+                    }
+                }
+            }
+        }
+
+        val revokedOrBlocked = normalizedState == PermissionState.BLOCK || normalizedState == null
+        val shouldReload = category in setOf(
+            SitePermissionCategory.CAMERA,
+            SitePermissionCategory.MICROPHONE,
+            SitePermissionCategory.LOCATION,
+            SitePermissionCategory.NOTIFICATIONS,
+            SitePermissionCategory.CLIPBOARD,
+            SitePermissionCategory.AUTOPLAY,
+            SitePermissionCategory.JAVASCRIPT,
+            SitePermissionCategory.SITE_STORAGE,
+            SitePermissionCategory.COOKIES
+        )
+        val latest = _uiState.value
+        webViewPool.enforceOriginPermissionUpdate(
+            origin = originInfo.origin,
+            tabs = latest.tabs,
+            settings = latest.settings,
+            clearGeolocationGrant = category == SitePermissionCategory.LOCATION && revokedOrBlocked,
+            clearWebStorage = category == SitePermissionCategory.SITE_STORAGE && normalizedState == PermissionState.BLOCK,
+            reloadMatchingTabs = shouldReload
+        )
+    }
+
+    fun resetSitePermissions(
+        originUrl: String,
+        isPrivateTab: Boolean = false,
+        tabId: Long = _uiState.value.activeTabId
+    ) {
+        val originInfo = SitePermissionOriginValidator.canonicalize(originUrl) ?: return
+        if (isPrivateTab) {
+            _uiState.update { st ->
+                val tabMap = st.privateSessionPermissions[tabId].orEmpty() - originInfo.origin
+                val nextPriv = if (tabMap.isEmpty()) {
+                    st.privateSessionPermissions - tabId
+                } else {
+                    st.privateSessionPermissions + (tabId to tabMap)
+                }
+                st.copy(privateSessionPermissions = nextPriv)
+            }
+        } else {
+            val hostKey = UrlSanitizer.normalizeHost(originInfo.host)
+            _uiState.update { st ->
+                val existingHost = st.siteSettingsMap[hostKey]
+                val nextSiteSettings = if (existingHost != null) {
+                    st.siteSettingsMap + (hostKey to existingHost.copy(javascriptAllowed = st.settings.javascriptEnabled))
+                } else {
+                    st.siteSettingsMap
+                }
+                st.copy(
+                    sitePermissionsMap = st.sitePermissionsMap - originInfo.origin,
+                    siteSettingsMap = nextSiteSettings,
+                    selectedSitePermissionOrigin = if (st.selectedSitePermissionOrigin == originInfo.origin) {
+                        st.selectedSitePermissionOrigin
+                    } else {
+                        st.selectedSitePermissionOrigin
+                    }
+                )
+            }
+            viewModelScope.launch {
+                repository.deleteSitePermissionByOrigin(originInfo.origin)
+                val updatedHost = _uiState.value.siteSettingsMap[hostKey]
+                if (updatedHost != null) {
+                    repository.upsertSiteSetting(updatedHost)
+                }
+            }
+        }
+        val latest = _uiState.value
+        webViewPool.enforceOriginPermissionUpdate(
+            origin = originInfo.origin,
+            tabs = latest.tabs,
+            settings = latest.settings,
+            clearGeolocationGrant = true,
+            clearWebStorage = false,
+            reloadMatchingTabs = true
+        )
+        val strings = appStringsFor(latest.settings.language)
+        showToast(strings.sitePermissionsResetDone)
+    }
+
+    fun clearSitePermissionData(originUrl: String) {
+        val originInfo = SitePermissionOriginValidator.canonicalize(originUrl) ?: return
+        _uiState.update { st ->
+            st.copy(
+                sitePermissionsMap = st.sitePermissionsMap - originInfo.origin,
+                selectedSitePermissionOrigin = if (st.selectedSitePermissionOrigin == originInfo.origin) null else st.selectedSitePermissionOrigin
+            )
+        }
+        viewModelScope.launch {
+            repository.deleteSitePermissionByOrigin(originInfo.origin)
+        }
+        runCatching {
+            GeolocationPermissions.getInstance().clear(originInfo.origin)
+            WebStorage.getInstance().deleteOrigin(originInfo.origin)
+        }
+        val latest = _uiState.value
+        webViewPool.enforceOriginPermissionUpdate(
+            origin = originInfo.origin,
+            tabs = latest.tabs,
+            settings = latest.settings,
+            clearGeolocationGrant = true,
+            clearWebStorage = true,
+            reloadMatchingTabs = true
+        )
+        val strings = appStringsFor(latest.settings.language)
+        showToast(strings.siteDataDeletedDone)
+    }
+
+    fun deleteSitePermissionsByHost(host: String) {
+        val normalizedHost = UrlSanitizer.normalizeHost(host)
+        if (normalizedHost.isBlank()) return
+        val matchingOrigins = _uiState.value.sitePermissionsMap.values
+            .filter { UrlSanitizer.normalizeHost(it.host) == normalizedHost }
+            .map { it.origin }
+        _uiState.update { st ->
+            val filtered = st.sitePermissionsMap.filterValues { UrlSanitizer.normalizeHost(it.host) != normalizedHost }
+            val clearedSelection = if (st.selectedSitePermissionOrigin in matchingOrigins) null else st.selectedSitePermissionOrigin
+            st.copy(sitePermissionsMap = filtered, selectedSitePermissionOrigin = clearedSelection)
+        }
+        viewModelScope.launch {
+            repository.deleteSitePermissionByHost(normalizedHost)
+        }
+        matchingOrigins.forEach { origin ->
+            runCatching {
+                GeolocationPermissions.getInstance().clear(origin)
+                WebStorage.getInstance().deleteOrigin(origin)
+            }
+        }
+        val latest = _uiState.value
+        matchingOrigins.forEach { origin ->
+            webViewPool.enforceOriginPermissionUpdate(
+                origin = origin,
+                tabs = latest.tabs,
+                settings = latest.settings,
+                clearGeolocationGrant = true,
+                clearWebStorage = true,
+                reloadMatchingTabs = true
+            )
+        }
+        val strings = appStringsFor(latest.settings.language)
+        showToast(strings.siteDataDeletedDone)
+    }
+
+    fun clearAllSitePermissions() {
+        _uiState.update { st ->
+            st.copy(
+                sitePermissionsMap = emptyMap(),
+                privateSessionPermissions = emptyMap(),
+                selectedSitePermissionOrigin = null
+            )
+        }
+        viewModelScope.launch { repository.clearAllSitePermissions() }
+        runCatching { GeolocationPermissions.getInstance().clearAll() }
+        val latest = _uiState.value
+        webViewPool.enforceOriginPermissionUpdate(
+            origin = "",
+            tabs = latest.tabs,
+            settings = latest.settings,
+            clearGeolocationGrant = true,
+            clearWebStorage = false,
+            reloadMatchingTabs = false
+        )
+        val strings = appStringsFor(latest.settings.language)
+        showToast(strings.sitePermissionsResetDone)
+    }
+
+    fun updateDefaultPermission(category: SitePermissionCategory, state: PermissionState) {
+        if (category.capabilitySupport == WebViewCapabilitySupport.UNSUPPORTED) return
+        val coerced = category.coerceSupportedState(state)
+        updateSettings { s ->
+            when (category) {
+                SitePermissionCategory.CAMERA -> s.copy(defaultPermCamera = coerced)
+                SitePermissionCategory.MICROPHONE -> s.copy(defaultPermMicrophone = coerced)
+                SitePermissionCategory.LOCATION -> s.copy(defaultPermLocation = coerced)
+                SitePermissionCategory.NOTIFICATIONS -> s.copy(defaultPermNotifications = coerced)
+                SitePermissionCategory.CLIPBOARD -> s.copy(defaultPermClipboard = coerced)
+                SitePermissionCategory.POPUPS -> s.copy(blockPopups = coerced != PermissionState.ALLOW)
+                SitePermissionCategory.AUTO_DOWNLOAD -> s.copy(
+                    defaultPermAutoDownload = coerced,
+                    askWhereToDownload = coerced != PermissionState.ALLOW
+                )
+                SitePermissionCategory.AUTOPLAY -> s.copy(defaultPermAutoplay = coerced)
+                SitePermissionCategory.JAVASCRIPT -> s.copy(javascriptEnabled = coerced != PermissionState.BLOCK)
+                SitePermissionCategory.COOKIES -> s.copy(
+                    defaultPermCookies = coerced,
+                    blockThirdPartyCookies = coerced == PermissionState.BLOCK
+                )
+                SitePermissionCategory.SITE_STORAGE -> s.copy(defaultPermSiteStorage = coerced)
+                SitePermissionCategory.FILE_ACCESS -> s.copy(defaultPermFileAccess = coerced)
+            }
+        }
+    }
+
+    fun respondToWebPermissionPrompt(allow: Boolean, persistChoice: Boolean) {
+        val prompt = _uiState.value.pendingWebPermissionPrompt ?: return
+        _uiState.update { it.copy(pendingWebPermissionPrompt = null) }
+
+        if (!allow) {
+            if (persistChoice) {
+                prompt.categories.forEach { cat ->
+                    setSitePermissionState(
+                        originUrl = prompt.origin,
+                        category = cat,
+                        newState = PermissionState.BLOCK,
+                        isPrivateTab = prompt.isPrivate,
+                        tabId = prompt.tabId
+                    )
+                }
+            }
+            webViewPool.resolvePendingPermission(prompt.requestId, granted = false)
+            return
+        }
+
+        val stillMissing = prompt.missingAndroidPermissions.filter { perm ->
+            if (perm == Manifest.permission.ACCESS_FINE_LOCATION || perm == Manifest.permission.ACCESS_COARSE_LOCATION) {
+                ContextCompat.checkSelfPermission(app, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED &&
+                    ContextCompat.checkSelfPermission(app, Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED
+            } else {
+                ContextCompat.checkSelfPermission(app, perm) != PackageManager.PERMISSION_GRANTED
+            }
+        }
+
+        if (stillMissing.isNotEmpty()) {
+            _uiState.update {
+                it.copy(
+                    pendingAndroidPermissionGrant = PendingAndroidPermissionGrant(
+                        requestId = prompt.requestId,
+                        tabId = prompt.tabId,
+                        origin = prompt.origin,
+                        categories = prompt.categories,
+                        persistSiteAllow = persistChoice,
+                        requiredAndroidPermissions = stillMissing
+                    )
+                )
+            }
+            return
+        }
+
+        if (persistChoice) {
+            prompt.categories.forEach { cat ->
+                setSitePermissionState(
+                    originUrl = prompt.origin,
+                    category = cat,
+                    newState = PermissionState.ALLOW,
+                    isPrivateTab = prompt.isPrivate,
+                    tabId = prompt.tabId
+                )
+            }
+        }
+        webViewPool.resolvePendingPermission(prompt.requestId, granted = true)
+    }
+
+    fun onAndroidPermissionsResultForPrompt(grantedMap: Map<String, Boolean>) {
+        val pending = _uiState.value.pendingAndroidPermissionGrant ?: return
+        _uiState.update { it.copy(pendingAndroidPermissionGrant = null) }
+
+        val needsLocation = pending.requiredAndroidPermissions.any {
+            it == Manifest.permission.ACCESS_FINE_LOCATION || it == Manifest.permission.ACCESS_COARSE_LOCATION
+        }
+        val locationOk = !needsLocation ||
+            grantedMap[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            grantedMap[Manifest.permission.ACCESS_COARSE_LOCATION] == true ||
+            ContextCompat.checkSelfPermission(app, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+            ContextCompat.checkSelfPermission(app, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+
+        val otherOk = pending.requiredAndroidPermissions
+            .filterNot { it == Manifest.permission.ACCESS_FINE_LOCATION || it == Manifest.permission.ACCESS_COARSE_LOCATION }
+            .all { perm ->
+                grantedMap[perm] == true || ContextCompat.checkSelfPermission(app, perm) == PackageManager.PERMISSION_GRANTED
+            }
+
+        val allGranted = locationOk && otherOk
+        val tabIsPrivate = _uiState.value.tabs.firstOrNull { it.id == pending.tabId }?.isPrivate ?: false
+
+        if (allGranted && pending.persistSiteAllow) {
+            pending.categories.forEach { cat ->
+                setSitePermissionState(
+                    originUrl = pending.origin,
+                    category = cat,
+                    newState = PermissionState.ALLOW,
+                    isPrivateTab = tabIsPrivate,
+                    tabId = pending.tabId
+                )
+            }
+        } else if (!allGranted) {
+            val strings = appStringsFor(_uiState.value.settings.language)
+            showToast(strings.permissionOsDeniedNotice)
+        }
+        webViewPool.resolvePendingPermission(pending.requestId, granted = allGranted)
     }
 
     fun addCustomRule(rule: String) {
@@ -2292,13 +2743,19 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             repository.clearHistory()
             popupParents.clear()
-            _uiState.update { it.copy(closedTabStack = emptyList()) }
+            _uiState.update {
+                it.copy(
+                    closedTabStack = emptyList(),
+                    privateSessionPermissions = emptyMap()
+                )
+            }
             TabStateStore.clearAll(app)
             webViewPool.clearWebViewCaches()
             MemorySaverManager.clearAppCache(app)
             VisualCache.clearAllCaches(app)
             dohResolver.clearCache()
             runCatching {
+                GeolocationPermissions.getInstance().clearAll()
                 WebStorage.getInstance().deleteAllData()
                 CookieManager.getInstance().removeAllCookies(null)
                 CookieManager.getInstance().flush()
@@ -2943,7 +3400,26 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 showToast("Warning: unencrypted or risky file (${risk.reason})")
             }
         }
-        if (_uiState.value.settings.askWhereToDownload) {
+        val activeTab = _uiState.value.activeTab
+        val pageOriginUrl = referer?.takeIf { UrlSanitizer.isSafeWebUrl(it) }
+            ?: activeTab.url.takeIf { UrlSanitizer.isSafeWebUrl(it) }
+            ?: url
+        val autoDownloadState = onSitePermissionState(
+            tabId = activeTab.id,
+            originUrl = pageOriginUrl,
+            category = SitePermissionCategory.AUTO_DOWNLOAD
+        )
+        if (autoDownloadState == PermissionState.BLOCK) {
+            val strings = appStringsFor(_uiState.value.settings.language)
+            showToast(strings.permissionAutoDownloadBlocked)
+            return
+        }
+        val shouldPromptLocation = when (autoDownloadState) {
+            PermissionState.ALLOW -> false
+            PermissionState.ASK -> true
+            else -> _uiState.value.settings.askWhereToDownload
+        }
+        if (shouldPromptLocation) {
             _uiState.update {
                 it.copy(
                     pendingDownload = PendingDownloadPrompt(
@@ -2992,6 +3468,101 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     override fun onSiteSettingsLookup(host: String): SiteSettingEntity? =
         _uiState.value.siteSettingsMap[UrlSanitizer.normalizeHost(host)]
+
+    override fun onSitePermissionState(
+        tabId: Long,
+        originUrl: String,
+        category: SitePermissionCategory
+    ): PermissionState {
+        val st = _uiState.value
+        val originInfo = SitePermissionOriginValidator.canonicalize(originUrl)
+        val isPrivate = st.tabs.firstOrNull { it.id == tabId }?.isPrivate ?: false
+        val snapshot = if (originInfo != null) {
+            if (isPrivate) {
+                st.privateSessionPermissions[tabId]?.get(originInfo.origin)
+                    ?: st.sitePermissionsMap[originInfo.origin]
+            } else {
+                st.sitePermissionsMap[originInfo.origin]
+            }
+        } else {
+            null
+        }
+        val legacy = originInfo?.host?.let { st.siteSettingsMap[UrlSanitizer.normalizeHost(it)] }
+        return SitePermissionPolicyEngine.effectiveStateFor(
+            originInfo = originInfo,
+            category = category,
+            snapshot = snapshot,
+            settings = st.settings,
+            legacySiteSetting = legacy,
+            isPrivate = isPrivate
+        )
+    }
+
+    override fun onEvaluateSitePermission(
+        tabId: Long,
+        originUrl: String,
+        permissionCode: String,
+        androidRuntimeGranted: Boolean
+    ): SitePermissionPolicyOutcome {
+        val st = _uiState.value
+        val originInfo = SitePermissionOriginValidator.canonicalize(originUrl)
+        val isPrivate = st.tabs.firstOrNull { it.id == tabId }?.isPrivate ?: false
+        val category = SitePermissionCategory.fromCode(permissionCode)
+        val snapshot = if (originInfo != null) {
+            if (isPrivate) {
+                st.privateSessionPermissions[tabId]?.get(originInfo.origin)
+                    ?: st.sitePermissionsMap[originInfo.origin]
+            } else {
+                st.sitePermissionsMap[originInfo.origin]
+            }
+        } else {
+            null
+        }
+        val legacy = originInfo?.host?.let { st.siteSettingsMap[UrlSanitizer.normalizeHost(it)] }
+        val explicit = when {
+            category != null && snapshot?.stateFor(category) != null -> snapshot.stateFor(category)
+            category == SitePermissionCategory.JAVASCRIPT && legacy != null ->
+                if (legacy.javascriptAllowed) PermissionState.ALLOW else PermissionState.BLOCK
+            else -> null
+        }
+        val defaultState = category?.let { SitePermissionPolicyEngine.defaultStateFor(it, st.settings) }
+            ?: PermissionState.BLOCK
+        return SitePermissionPolicyEngine.evaluate(
+            originUrl = originUrl,
+            permissionCode = permissionCode,
+            siteState = explicit,
+            defaultState = defaultState,
+            isPrivate = isPrivate,
+            androidRuntimeGranted = androidRuntimeGranted
+        )
+    }
+
+    override fun onRequestWebPermissionPrompt(prompt: PendingWebPermissionPrompt) {
+        _uiState.update { it.copy(pendingWebPermissionPrompt = prompt) }
+    }
+
+    override fun onDismissWebPermissionPrompt(requestId: Long) {
+        _uiState.update { st ->
+            st.copy(
+                pendingWebPermissionPrompt = st.pendingWebPermissionPrompt?.takeUnless { it.requestId == requestId },
+                pendingAndroidPermissionGrant = st.pendingAndroidPermissionGrant?.takeUnless { it.requestId == requestId }
+            )
+        }
+    }
+
+    override fun onPermissionDeniedNotice(
+        tabId: Long,
+        originUrl: String,
+        categories: List<SitePermissionCategory>,
+        reason: String
+    ) {
+        val strings = appStringsFor(_uiState.value.settings.language)
+        if (reason == "insecure_http_origin" || reason == "untrusted_punycode_origin") {
+            showToast(strings.permissionInsecureOriginBlocked)
+        } else if (categories.isNotEmpty()) {
+            showToast(strings.permissionBlockedNotice)
+        }
+    }
 
     override fun getCurrentSettings(): BrowserSettings = _uiState.value.settings
 

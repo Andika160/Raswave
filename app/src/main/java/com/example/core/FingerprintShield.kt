@@ -96,6 +96,188 @@ object FingerprintShield {
         })();
     """.trimIndent()
 
+    fun buildClipboardGuardScript(): String = """
+        (function() {
+            try {
+                if (window.__rwClipboardGuardApplied) return;
+                window.__rwClipboardGuardApplied = true;
+                var deny = function() {
+                    return Promise.reject(new DOMException('Clipboard access blocked by Raswave Site Settings', 'NotAllowedError'));
+                };
+                if (navigator.clipboard) {
+                    try {
+                        Object.defineProperty(navigator, 'clipboard', {
+                            configurable: true,
+                            get: function() {
+                                return {
+                                    read: deny,
+                                    readText: deny,
+                                    write: deny,
+                                    writeText: deny,
+                                    addEventListener: function() {},
+                                    removeEventListener: function() {},
+                                    dispatchEvent: function() { return false; }
+                                };
+                            }
+                        });
+                    } catch(e) {
+                        try {
+                            navigator.clipboard.read = deny;
+                            navigator.clipboard.readText = deny;
+                            navigator.clipboard.write = deny;
+                            navigator.clipboard.writeText = deny;
+                        } catch(_) {}
+                    }
+                }
+            } catch(e) {}
+        })();
+    """.trimIndent()
+
+    fun buildNotificationBridgeScript(initialPermission: String): String {
+        val safePerm = when (initialPermission) {
+            "granted", "denied" -> initialPermission
+            else -> "default"
+        }
+        return """
+            (function() {
+                try {
+                    window.__rwNotifPermState = '$safePerm';
+                    window.__rwNotifCallbacks = window.__rwNotifCallbacks || {};
+                    window.__rwNotifSeq = window.__rwNotifSeq || 0;
+                    window.__rwSetNotifPermission = function(perm) {
+                        if (perm === 'granted' || perm === 'denied' || perm === 'default') {
+                            window.__rwNotifPermState = perm;
+                        }
+                    };
+                    window.__rwResolveNotifPerm = function(key, perm) {
+                        window.__rwSetNotifPermission(perm);
+                        var cb = window.__rwNotifCallbacks && window.__rwNotifCallbacks[key];
+                        if (cb) {
+                            delete window.__rwNotifCallbacks[key];
+                            cb(window.__rwNotifPermState);
+                        }
+                    };
+                    if (window.__rwNotifBridgeApplied) return;
+                    window.__rwNotifBridgeApplied = true;
+                    var RwNotification = function(title, options) {
+                        if (arguments.length < 1) {
+                            throw new TypeError("Failed to construct 'Notification': 1 argument required.");
+                        }
+                        var opts = (options && typeof options === 'object') ? options : {};
+                        this.title = String(title);
+                        this.body = opts.body !== undefined && opts.body !== null ? String(opts.body) : '';
+                        this.tag = opts.tag !== undefined && opts.tag !== null ? String(opts.tag) : '';
+                        this.icon = opts.icon !== undefined && opts.icon !== null ? String(opts.icon) : '';
+                        this.dir = opts.dir || 'auto';
+                        this.lang = opts.lang || '';
+                        this.silent = !!opts.silent;
+                        this.data = opts.data !== undefined ? opts.data : null;
+                        this.onclick = null;
+                        this.onshow = null;
+                        this.onerror = null;
+                        this.onclose = null;
+                        this._listeners = {};
+                        var self = this;
+                        var emit = function(name) {
+                            var ev = { type: name, target: self, currentTarget: self };
+                            var prop = self['on' + name];
+                            if (typeof prop === 'function') {
+                                try { prop.call(self, ev); } catch(_) {}
+                            }
+                            var list = self._listeners[name];
+                            if (Array.isArray(list)) {
+                                list.slice().forEach(function(fn) {
+                                    try { fn.call(self, ev); } catch(_) {}
+                                });
+                            }
+                        };
+                        var delivered = false;
+                        if (window.__rwNotifPermState === 'granted' &&
+                            window.__rwNotifBridge &&
+                            typeof window.__rwNotifBridge.showNotification === 'function') {
+                            try {
+                                delivered = !!window.__rwNotifBridge.showNotification(self.title, self.body, self.tag);
+                            } catch(_) {
+                                delivered = false;
+                            }
+                        }
+                        setTimeout(function() {
+                            emit(delivered ? 'show' : 'error');
+                        }, 0);
+                    };
+                    RwNotification.prototype.close = function() {
+                        try {
+                            if (window.__rwNotifBridge && typeof window.__rwNotifBridge.closeNotification === 'function') {
+                                window.__rwNotifBridge.closeNotification(this.tag || '');
+                            }
+                        } catch(_) {}
+                        if (typeof this.onclose === 'function') {
+                            try { this.onclose.call(this, { type: 'close', target: this }); } catch(_) {}
+                        }
+                    };
+                    RwNotification.prototype.addEventListener = function(type, fn) {
+                        if (typeof fn !== 'function') return;
+                        this._listeners[type] = this._listeners[type] || [];
+                        if (this._listeners[type].indexOf(fn) === -1) this._listeners[type].push(fn);
+                    };
+                    RwNotification.prototype.removeEventListener = function(type, fn) {
+                        var list = this._listeners[type];
+                        if (!Array.isArray(list)) return;
+                        this._listeners[type] = list.filter(function(item) { return item !== fn; });
+                    };
+                    RwNotification.prototype.dispatchEvent = function(ev) {
+                        if (!ev || !ev.type) return false;
+                        var list = this._listeners[ev.type] || [];
+                        var self = this;
+                        list.slice().forEach(function(fn) { try { fn.call(self, ev); } catch(_) {} });
+                        return true;
+                    };
+                    Object.defineProperty(RwNotification, 'permission', {
+                        configurable: true,
+                        enumerable: true,
+                        get: function() { return window.__rwNotifPermState || 'default'; }
+                    });
+                    Object.defineProperty(RwNotification, 'maxActions', {
+                        configurable: true,
+                        get: function() { return 0; }
+                    });
+                    RwNotification.requestPermission = function(legacyCallback) {
+                        return new Promise(function(resolve) {
+                            var finish = function(result) {
+                                window.__rwSetNotifPermission(result);
+                                if (typeof legacyCallback === 'function') {
+                                    try { legacyCallback(result); } catch(_) {}
+                                }
+                                resolve(result);
+                            };
+                            if (window.__rwNotifBridge && typeof window.__rwNotifBridge.requestPermission === 'function') {
+                                var key = 'rw_' + (++window.__rwNotifSeq);
+                                window.__rwNotifCallbacks[key] = finish;
+                                try {
+                                    window.__rwNotifBridge.requestPermission(key);
+                                } catch(_) {
+                                    delete window.__rwNotifCallbacks[key];
+                                    finish('denied');
+                                }
+                            } else {
+                                finish(window.__rwNotifPermState || 'default');
+                            }
+                        });
+                    };
+                    try {
+                        Object.defineProperty(window, 'Notification', {
+                            configurable: true,
+                            writable: true,
+                            value: RwNotification
+                        });
+                    } catch(_) {
+                        window.Notification = RwNotification;
+                    }
+                } catch(e) {}
+            })();
+        """.trimIndent()
+    }
+
     private data class ReaderPalette(
         val bg: String,
         val fg: String,

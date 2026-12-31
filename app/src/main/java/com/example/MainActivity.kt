@@ -82,8 +82,10 @@ import com.example.ui.screens.MemorySaverScreen
 import com.example.ui.screens.PrivacyDashboardScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.ShieldsBottomSheet
+import com.example.ui.screens.SiteSettingsScreen
 import com.example.ui.screens.TabManagerScreen
 import com.example.ui.screens.WebContextMenuBottomSheet
+import com.example.ui.screens.WebPermissionPromptOverlay
 import com.example.ui.theme.LocalAppStrings
 import com.example.ui.theme.RustLightTheme
 import com.example.ui.theme.appStringsFor
@@ -334,6 +336,21 @@ class MainActivity : ComponentActivity() {
                         }
                     } else {
                         launchFileChooserIntent(req, includeCamera = false, fileChooserLauncher, chooserTitle)
+                    }
+                }
+
+                val siteAndroidPermissionLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.RequestMultiplePermissions()
+                ) { grantedMap ->
+                    viewModel.onAndroidPermissionsResultForPrompt(grantedMap)
+                }
+
+                LaunchedEffect(state.pendingAndroidPermissionGrant) {
+                    val grant = state.pendingAndroidPermissionGrant ?: return@LaunchedEffect
+                    runCatching {
+                        siteAndroidPermissionLauncher.launch(grant.requiredAndroidPermissions.toTypedArray())
+                    }.onFailure {
+                        viewModel.onAndroidPermissionsResultForPrompt(emptyMap())
                     }
                 }
 
@@ -589,9 +606,21 @@ class MainActivity : ComponentActivity() {
                                     onOpenAbout = { viewModel.navigateTo(ScreenRoute.ABOUT) },
                                     onClearAppCache = viewModel::clearAppCacheOnly,
                                     onClearAllData = viewModel::clearBrowsingData,
-                                    onRestartOnboarding = viewModel::restartOnboarding
+                                    onRestartOnboarding = viewModel::restartOnboarding,
+                                    onOpenSiteSettings = { viewModel.openSiteSettings(null) }
                                 )
                             }
+
+                            ScreenRoute.SITE_SETTINGS -> SiteSettingsScreen(
+                                state = state,
+                                onBack = { viewModel.navigateTo(ScreenRoute.SETTINGS) },
+                                onSelectOrigin = viewModel::selectSitePermissionOrigin,
+                                onSetSitePermission = viewModel::setSitePermissionState,
+                                onUpdateDefaultPermission = viewModel::updateDefaultPermission,
+                                onResetOriginPermissions = viewModel::resetSitePermissions,
+                                onDeleteOriginData = viewModel::clearSitePermissionData,
+                                onClearAllPermissions = viewModel::clearAllSitePermissions
+                            )
 
                             ScreenRoute.EXTENSIONS -> ExtensionsScreen(
                                 state = state,
@@ -668,7 +697,16 @@ class MainActivity : ComponentActivity() {
                         onToggleSiteShields = viewModel::toggleSiteShields,
                         onToggleSiteJs = viewModel::toggleSiteJavascript,
                         onSelectLevel = viewModel::applyProtectionLevel,
-                        onOpenPrivacyDashboard = { viewModel.navigateTo(ScreenRoute.PRIVACY) }
+                        onOpenPrivacyDashboard = { viewModel.navigateTo(ScreenRoute.PRIVACY) },
+                        onSetSitePermission = viewModel::setSitePermissionState,
+                        onOpenAllSiteSettings = { origin -> viewModel.openSiteSettings(origin) }
+                    )
+                }
+
+                state.pendingWebPermissionPrompt?.let { prompt ->
+                    WebPermissionPromptOverlay(
+                        prompt = prompt,
+                        onRespond = viewModel::respondToWebPermissionPrompt
                     )
                 }
 

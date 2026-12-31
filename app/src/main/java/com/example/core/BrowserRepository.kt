@@ -32,6 +32,7 @@ class BrowserRepository(
     val customRules: Flow<List<CustomFilterRuleEntity>> = db.filterDao().observeCustomRules()
     val subscriptions: Flow<List<FilterSubscriptionEntity>> = db.filterDao().observeSubscriptions()
     val siteSettings: Flow<List<SiteSettingEntity>> = db.siteSettingDao().observeAll()
+    val sitePermissions: Flow<List<SitePermissionEntity>> = db.sitePermissionDao().observeAll()
 
     val downloadDao: DownloadDao get() = db.downloadDao()
 
@@ -196,6 +197,18 @@ class BrowserRepository(
 
     suspend fun deleteSiteSetting(host: String) = db.siteSettingDao().delete(host)
 
+    suspend fun upsertSitePermission(permission: SitePermissionEntity) =
+        db.sitePermissionDao().upsert(permission)
+
+    suspend fun deleteSitePermissionByOrigin(origin: String) =
+        db.sitePermissionDao().deleteByOrigin(origin)
+
+    suspend fun deleteSitePermissionByHost(host: String) =
+        db.sitePermissionDao().deleteByHost(host)
+
+    suspend fun clearAllSitePermissions() =
+        db.sitePermissionDao().clearAll()
+
     suspend fun saveTabs(tabs: List<TabItem>, activeTabId: Long) = withContext(Dispatchers.IO) {
         val normalTabs = tabs.filter { !it.isPrivate }
         val entities = normalTabs.map {
@@ -315,7 +328,37 @@ class BrowserRepository(
             readerTheme = runCatching { ReaderTheme.valueOf(map["readerTheme"] ?: "DARK") }.getOrDefault(ReaderTheme.DARK),
             readerFontSizeSp = map["readerFontSizeSp"]?.toIntOrNull()?.coerceIn(14, 28) ?: 18,
             autoDeepFreezeEnabled = map["autoDeepFreezeEnabled"]?.toBooleanStrictOrNull() ?: true,
-            autoDeepFreezeDelaySecs = map["autoDeepFreezeDelaySecs"]?.toLongOrNull()?.coerceIn(30L, 60L) ?: 45L
+            autoDeepFreezeDelaySecs = map["autoDeepFreezeDelaySecs"]?.toLongOrNull()?.coerceIn(30L, 60L) ?: 45L,
+            defaultPermCamera = SitePermissionCategory.CAMERA.coerceSupportedState(
+                PermissionState.fromCode(map["defaultPermCamera"]) ?: PermissionState.ASK
+            ),
+            defaultPermMicrophone = SitePermissionCategory.MICROPHONE.coerceSupportedState(
+                PermissionState.fromCode(map["defaultPermMicrophone"]) ?: PermissionState.ASK
+            ),
+            defaultPermLocation = SitePermissionCategory.LOCATION.coerceSupportedState(
+                PermissionState.fromCode(map["defaultPermLocation"]) ?: PermissionState.ASK
+            ),
+            defaultPermNotifications = SitePermissionCategory.NOTIFICATIONS.coerceSupportedState(
+                PermissionState.fromCode(map["defaultPermNotifications"]) ?: PermissionState.ASK
+            ),
+            defaultPermClipboard = SitePermissionCategory.CLIPBOARD.coerceSupportedState(
+                PermissionState.fromCode(map["defaultPermClipboard"]) ?: PermissionState.ASK
+            ),
+            defaultPermAutoDownload = SitePermissionCategory.AUTO_DOWNLOAD.coerceSupportedState(
+                PermissionState.fromCode(map["defaultPermAutoDownload"]) ?: PermissionState.ASK
+            ),
+            defaultPermAutoplay = SitePermissionCategory.AUTOPLAY.coerceSupportedState(
+                PermissionState.fromCode(map["defaultPermAutoplay"]) ?: PermissionState.BLOCK
+            ),
+            defaultPermCookies = SitePermissionCategory.COOKIES.coerceSupportedState(
+                PermissionState.fromCode(map["defaultPermCookies"]) ?: PermissionState.ALLOW
+            ),
+            defaultPermSiteStorage = SitePermissionCategory.SITE_STORAGE.coerceSupportedState(
+                PermissionState.fromCode(map["defaultPermSiteStorage"]) ?: PermissionState.ALLOW
+            ),
+            defaultPermFileAccess = SitePermissionCategory.FILE_ACCESS.coerceSupportedState(
+                PermissionState.fromCode(map["defaultPermFileAccess"]) ?: PermissionState.ASK
+            )
         )
     }
 
@@ -379,7 +422,17 @@ class BrowserRepository(
             "readerTheme" to s.readerTheme.name,
             "readerFontSizeSp" to s.readerFontSizeSp.coerceIn(14, 28).toString(),
             "autoDeepFreezeEnabled" to s.autoDeepFreezeEnabled.toString(),
-            "autoDeepFreezeDelaySecs" to s.autoDeepFreezeDelaySecs.coerceIn(30L, 60L).toString()
+            "autoDeepFreezeDelaySecs" to s.autoDeepFreezeDelaySecs.coerceIn(30L, 60L).toString(),
+            "defaultPermCamera" to s.defaultPermCamera.code,
+            "defaultPermMicrophone" to s.defaultPermMicrophone.code,
+            "defaultPermLocation" to s.defaultPermLocation.code,
+            "defaultPermNotifications" to s.defaultPermNotifications.code,
+            "defaultPermClipboard" to s.defaultPermClipboard.code,
+            "defaultPermAutoDownload" to s.defaultPermAutoDownload.code,
+            "defaultPermAutoplay" to s.defaultPermAutoplay.code,
+            "defaultPermCookies" to s.defaultPermCookies.code,
+            "defaultPermSiteStorage" to s.defaultPermSiteStorage.code,
+            "defaultPermFileAccess" to s.defaultPermFileAccess.code
         ).map { KvSettingEntity(it.first, it.second) }
         db.kvSettingDao().putAll(pairs)
     }

@@ -26,7 +26,8 @@ class RustLightApp : Application() {
         ).addMigrations(
             BrowserDatabase.MIGRATION_1_2,
             BrowserDatabase.MIGRATION_2_3,
-            BrowserDatabase.MIGRATION_3_4
+            BrowserDatabase.MIGRATION_3_4,
+            BrowserDatabase.MIGRATION_4_5
         )
             .build()
         repository = BrowserRepository(applicationContext, database)

@@ -1006,6 +1006,64 @@ pub extern "system" fn Java_com_example_core_NativeBridge_nativeEvaluateSitePerm
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeCanonicalizeOrigin(
+    mut env: JNIEnv,
+    _class: JClass,
+    raw_url: JString,
+) -> jstring {
+    let raw = jstring_to_string(&mut env, &raw_url);
+    match canonicalize_origin(&raw) {
+        Some(c) => {
+            let port_num = c.port.map(|p| p as i32).unwrap_or(-1);
+            let payload = format!(
+                "{}|{}|{}|{}|{}|{}|{}",
+                c.origin,
+                c.scheme,
+                c.host,
+                port_num,
+                if c.is_https { 1 } else { 0 },
+                if c.is_secure_context { 1 } else { 0 },
+                if c.is_suspicious_punycode { 1 } else { 0 }
+            );
+            string_to_jstring(&env, payload)
+        }
+        None => string_to_jstring(&env, ""),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeEvaluateSitePermissionPolicy(
+    mut env: JNIEnv,
+    _class: JClass,
+    origin_url: JString,
+    permission_code: JString,
+    site_state_code: JString,
+    default_state_code: JString,
+    is_private: jboolean,
+    android_runtime_granted: jboolean,
+) -> jstring {
+    let origin = jstring_to_string(&mut env, &origin_url);
+    let perm = jstring_to_string(&mut env, &permission_code);
+    let site_state = jstring_to_string(&mut env, &site_state_code);
+    let default_state = jstring_to_string(&mut env, &default_state_code);
+    let result = evaluate_site_permission_policy(
+        &origin,
+        &perm,
+        &site_state,
+        &default_state,
+        is_private != JNI_FALSE,
+        android_runtime_granted != JNI_FALSE,
+    );
+    let payload = format!(
+        "{}|{}|{}",
+        result.action.code(),
+        result.canonical_origin,
+        result.reason
+    );
+    string_to_jstring(&env, payload)
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_example_core_NativeBridge_nativeRecordSecurityEvent(
     mut env: JNIEnv,
     _class: JClass,

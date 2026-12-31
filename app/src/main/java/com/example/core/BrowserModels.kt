@@ -91,6 +91,7 @@ enum class ScreenRoute {
     MEMORY,
     EXTENSIONS,
     SETTINGS,
+    SITE_SETTINGS,
     ABOUT,
     ONBOARDING
 }
@@ -204,7 +205,17 @@ data class BrowserSettings(
     val readerTheme: ReaderTheme = ReaderTheme.DARK,
     val readerFontSizeSp: Int = 18,
     val autoDeepFreezeEnabled: Boolean = true,
-    val autoDeepFreezeDelaySecs: Long = 45L
+    val autoDeepFreezeDelaySecs: Long = 45L,
+    val defaultPermCamera: PermissionState = PermissionState.ASK,
+    val defaultPermMicrophone: PermissionState = PermissionState.ASK,
+    val defaultPermLocation: PermissionState = PermissionState.ASK,
+    val defaultPermNotifications: PermissionState = PermissionState.ASK,
+    val defaultPermClipboard: PermissionState = PermissionState.ASK,
+    val defaultPermAutoDownload: PermissionState = PermissionState.ASK,
+    val defaultPermAutoplay: PermissionState = PermissionState.BLOCK,
+    val defaultPermCookies: PermissionState = PermissionState.ALLOW,
+    val defaultPermSiteStorage: PermissionState = PermissionState.ALLOW,
+    val defaultPermFileAccess: PermissionState = PermissionState.ASK
 )
 
 data class DownloadStorageOption(

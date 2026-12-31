@@ -130,8 +130,8 @@ class PopupNavigationTest {
     }
 
     @Test
-    fun `version metadata is bumped to 1_25_6`() {
-        assertEquals("1.25.6", BuildConfig.VERSION_NAME)
-        assertEquals(1_025_006, BuildConfig.VERSION_CODE)
+    fun `version metadata is bumped to 1_25_8`() {
+        assertEquals("1.25.8", BuildConfig.VERSION_NAME)
+        assertEquals(1_025_008, BuildConfig.VERSION_CODE)
     }
 }

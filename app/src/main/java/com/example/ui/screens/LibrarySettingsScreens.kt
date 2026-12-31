@@ -717,7 +717,8 @@ fun SettingsScreen(
     onOpenAbout: () -> Unit,
     onClearAppCache: () -> Unit,
     onClearAllData: () -> Unit,
-    onRestartOnboarding: () -> Unit = {}
+    onRestartOnboarding: () -> Unit = {},
+    onOpenSiteSettings: () -> Unit = {}
 ) {
     val strings = LocalAppStrings.current
     var category by remember { mutableStateOf(SettingsCategory.ROOT) }
@@ -804,6 +805,16 @@ fun SettingsScreen(
                         item {
                             InsetGroupedSection(header = strings.settingsPrivacyProtectionHeader) {
                                 GroupedNavRow(strings.settingsPrivacy, icon = Icons.Default.VisibilityOff, iconTint = ShieldGreenDark, onClick = { category = SettingsCategory.PRIVACY })
+                                GroupedSeparator(startPadding = 58.dp)
+                                GroupedNavRow(
+                                    title = strings.siteSettingsTitle,
+                                    subtitle = strings.siteSettingsSubtitle,
+                                    icon = Icons.Default.Tune,
+                                    iconTint = MaterialTheme.colorScheme.primary,
+                                    valueText = if (state.sitePermissionsMap.isNotEmpty()) "${state.sitePermissionsMap.size}" else "",
+                                    onClick = onOpenSiteSettings,
+                                    testTag = "settings_site_settings_row"
+                                )
                                 GroupedSeparator(startPadding = 58.dp)
                                 GroupedNavRow(strings.settingsSecurity, icon = Icons.Default.Lock, iconTint = ShieldGreenDark, onClick = { category = SettingsCategory.SECURITY })
                                 GroupedSeparator(startPadding = 58.dp)

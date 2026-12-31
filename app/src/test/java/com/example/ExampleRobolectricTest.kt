@@ -213,7 +213,8 @@ class ExampleRobolectricTest {
         ).addMigrations(
             com.example.core.BrowserDatabase.MIGRATION_1_2,
             com.example.core.BrowserDatabase.MIGRATION_2_3,
-            com.example.core.BrowserDatabase.MIGRATION_3_4
+            com.example.core.BrowserDatabase.MIGRATION_3_4,
+            com.example.core.BrowserDatabase.MIGRATION_4_5
         )
             .allowMainThreadQueries()
             .build()
@@ -252,6 +253,8 @@ class ExampleRobolectricTest {
             assert(indexNames("bookmarks").containsAll(setOf("index_bookmarks_url", "index_bookmarks_folder")))
             assert(indexNames("history").containsAll(setOf("index_history_visitedAt", "index_history_url")))
             assert(indexNames("downloads").containsAll(setOf("index_downloads_createdAt", "index_downloads_status")))
+            assertEquals(true, tableExists("site_permissions"))
+            assert(indexNames("site_permissions").contains("index_site_permissions_host"))
         } finally {
             migrated.close()
             context.deleteDatabase(dbName)

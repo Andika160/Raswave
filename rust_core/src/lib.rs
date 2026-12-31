@@ -68,8 +68,9 @@ pub use onboarding::{
 };
 pub use performance::{PerformanceEngine, PerformanceTuning};
 pub use permission_analyzer::{
-    analyze_download_risk, evaluate_site_permission, DownloadRiskReport, PermissionDecision,
-    RiskLevel,
+    analyze_download_risk, canonicalize_origin, evaluate_site_permission,
+    evaluate_site_permission_policy, is_same_origin, CanonicalOrigin, DownloadRiskReport,
+    PermissionAction, PermissionDecision, RiskLevel, SitePermissionPolicyResult,
 };
 pub use redirect_analyzer::{analyze_redirect, RedirectAnalysis, RedirectVerdict};
 pub use security::{build_privacy_headers, classify_url_risk, UrlRisk};

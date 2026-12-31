@@ -68,6 +68,7 @@ import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.OpenInNew
@@ -82,6 +83,7 @@ import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.InsertDriveFile
@@ -106,6 +108,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -135,12 +138,17 @@ import com.example.core.BrowserUiState
 import com.example.core.DownloadStorageOption
 import com.example.core.GithubReleaseInfo
 import com.example.core.PendingDownloadPrompt
+import com.example.core.PermissionState
 import com.example.core.ProtectionLevel
 import com.example.core.ScreenRoute
+import com.example.core.SitePermissionCategory
+import com.example.core.SitePermissionOriginValidator
+import com.example.core.SitePermissionPolicyEngine
 import com.example.core.TabItem
 import com.example.core.UiSurfaceStyle
 import com.example.core.UrlSanitizer
 import com.example.core.VisualCache
+import com.example.core.WebViewCapabilitySupport
 import com.example.ui.components.EmptyStatePanel
 import com.example.ui.components.FaviconBadge
 import com.example.ui.components.FrostedSheenLayer
@@ -155,6 +163,7 @@ import com.example.ui.theme.LocalAppStrings
 import com.example.ui.theme.LocalUiSurfaceStyle
 import com.example.ui.theme.PrivateAccentDark
 import com.example.ui.theme.ShieldGreenDark
+import com.example.ui.theme.ThreatRedDark
 import com.example.ui.theme.WarnAmberDark
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -988,43 +997,228 @@ fun ShieldsBottomSheet(
     onToggleSiteShields: (String) -> Unit,
     onToggleSiteJs: (String) -> Unit,
     onSelectLevel: (ProtectionLevel) -> Unit,
-    onOpenPrivacyDashboard: () -> Unit
+    onOpenPrivacyDashboard: () -> Unit,
+    onSetSitePermission: (originUrl: String, category: SitePermissionCategory, state: PermissionState?, isPrivate: Boolean, tabId: Long) -> Unit = { _, _, _, _, _ -> },
+    onOpenAllSiteSettings: (originUrl: String?) -> Unit = {}
 ) {
+    val strings = LocalAppStrings.current
+    val uiStyle = LocalUiSurfaceStyle.current
+    val frosted = frostedSurfacePalette(uiStyle, MaterialTheme.colorScheme)
     val tab = state.activeTab
     val host = tab.host
+    val originInfo = remember(tab.url) { SitePermissionOriginValidator.canonicalize(tab.url) }
     val siteSetting = state.siteSettingsMap[host]
     val siteShieldsOn = siteSetting?.shieldsEnabled ?: true
-    val siteJsOn = siteSetting?.javascriptAllowed ?: state.settings.javascriptEnabled
+    val snapshot = if (originInfo != null) {
+        if (tab.isPrivate) {
+            state.privateSessionPermissions[tab.id]?.get(originInfo.origin)
+                ?: state.sitePermissionsMap[originInfo.origin]
+        } else {
+            state.sitePermissionsMap[originInfo.origin]
+        }
+    } else {
+        null
+    }
+    val siteJsOn = SitePermissionPolicyEngine.effectiveStateFor(
+        originInfo = originInfo,
+        category = SitePermissionCategory.JAVASCRIPT,
+        snapshot = snapshot,
+        settings = state.settings,
+        legacySiteSetting = siteSetting,
+        isPrivate = tab.isPrivate
+    ) != PermissionState.BLOCK
+
+    var expandedQuickCategory by remember { mutableStateOf<SitePermissionCategory?>(null) }
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        containerColor = MaterialTheme.colorScheme.background
+        sheetState = sheetState,
+        containerColor = if (frosted.isFrosted) {
+            MaterialTheme.colorScheme.background.copy(alpha = 0.90f)
+        } else {
+            MaterialTheme.colorScheme.background
+        }
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
-                .padding(bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+                .padding(bottom = 28.dp)
+                .testTag("quick_site_settings_sheet"),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                FaviconBadge(host = host, label = host.ifBlank { "R" }, size = 40.dp, cornerRadius = 11.dp)
-                Spacer(Modifier.width(12.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = if (host.isBlank()) "Website Settings" else host,
-                        style = MaterialTheme.typography.titleMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = if (tab.isHttps) "Secure HTTPS connection" else if (tab.isHome) "Raswave Start Page" else "Unencrypted HTTP connection",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+            // Header with site favicon, validated origin, and HTTPS status
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = if (frosted.isFrosted) Color.Transparent else frosted.containerColor,
+                border = BorderStroke(frosted.borderWidth, frosted.borderColor)
+            ) {
+                Box(modifier = Modifier.fillMaxWidth()) {
+                    FrostedSheenLayer(frosted, RoundedCornerShape(18.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        FaviconBadge(host = host, label = host.ifBlank { "R" }, size = 42.dp, cornerRadius = 11.dp)
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = if (host.isBlank()) strings.websiteSettings else host,
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (tab.isPrivate) {
+                                    StatusPill(text = strings.privateSegmentLabel, color = PrivateAccentDark)
+                                }
+                            }
+                            if (originInfo != null) {
+                                Text(
+                                    text = originInfo.origin,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (tab.isHttps || tab.isHome) Icons.Default.Lock else Icons.Default.Warning,
+                                    contentDescription = null,
+                                    tint = when {
+                                        tab.isHttps -> ShieldGreenDark
+                                        tab.isHome -> MaterialTheme.colorScheme.primary
+                                        else -> WarnAmberDark
+                                    },
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = when {
+                                        tab.isHttps -> strings.permQuickSecureHttps
+                                        tab.isHome -> strings.permQuickLocalPage
+                                        else -> strings.permQuickInsecureHttp
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = when {
+                                        tab.isHttps -> ShieldGreenDark
+                                        tab.isHome -> MaterialTheme.colorScheme.onSurfaceVariant
+                                        else -> WarnAmberDark
+                                    }
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
+            // Quick Device Permissions (Camera, Mic, Location, Notifications)
+            if (originInfo != null && !tab.isHome) {
+                InsetGroupedSection(header = strings.siteSettingsDevicePermsHeader) {
+                    SitePermissionCategory.quickSettingsCategories.forEachIndexed { idx, cat ->
+                        val effective = SitePermissionPolicyEngine.effectiveStateFor(
+                            originInfo = originInfo,
+                            category = cat,
+                            snapshot = snapshot,
+                            settings = state.settings,
+                            legacySiteSetting = siteSetting,
+                            isPrivate = tab.isPrivate
+                        )
+                        val isSupported = cat.capabilitySupport != WebViewCapabilitySupport.UNSUPPORTED
+                        val isBlockedByHttp = !originInfo.isSecureContext && isSupported
+                        val rowEnabled = isSupported && !isBlockedByHttp
+                        val statusColor = effective.statusColor()
+
+                        Box(modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 52.dp)
+                                    .clickable(enabled = rowEnabled) { expandedQuickCategory = cat }
+                                    .padding(horizontal = 16.dp, vertical = 10.dp)
+                                    .testTag("quick_perm_${cat.code.lowercase()}"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Icon(
+                                    imageVector = cat.localizedIcon(),
+                                    contentDescription = null,
+                                    tint = statusColor,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = cat.localizedTitle(strings),
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = if (rowEnabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    if (!isSupported) {
+                                        Text(
+                                            text = strings.permStatusNotSupported,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                                StatusPill(text = effective.localizedLabel(strings), color = statusColor)
+                                if (rowEnabled) {
+                                    Icon(
+                                        imageVector = Icons.Default.ArrowDropDown,
+                                        contentDescription = cat.localizedTitle(strings),
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+
+                            DropdownMenu(
+                                expanded = expandedQuickCategory == cat,
+                                onDismissRequest = { expandedQuickCategory = null }
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text(strings.siteSettingsUseDefaultLabel) },
+                                    onClick = {
+                                        expandedQuickCategory = null
+                                        onSetSitePermission(originInfo.origin, cat, null, tab.isPrivate, tab.id)
+                                    }
+                                )
+                                cat.allowedStates.forEach { option ->
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = option.localizedLabel(strings),
+                                                color = option.statusColor()
+                                            )
+                                        },
+                                        onClick = {
+                                            expandedQuickCategory = null
+                                            onSetSitePermission(originInfo.origin, cat, option, tab.isPrivate, tab.id)
+                                        }
+                                    )
+                                }
+                            }
+                        }
+
+                        if (idx < SitePermissionCategory.quickSettingsCategories.lastIndex) {
+                            GroupedSeparator(startPadding = 48.dp)
+                        }
+                    }
+                }
+            }
+
+            // Content Blockers, JS & Stats
             InsetGroupedSection {
                 Row(
                     modifier = Modifier
@@ -1080,7 +1274,8 @@ fun ShieldsBottomSheet(
                         Switch(
                             checked = siteJsOn,
                             onCheckedChange = { onToggleSiteJs(host) },
-                            colors = raswaveSwitchColors()
+                            colors = raswaveSwitchColors(),
+                            modifier = Modifier.testTag("quick_site_js_switch")
                         )
                     }
                 }
@@ -1096,12 +1291,31 @@ fun ShieldsBottomSheet(
                 }
             }
 
-            Button(
-                onClick = onOpenPrivacyDashboard,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp)
-            ) {
-                Text("View Privacy Report")
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = {
+                        onDismiss()
+                        onOpenAllSiteSettings(originInfo?.origin)
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("quick_all_site_settings_button"),
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Icon(Icons.Default.Tune, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(strings.siteSettingsAllSitesButton)
+                }
+                OutlinedButton(
+                    onClick = onOpenPrivacyDashboard,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp),
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Text(strings.privacyReport)
+                }
             }
         }
     }

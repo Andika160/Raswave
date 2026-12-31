@@ -743,6 +743,22 @@ object NativeBridge {
         )
     }
 
+    data class NativeCanonicalOrigin(
+        val origin: String,
+        val scheme: String,
+        val host: String,
+        val port: Int?,
+        val isHttps: Boolean,
+        val isSecureContext: Boolean,
+        val isSuspiciousPunycode: Boolean
+    )
+
+    data class NativePermissionPolicyResult(
+        val actionCode: String,
+        val canonicalOrigin: String,
+        val reason: String
+    )
+
     fun evaluateSitePermission(
         originUrl: String,
         permissionCode: String,
@@ -757,6 +773,53 @@ object NativeBridge {
         return NativePermissionDecision(
             allowed = parts[0] == "ALLOW",
             reason = parts[1]
+        )
+    }
+
+    fun canonicalizeOrigin(rawUrl: String): NativeCanonicalOrigin? {
+        if (!isRustNativeLoaded) return null
+        val raw = runCatching {
+            nativeCanonicalizeOrigin(rawUrl)
+        }.getOrNull()?.takeIf { it.isNotEmpty() } ?: return null
+        val parts = raw.split('|', limit = 7)
+        if (parts.size < 7) return null
+        val portVal = parts[3].toIntOrNull()?.takeIf { it > 0 }
+        return NativeCanonicalOrigin(
+            origin = parts[0],
+            scheme = parts[1],
+            host = parts[2],
+            port = portVal,
+            isHttps = parts[4] == "1",
+            isSecureContext = parts[5] == "1",
+            isSuspiciousPunycode = parts[6] == "1"
+        )
+    }
+
+    fun evaluateSitePermissionPolicy(
+        originUrl: String,
+        permissionCode: String,
+        siteStateCode: String,
+        defaultStateCode: String,
+        isPrivate: Boolean,
+        androidRuntimeGranted: Boolean
+    ): NativePermissionPolicyResult? {
+        if (!isRustNativeLoaded) return null
+        val raw = runCatching {
+            nativeEvaluateSitePermissionPolicy(
+                originUrl = originUrl,
+                permissionCode = permissionCode,
+                siteStateCode = siteStateCode,
+                defaultStateCode = defaultStateCode,
+                isPrivate = isPrivate,
+                androidRuntimeGranted = androidRuntimeGranted
+            )
+        }.getOrNull()?.takeIf { it.isNotEmpty() } ?: return null
+        val parts = raw.split('|', limit = 3)
+        if (parts.size < 3) return null
+        return NativePermissionPolicyResult(
+            actionCode = parts[0],
+            canonicalOrigin = parts[1],
+            reason = parts[2]
         )
     }
 
@@ -1041,6 +1104,15 @@ object NativeBridge {
         originUrl: String,
         permissionCode: String,
         isPrivate: Boolean
+    ): String
+    private external fun nativeCanonicalizeOrigin(rawUrl: String): String
+    private external fun nativeEvaluateSitePermissionPolicy(
+        originUrl: String,
+        permissionCode: String,
+        siteStateCode: String,
+        defaultStateCode: String,
+        isPrivate: Boolean,
+        androidRuntimeGranted: Boolean
     ): String
     private external fun nativeRecordSecurityEvent(
         timestampSecs: Long,

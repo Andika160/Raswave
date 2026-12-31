@@ -412,6 +412,69 @@ interface AppStrings {
     val imageSearchCameraUnavailable: String
     val imageSearchCameraPermissionDenied: String
     val imageSearchFallbackNote: String
+
+    // Site Permissions Manager & Quick Site Settings
+    val siteSettingsTitle: String
+    val siteSettingsSubtitle: String
+    val siteSettingsAllSitesButton: String
+    val siteSettingsAllSitesHeader: String
+    val siteSettingsDefaultsHeader: String
+    val siteSettingsDevicePermsHeader: String
+    val siteSettingsBehaviorPermsHeader: String
+    val siteSettingsEmptySitesTitle: String
+    val siteSettingsEmptySitesMessage: String
+    val siteSettingsSearchHint: String
+    val siteSettingsResetOrigin: String
+    val siteSettingsDeleteData: String
+    val siteSettingsClearAll: String
+    val siteSettingsClearAllConfirmTitle: String
+    val siteSettingsClearAllConfirmMessage: String
+    val siteSettingsFilterAll: String
+    val siteSettingsFilterCustom: String
+    val siteSettingsCustomCountFormat: String
+    val siteSettingsDefaultLabel: String
+    val siteSettingsUseDefaultLabel: String
+    val siteSettingsPrivateSessionNote: String
+    val siteSettingsInsecureHttpNote: String
+    val permStatusAllow: String
+    val permStatusBlock: String
+    val permStatusAsk: String
+    val permStatusNotSupported: String
+    val permCameraTitle: String
+    val permMicrophoneTitle: String
+    val permLocationTitle: String
+    val permNotificationsTitle: String
+    val permClipboardTitle: String
+    val permPopupsTitle: String
+    val permAutoDownloadTitle: String
+    val permAutoplayTitle: String
+    val permJavascriptTitle: String
+    val permCookiesTitle: String
+    val permSiteStorageTitle: String
+    val permFileAccessTitle: String
+    val permNotificationsPartialNote: String
+    val permClipboardPartialNote: String
+    val permCookiesGlobalNote: String
+    val permWebPromptAllowAlways: String
+    val permWebPromptAllowOnce: String
+    val permWebPromptBlock: String
+    val permWebPromptTitleCameraMic: String
+    val permWebPromptTitleCamera: String
+    val permWebPromptTitleMic: String
+    val permWebPromptTitleLocation: String
+    val permWebPromptTitleNotifications: String
+    val permWebPromptTitleFileAccess: String
+    val permWebPromptSubtitleFormat: String
+    val permWebPromptOsRequiredHint: String
+    val permQuickSecureHttps: String
+    val permQuickInsecureHttp: String
+    val permQuickLocalPage: String
+    val sitePermissionsResetDone: String
+    val siteDataDeletedDone: String
+    val permissionBlockedNotice: String
+    val permissionInsecureOriginBlocked: String
+    val permissionOsDeniedNotice: String
+    val permissionAutoDownloadBlocked: String
 }
 
 object EnglishStrings : AppStrings {
@@ -789,6 +852,67 @@ object EnglishStrings : AppStrings {
     override val imageSearchCameraUnavailable = "No camera app available on this device"
     override val imageSearchCameraPermissionDenied = "Camera permission is needed to take a photo"
     override val imageSearchFallbackNote = "Opening visual search page directly"
+    override val siteSettingsTitle = "Site Settings"
+    override val siteSettingsSubtitle = "Manage permissions & behavior per origin"
+    override val siteSettingsAllSitesButton = "All site settings"
+    override val siteSettingsAllSitesHeader = "Sites with custom permissions"
+    override val siteSettingsDefaultsHeader = "Default rules for all websites"
+    override val siteSettingsDevicePermsHeader = "Device permissions"
+    override val siteSettingsBehaviorPermsHeader = "Website permissions & behavior"
+    override val siteSettingsEmptySitesTitle = "No customized sites yet"
+    override val siteSettingsEmptySitesMessage = "Sites appear here after you grant, block, or customize permissions for their origin."
+    override val siteSettingsSearchHint = "Search domain or origin"
+    override val siteSettingsResetOrigin = "Reset permissions"
+    override val siteSettingsDeleteData = "Clear permission & site data"
+    override val siteSettingsClearAll = "Reset all site permissions"
+    override val siteSettingsClearAllConfirmTitle = "Reset all site permissions?"
+    override val siteSettingsClearAllConfirmMessage = "All per-origin permissions and location grants will return to your default settings."
+    override val siteSettingsFilterAll = "All"
+    override val siteSettingsFilterCustom = "Customized"
+    override val siteSettingsCustomCountFormat = "%d custom rule(s)"
+    override val siteSettingsDefaultLabel = "Default"
+    override val siteSettingsUseDefaultLabel = "Use default"
+    override val siteSettingsPrivateSessionNote = "Private Tab: changes apply to this session only and are never saved to disk."
+    override val siteSettingsInsecureHttpNote = "Device permissions (Camera, Mic, Location, Notifications, Clipboard) are blocked on unencrypted http:// sites."
+    override val permStatusAllow = "Allowed"
+    override val permStatusBlock = "Blocked"
+    override val permStatusAsk = "Ask every time"
+    override val permStatusNotSupported = "Not supported"
+    override val permCameraTitle = "Camera"
+    override val permMicrophoneTitle = "Microphone"
+    override val permLocationTitle = "Location"
+    override val permNotificationsTitle = "Notifications"
+    override val permClipboardTitle = "Clipboard"
+    override val permPopupsTitle = "Pop-ups and redirects"
+    override val permAutoDownloadTitle = "Automatic downloads"
+    override val permAutoplayTitle = "Autoplay sound"
+    override val permJavascriptTitle = "JavaScript"
+    override val permCookiesTitle = "Cookies"
+    override val permSiteStorageTitle = "Site storage"
+    override val permFileAccessTitle = "File access"
+    override val permNotificationsPartialNote = "Active while tabs are open via Notification API (background Web Push requires full Chromium)."
+    override val permClipboardPartialNote = "Managed via JavaScript guard for navigator.clipboard on compatible pages."
+    override val permCookiesGlobalNote = "Controlled via WebView CookieManager (third-party cookie blocking applies across tabs)."
+    override val permWebPromptAllowAlways = "Allow"
+    override val permWebPromptAllowOnce = "Allow this time"
+    override val permWebPromptBlock = "Block"
+    override val permWebPromptTitleCameraMic = "Camera & Microphone Access"
+    override val permWebPromptTitleCamera = "Camera Access"
+    override val permWebPromptTitleMic = "Microphone Access"
+    override val permWebPromptTitleLocation = "Location Access"
+    override val permWebPromptTitleNotifications = "Notifications"
+    override val permWebPromptTitleFileAccess = "File Picker Access"
+    override val permWebPromptSubtitleFormat = "%s wants to use this permission."
+    override val permWebPromptOsRequiredHint = "Android will also ask to confirm this hardware permission."
+    override val permQuickSecureHttps = "Secure HTTPS connection"
+    override val permQuickInsecureHttp = "Unencrypted HTTP · Sensitive hardware blocked"
+    override val permQuickLocalPage = "Raswave Start Page"
+    override val sitePermissionsResetDone = "Site permissions reset to default"
+    override val siteDataDeletedDone = "Site permissions & storage cleared"
+    override val permissionBlockedNotice = "Blocked by site permission settings"
+    override val permissionInsecureOriginBlocked = "Permission denied: HTTPS is required for device access"
+    override val permissionOsDeniedNotice = "Android permission denied by user"
+    override val permissionAutoDownloadBlocked = "Automatic downloads blocked for this site"
 }
 
 object IndonesianStrings : AppStrings {
@@ -1166,6 +1290,67 @@ object IndonesianStrings : AppStrings {
     override val imageSearchCameraUnavailable = "Aplikasi kamera tidak tersedia di perangkat ini"
     override val imageSearchCameraPermissionDenied = "Izin kamera diperlukan untuk mengambil foto"
     override val imageSearchFallbackNote = "Membuka halaman pencarian gambar secara langsung"
+    override val siteSettingsTitle = "Pengaturan Situs"
+    override val siteSettingsSubtitle = "Kontrol izin & perilaku per origin"
+    override val siteSettingsAllSitesButton = "Semua pengaturan situs"
+    override val siteSettingsAllSitesHeader = "Situs dengan izin khusus"
+    override val siteSettingsDefaultsHeader = "Izin default untuk semua website"
+    override val siteSettingsDevicePermsHeader = "Izin perangkat"
+    override val siteSettingsBehaviorPermsHeader = "Izin dan perilaku website"
+    override val siteSettingsEmptySitesTitle = "Belum ada situs tersimpan"
+    override val siteSettingsEmptySitesMessage = "Situs akan muncul di sini setelah Anda mengizinkan, memblokir, atau mengubah izin per origin."
+    override val siteSettingsSearchHint = "Cari domain atau origin"
+    override val siteSettingsResetOrigin = "Atur ulang izin situs"
+    override val siteSettingsDeleteData = "Hapus data izin & situs"
+    override val siteSettingsClearAll = "Reset semua izin situs"
+    override val siteSettingsClearAllConfirmTitle = "Reset semua izin situs?"
+    override val siteSettingsClearAllConfirmMessage = "Semua izin per origin dan izin lokasi yang tersimpan akan dikembalikan ke default."
+    override val siteSettingsFilterAll = "Semua"
+    override val siteSettingsFilterCustom = "Kustom"
+    override val siteSettingsCustomCountFormat = "%d izin diatur"
+    override val siteSettingsDefaultLabel = "Default"
+    override val siteSettingsUseDefaultLabel = "Ikuti default"
+    override val siteSettingsPrivateSessionNote = "Tab Privat: perubahan hanya berlaku untuk sesi ini dan tidak disimpan ke penyimpanan."
+    override val siteSettingsInsecureHttpNote = "Izin perangkat (Kamera, Mikrofon, Lokasi, Clipboard) diblokir pada situs http:// tidak terenkripsi."
+    override val permStatusAllow = "Diizinkan"
+    override val permStatusBlock = "Diblokir"
+    override val permStatusAsk = "Tanya setiap kali"
+    override val permStatusNotSupported = "Tidak tersedia / tidak didukung"
+    override val permCameraTitle = "Kamera"
+    override val permMicrophoneTitle = "Mikrofon"
+    override val permLocationTitle = "Lokasi"
+    override val permNotificationsTitle = "Notifikasi"
+    override val permClipboardTitle = "Clipboard"
+    override val permPopupsTitle = "Pop-up dan pengalihan"
+    override val permAutoDownloadTitle = "Download otomatis"
+    override val permAutoplayTitle = "Pemutaran suara otomatis"
+    override val permJavascriptTitle = "JavaScript"
+    override val permCookiesTitle = "Cookie"
+    override val permSiteStorageTitle = "Penyimpanan situs"
+    override val permFileAccessTitle = "Akses file"
+    override val permNotificationsPartialNote = "Aktif saat tab terbuka melalui Notification API (push latar belakang belum didukung WebView)."
+    override val permClipboardPartialNote = "Diterapkan melalui proteksi JavaScript pada navigator.clipboard."
+    override val permCookiesGlobalNote = "Dikelola lewat CookieManager WebView (blokir cookie pihak ketiga berlaku global)."
+    override val permWebPromptAllowAlways = "Izinkan"
+    override val permWebPromptAllowOnce = "Izinkan kali ini"
+    override val permWebPromptBlock = "Blokir"
+    override val permWebPromptTitleCameraMic = "Akses Kamera & Mikrofon"
+    override val permWebPromptTitleCamera = "Akses Kamera"
+    override val permWebPromptTitleMic = "Akses Mikrofon"
+    override val permWebPromptTitleLocation = "Akses Lokasi"
+    override val permWebPromptTitleNotifications = "Izin Notifikasi"
+    override val permWebPromptTitleFileAccess = "Akses Pemilih File"
+    override val permWebPromptSubtitleFormat = "%s meminta izin penggunaan fitur ini."
+    override val permWebPromptOsRequiredHint = "Android akan meminta konfirmasi izin perangkat setelah Anda setuju."
+    override val permQuickSecureHttps = "Koneksi HTTPS aman"
+    override val permQuickInsecureHttp = "Koneksi HTTP tidak terenkripsi · Perangkat diblokir"
+    override val permQuickLocalPage = "Halaman Awal Raswave"
+    override val sitePermissionsResetDone = "Izin situs dikembalikan ke default"
+    override val siteDataDeletedDone = "Data izin & penyimpanan situs dihapus"
+    override val permissionBlockedNotice = "Diblokir oleh pengaturan izin situs"
+    override val permissionInsecureOriginBlocked = "Izin ditolak: akses perangkat wajib HTTPS"
+    override val permissionOsDeniedNotice = "Izin Android ditolak oleh pengguna"
+    override val permissionAutoDownloadBlocked = "Download otomatis diblokir untuk situs ini"
 }
 
 fun appStringsFor(language: AppLanguage): AppStrings = when (language) {
