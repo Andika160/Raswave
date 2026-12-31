@@ -244,8 +244,8 @@ class StartPageClockTest {
     }
 
     @Test
-    fun `version metadata is bumped to 1_25_9`() {
-        assertEquals("1.25.9", BuildConfig.VERSION_NAME)
-        assertEquals(1_025_009, BuildConfig.VERSION_CODE)
+    fun `version metadata is bumped to 1_25_10`() {
+        assertEquals("1.25.10", BuildConfig.VERSION_NAME)
+        assertEquals(1_025_010, BuildConfig.VERSION_CODE)
     }
 }

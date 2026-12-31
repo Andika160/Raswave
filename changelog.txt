@@ -1,16 +1,15 @@
+## Raswave v1.25.10
+
+### Perbaikan
+- Memperbaiki akses mikrofon situs web yang langsung dianggap diblokir di WebView dengan menjembatani `navigator.permissions.query` secara real-time sesuai izin Raswave dan status izin perangkat Android.
+- Mencegah tab dimuat ulang secara paksa saat pengguna baru menekan **Izinkan** pada dialog izin mikrofon/kamera/lokasi sehingga proses rekaman atau panggilan situs tidak terputus.
+
 ## Raswave v1.25.9
 
 ### Perbaikan
-- Memperbaiki kegagalan kompilasi core Rust (`jni_bridge`) pada alur build APK rilis dengan melengkapi impor fungsi validasi origin dan evaluasi kebijakan izin situs.
+- Memperbaiki kegagalan kompilasi core Rust (`jni_bridge`) pada alur build APK rilis.
 
 ## Raswave v1.25.8
 
 ### Perbaikan & Peningkatan
 - Mengaktifkan **Notifikasi Situs** di Pengaturan Situs dan Pengaturan Cepat Situs dengan pilihan **Tanya setiap kali**, **Diizinkan**, atau **Diblokir** per domain.
-- Situs HTTPS yang diizinkan kini dapat menampilkan dialog izin dan mengirim notifikasi saat tab terbuka.
-
-## Raswave v1.25.7
-
-### Baru & Pembaruan
-- Menambahkan menu **Pengaturan Situs** untuk mengatur izin tiap website (Kamera, Mikrofon, Lokasi, Notifikasi, Clipboard, Pop-up, Download otomatis, Suara otomatis, JavaScript, Cookie, Penyimpanan situs, dan Akses file).
-- Menambahkan panel **Pengaturan Cepat Situs** bernuansa Frosted Glass dari ikon keamanan di bilah alamat.

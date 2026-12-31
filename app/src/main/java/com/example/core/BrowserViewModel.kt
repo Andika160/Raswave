@@ -1853,7 +1853,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         category: SitePermissionCategory,
         newState: PermissionState?,
         isPrivateTab: Boolean = false,
-        tabId: Long = _uiState.value.activeTabId
+        tabId: Long = _uiState.value.activeTabId,
+        reloadOnChange: Boolean = true
     ) {
         if (category.capabilitySupport == WebViewCapabilitySupport.UNSUPPORTED) return
         val originInfo = SitePermissionOriginValidator.canonicalize(originUrl) ?: return
@@ -1926,7 +1927,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
 
         val revokedOrBlocked = normalizedState == PermissionState.BLOCK || normalizedState == null
-        val shouldReload = category in setOf(
+        val shouldReload = reloadOnChange && category in setOf(
             SitePermissionCategory.CAMERA,
             SitePermissionCategory.MICROPHONE,
             SitePermissionCategory.LOCATION,
@@ -1946,6 +1947,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             clearWebStorage = category == SitePermissionCategory.SITE_STORAGE && normalizedState == PermissionState.BLOCK,
             reloadMatchingTabs = shouldReload
         )
+        if (!shouldReload) {
+            webViewPool.refreshOriginPermissionJs(originInfo.origin, latest.tabs)
+        }
     }
 
     fun resetSitePermissions(
@@ -2129,7 +2133,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                         category = cat,
                         newState = PermissionState.BLOCK,
                         isPrivateTab = prompt.isPrivate,
-                        tabId = prompt.tabId
+                        tabId = prompt.tabId,
+                        reloadOnChange = false
                     )
                 }
             }
@@ -2169,7 +2174,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     category = cat,
                     newState = PermissionState.ALLOW,
                     isPrivateTab = prompt.isPrivate,
-                    tabId = prompt.tabId
+                    tabId = prompt.tabId,
+                    reloadOnChange = false
                 )
             }
         }
@@ -2205,7 +2211,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     category = cat,
                     newState = PermissionState.ALLOW,
                     isPrivateTab = tabIsPrivate,
-                    tabId = pending.tabId
+                    tabId = pending.tabId,
+                    reloadOnChange = false
                 )
             }
         } else if (!allGranted) {

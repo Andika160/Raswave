@@ -532,4 +532,14 @@ class SitePermissionsTest {
         composeRule.onNodeWithTag("perm_prompt_allow_button").performClick()
         assertEquals(true, allowed)
     }
+
+    @Test
+    fun `permissions api bridge script exposes promptable states for microphone and camera`() {
+        val permBridgeJs = com.example.core.FingerprintShield.buildPermissionsBridgeScript()
+        assertTrue(permBridgeJs.contains("__rwPermBridge.getPermissionState"))
+        assertTrue(permBridgeJs.contains("'microphone': 'MICROPHONE'"))
+        assertTrue(permBridgeJs.contains("'camera': 'CAMERA'"))
+        assertTrue(permBridgeJs.contains("__rwRefreshPermStatuses"))
+        assertTrue(permBridgeJs.contains("navigator"))
+    }
 }

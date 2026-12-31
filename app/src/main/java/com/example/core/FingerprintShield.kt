@@ -278,6 +278,129 @@ object FingerprintShield {
         """.trimIndent()
     }
 
+    fun buildPermissionsBridgeScript(): String = """
+        (function() {
+            try {
+                if (!/^https?:$/i.test(location.protocol || '')) return;
+                if (window.__rwPermApiBridgeApplied) return;
+                window.__rwPermApiBridgeApplied = true;
+
+                var permMap = {
+                    'microphone': 'MICROPHONE',
+                    'camera': 'CAMERA',
+                    'geolocation': 'GEOLOCATION',
+                    'notifications': 'NOTIFICATIONS',
+                    'clipboard-read': 'CLIPBOARD',
+                    'clipboard-write': 'CLIPBOARD'
+                };
+                var tracked = [];
+
+                var queryNativeState = function(permCode) {
+                    try {
+                        if (window.__rwPermBridge && typeof window.__rwPermBridge.getPermissionState === 'function') {
+                            var st = window.__rwPermBridge.getPermissionState(permCode, location.origin || '');
+                            if (st === 'granted' || st === 'denied' || st === 'prompt') {
+                                return st;
+                            }
+                        }
+                    } catch(_) {}
+                    return 'prompt';
+                };
+
+                var makeStatus = function(descName, permCode) {
+                    var currentState = queryNativeState(permCode);
+                    var listeners = {};
+                    var statusObj = {
+                        name: descName,
+                        onchange: null,
+                        addEventListener: function(type, fn) {
+                            if (typeof fn !== 'function') return;
+                            listeners[type] = listeners[type] || [];
+                            if (listeners[type].indexOf(fn) === -1) listeners[type].push(fn);
+                        },
+                        removeEventListener: function(type, fn) {
+                            var list = listeners[type];
+                            if (!Array.isArray(list)) return;
+                            listeners[type] = list.filter(function(item) { return item !== fn; });
+                        },
+                        dispatchEvent: function(ev) {
+                            if (!ev || !ev.type) return false;
+                            if (ev.type === 'change' && typeof statusObj.onchange === 'function') {
+                                try { statusObj.onchange.call(statusObj, ev); } catch(_) {}
+                            }
+                            var list = listeners[ev.type];
+                            if (Array.isArray(list)) {
+                                list.slice().forEach(function(fn) {
+                                    try { fn.call(statusObj, ev); } catch(_) {}
+                                });
+                            }
+                            return true;
+                        }
+                    };
+                    Object.defineProperty(statusObj, 'state', {
+                        configurable: true,
+                        enumerable: true,
+                        get: function() {
+                            currentState = queryNativeState(permCode);
+                            return currentState;
+                        }
+                    });
+                    tracked.push({ obj: statusObj, code: permCode, lastState: currentState });
+                    return statusObj;
+                };
+
+                window.__rwRefreshPermStatuses = function() {
+                    for (var i = 0; i < tracked.length; i++) {
+                        var item = tracked[i];
+                        var next = queryNativeState(item.code);
+                        if (next !== item.lastState) {
+                            item.lastState = next;
+                            item.obj.dispatchEvent({ type: 'change', target: item.obj, currentTarget: item.obj });
+                        }
+                    }
+                };
+
+                var existingPerms = navigator.permissions;
+                var origQuery = existingPerms && typeof existingPerms.query === 'function'
+                    ? existingPerms.query.bind(existingPerms)
+                    : null;
+
+                var bridgedQuery = function(descriptor) {
+                    try {
+                        var rawName = descriptor && descriptor.name ? String(descriptor.name).toLowerCase() : '';
+                        var permCode = permMap[rawName];
+                        if (permCode && window.__rwPermBridge && typeof window.__rwPermBridge.getPermissionState === 'function') {
+                            return Promise.resolve(makeStatus(rawName, permCode));
+                        }
+                    } catch(_) {}
+                    if (origQuery) {
+                        return origQuery(descriptor);
+                    }
+                    return Promise.reject(new TypeError("Permission descriptor is not supported."));
+                };
+
+                if (existingPerms) {
+                    try {
+                        Object.defineProperty(existingPerms, 'query', {
+                            configurable: true,
+                            writable: true,
+                            value: bridgedQuery
+                        });
+                    } catch(_) {
+                        try { existingPerms.query = bridgedQuery; } catch(__) {}
+                    }
+                } else {
+                    try {
+                        Object.defineProperty(navigator, 'permissions', {
+                            configurable: true,
+                            value: { query: bridgedQuery }
+                        });
+                    } catch(_) {}
+                }
+            } catch(e) {}
+        })();
+    """.trimIndent()
+
     private data class ReaderPalette(
         val bg: String,
         val fg: String,
