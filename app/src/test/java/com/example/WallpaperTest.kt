@@ -342,8 +342,8 @@ class WallpaperTest {
     }
 
     @Test
-    fun `version metadata is bumped to 1_25_10`() {
-        assertEquals("1.25.10", BuildConfig.VERSION_NAME)
-        assertEquals(1_025_010, BuildConfig.VERSION_CODE)
+    fun `version metadata is bumped to 1_25_11`() {
+        assertEquals("1.25.14", BuildConfig.VERSION_NAME)
+        assertEquals(1_025_014, BuildConfig.VERSION_CODE)
     }
 }

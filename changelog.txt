@@ -1,3 +1,32 @@
+## Raswave v1.25.14
+
+### Perbaikan & Peningkatan
+- Memperbaiki error **"Unsupported download link"** saat mengunduh file berbasis `blob:https://...` dan `data:...` (seperti ekspor `skill-v1.2.md` dari ChatGPT, Claude, Gemini, dan editor web modern).
+- Menambahkan *streaming* `blob:` bertahap (potongan 256 KB, batas aman 64 MB) langsung ke penyimpanan sementara agar tidak gagal saat situs langsung memanggil `URL.revokeObjectURL`, lalu menyimpannya ke folder Download/SAF dengan SHA-256 dan notifikasi selesai.
+- Menambahkan pengait pasif `<a download>` agar nama file asli tetap terjaga, pemetaan MIME `text/markdown`/`.md`, `text/csv`, `image/svg+xml`, serta perlindungan duplikasi klik cepat (1,5 detik).
+
+## Raswave v1.25.13
+
+### Perbaikan & Peningkatan
+- Mengubah fitur **Terjemahkan Halaman** ke mesin **terjemahan online ringan tanpa unduh model** (seperti Chrome Android) dan menghapus dependensi **Google ML Kit** agar ukuran APK tetap kecil dan hemat memori.
+- Menambahkan failover 4 lapis (**clients5.google.com** dengan array JSON 1:1 anti-geser baris → **translate.googleapis.com `gtx`** → **`dict-chrome-ex`** → **MyMemory**) lengkap dengan deteksi petunjuk bahasa lokal ringan (Unicode script + `<html lang>` + stopword ID/EN) dan *provider stickiness* per halaman.
+- Mempertahankan cache LRU terbatas (1024 entri / 256 KB), deduplikasi, *chunking*, pelacakan generasi pekerjaan di core Rust (`translator.rs`), perlindungan DOM V2, progres bertahap, tombol **Batal**, **Ulangi**, **Tampilkan Asli**, serta pemantauan konten dinamis.
+
+## Raswave v1.25.12
+
+### Perbaikan & Peningkatan
+- Mengganti alur **Terjemahkan Halaman** menjadi **Google ML Kit On-Device Translation** + **Language Identification** dengan unduhan model bahasa dinamis sesuai permintaan (offline-first, tanpa API key rahasia) dan opsi **fallback online** opt-in.
+- Menambahkan chunker, deduplikasi teks berulang, cache LRU terbatas (256 KB / 1024 entri), dan pelacakan generasi pekerjaan di core Rust (`translator.rs`) untuk mencegah hasil usang dan menghemat RAM.
+- Memperbarui skrip DOM agar melewati `code`/`pre`/`script`/elemen tersembunyi/terkunci, mendukung konten dinamis (`MutationObserver`), mendeteksi iframe lintas origin, serta mengembalikan teks asli dengan aman tanpa merusak pembaruan situs.
+- Menambahkan progres bertahap, tombol **Batal**, **Unduh Model**, **Hapus Model**, **Terjemahkan Lagi**, **Ingat Bahasa Tujuan**, dan penanganan timeout agar indikator loading tidak pernah menggantung.
+
+## Raswave v1.25.11
+
+### Perbaikan & Peningkatan
+- Memperketat alur izin mikrofon WebView agar hanya memberikan `RESOURCE_AUDIO_CAPTURE` setelah lapisan izin situs dan izin Android `RECORD_AUDIO` terpenuhi pada origin HTTPS tepercaya.
+- Menambahkan deteksi penolakan permanen Android dengan tombol **Buka Pengaturan Aplikasi**, serta diagnostik konflik perangkat (perangkat tanpa mikrofon, kontrol privasi sistem Android, atau mikrofon sedang dipakai aplikasi lain).
+- Memperjelas dialog izin mikrofon dengan deskripsi tujuan, indikator status izin, dan label **Ingat pilihan saya**.
+
 ## Raswave v1.25.10
 
 ### Perbaikan

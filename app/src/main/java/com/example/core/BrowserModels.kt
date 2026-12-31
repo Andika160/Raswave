@@ -215,7 +215,9 @@ data class BrowserSettings(
     val defaultPermAutoplay: PermissionState = PermissionState.BLOCK,
     val defaultPermCookies: PermissionState = PermissionState.ALLOW,
     val defaultPermSiteStorage: PermissionState = PermissionState.ALLOW,
-    val defaultPermFileAccess: PermissionState = PermissionState.ASK
+    val defaultPermFileAccess: PermissionState = PermissionState.ASK,
+    val rememberTranslateTargetLang: Boolean = true,
+    val lastTranslateTargetLang: String = ""
 )
 
 data class DownloadStorageOption(
@@ -233,7 +235,8 @@ data class PendingDownloadPrompt(
     val contentLengthBytes: Long,
     val userAgent: String? = null,
     val referer: String? = null,
-    val isPrivate: Boolean = false
+    val isPrivate: Boolean = false,
+    val stagedFilePath: String? = null
 )
 
 data class PrivacyStatsSnapshot(

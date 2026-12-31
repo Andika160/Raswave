@@ -1,13 +1,20 @@
 package com.example.core
 
 import android.Manifest
+import android.app.Activity
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.hardware.SensorPrivacyManager
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.net.Uri
 import android.os.Build
+import android.provider.Settings
+import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -202,6 +209,39 @@ data class SitePermissionPolicyOutcome(
     val reason: String
 )
 
+enum class MicrophoneDiagnosticStatus(val code: String) {
+    READY("READY"),
+    PROMPT_SITE("PROMPT_SITE"),
+    PROMPT_ANDROID("PROMPT_ANDROID"),
+    INVALID_ORIGIN("INVALID_ORIGIN"),
+    UNTRUSTED_ORIGIN("UNTRUSTED_ORIGIN"),
+    INSECURE_HTTP("INSECURE_HTTP"),
+    NO_HARDWARE("NO_HARDWARE"),
+    PRIVACY_CONTROLS_DISABLED("PRIVACY_CONTROLS_DISABLED"),
+    SITE_BLOCKED("SITE_BLOCKED"),
+    ANDROID_PERM_PERMANENTLY_DENIED("ANDROID_PERM_PERMANENTLY_DENIED"),
+    MIC_IN_USE("MIC_IN_USE");
+
+    companion object {
+        fun fromCode(raw: String?): MicrophoneDiagnosticStatus =
+            entries.firstOrNull { it.code.equals(raw?.trim(), ignoreCase = true) } ?: SITE_BLOCKED
+    }
+}
+
+data class MicrophoneDiagnosticOutcome(
+    val status: MicrophoneDiagnosticStatus,
+    val canGrantWebView: Boolean,
+    val shouldOpenAppSettings: Boolean,
+    val canonicalOrigin: String
+)
+
+data class PermissionDiagnosticAlert(
+    val originUrl: String,
+    val statusCode: String,
+    val categories: List<SitePermissionCategory>,
+    val shouldOpenAppSettings: Boolean = false
+)
+
 enum class WebPermissionPromptType {
     MEDIA_CAPTURE,
     GEOLOCATION,
@@ -220,7 +260,8 @@ data class PendingWebPermissionPrompt(
     val promptType: WebPermissionPromptType,
     val categories: List<SitePermissionCategory>,
     val requestedResources: List<String> = emptyList(),
-    val missingAndroidPermissions: List<String> = emptyList()
+    val missingAndroidPermissions: List<String> = emptyList(),
+    val currentSiteState: PermissionState = PermissionState.ASK
 )
 
 data class PendingAndroidPermissionGrant(
@@ -561,6 +602,225 @@ object SitePermissionPolicyEngine {
             }
         }
     }
+
+    fun diagnoseMicrophone(
+        originUrl: String,
+        siteState: PermissionState?,
+        defaultState: PermissionState,
+        isPrivate: Boolean,
+        hasMicHardware: Boolean,
+        androidPermGranted: Boolean,
+        androidPermPermanentlyDenied: Boolean,
+        androidPrivacyBlocked: Boolean,
+        micInUseByOtherApp: Boolean
+    ): MicrophoneDiagnosticOutcome {
+        NativeBridge.diagnoseMicrophoneAccess(
+            originUrl = originUrl,
+            siteStateCode = siteState?.code.orEmpty(),
+            defaultStateCode = defaultState.code,
+            isPrivate = isPrivate,
+            hasMicHardware = hasMicHardware,
+            androidPermGranted = androidPermGranted,
+            androidPermPermanentlyDenied = androidPermPermanentlyDenied,
+            androidPrivacyBlocked = androidPrivacyBlocked,
+            micInUseByOtherApp = micInUseByOtherApp
+        )?.let { native ->
+            return MicrophoneDiagnosticOutcome(
+                status = MicrophoneDiagnosticStatus.fromCode(native.statusCode),
+                canGrantWebView = native.canGrantWebView,
+                shouldOpenAppSettings = native.shouldOpenAppSettings,
+                canonicalOrigin = native.canonicalOrigin
+            )
+        }
+
+        val origin = SitePermissionOriginValidator.canonicalize(originUrl)
+            ?: return MicrophoneDiagnosticOutcome(
+                status = MicrophoneDiagnosticStatus.INVALID_ORIGIN,
+                canGrantWebView = false,
+                shouldOpenAppSettings = false,
+                canonicalOrigin = ""
+            )
+        if (origin.isSuspiciousPunycode) {
+            return MicrophoneDiagnosticOutcome(
+                status = MicrophoneDiagnosticStatus.UNTRUSTED_ORIGIN,
+                canGrantWebView = false,
+                shouldOpenAppSettings = false,
+                canonicalOrigin = origin.origin
+            )
+        }
+        if (!origin.isSecureContext) {
+            return MicrophoneDiagnosticOutcome(
+                status = MicrophoneDiagnosticStatus.INSECURE_HTTP,
+                canGrantWebView = false,
+                shouldOpenAppSettings = false,
+                canonicalOrigin = origin.origin
+            )
+        }
+        var effective = siteState ?: defaultState
+        if (isPrivate && siteState == null && effective == PermissionState.ALLOW) {
+            effective = PermissionState.ASK
+        }
+        if (effective == PermissionState.BLOCK || effective == PermissionState.NOT_SUPPORTED) {
+            return MicrophoneDiagnosticOutcome(
+                status = MicrophoneDiagnosticStatus.SITE_BLOCKED,
+                canGrantWebView = false,
+                shouldOpenAppSettings = false,
+                canonicalOrigin = origin.origin
+            )
+        }
+        if (!hasMicHardware) {
+            return MicrophoneDiagnosticOutcome(
+                status = MicrophoneDiagnosticStatus.NO_HARDWARE,
+                canGrantWebView = false,
+                shouldOpenAppSettings = false,
+                canonicalOrigin = origin.origin
+            )
+        }
+        if (androidPrivacyBlocked) {
+            return MicrophoneDiagnosticOutcome(
+                status = MicrophoneDiagnosticStatus.PRIVACY_CONTROLS_DISABLED,
+                canGrantWebView = false,
+                shouldOpenAppSettings = false,
+                canonicalOrigin = origin.origin
+            )
+        }
+        if (effective == PermissionState.ASK) {
+            return MicrophoneDiagnosticOutcome(
+                status = MicrophoneDiagnosticStatus.PROMPT_SITE,
+                canGrantWebView = false,
+                shouldOpenAppSettings = false,
+                canonicalOrigin = origin.origin
+            )
+        }
+        if (!androidPermGranted) {
+            if (androidPermPermanentlyDenied) {
+                return MicrophoneDiagnosticOutcome(
+                    status = MicrophoneDiagnosticStatus.ANDROID_PERM_PERMANENTLY_DENIED,
+                    canGrantWebView = false,
+                    shouldOpenAppSettings = true,
+                    canonicalOrigin = origin.origin
+                )
+            }
+            return MicrophoneDiagnosticOutcome(
+                status = MicrophoneDiagnosticStatus.PROMPT_ANDROID,
+                canGrantWebView = false,
+                shouldOpenAppSettings = false,
+                canonicalOrigin = origin.origin
+            )
+        }
+        if (micInUseByOtherApp) {
+            return MicrophoneDiagnosticOutcome(
+                status = MicrophoneDiagnosticStatus.MIC_IN_USE,
+                canGrantWebView = false,
+                shouldOpenAppSettings = false,
+                canonicalOrigin = origin.origin
+            )
+        }
+        return MicrophoneDiagnosticOutcome(
+            status = MicrophoneDiagnosticStatus.READY,
+            canGrantWebView = true,
+            shouldOpenAppSettings = false,
+            canonicalOrigin = origin.origin
+        )
+    }
+}
+
+object MicrophoneEnvironmentInspector {
+    private const val PREFS_NAME = "raswave_runtime_perm_prefs"
+
+    private fun prefsKeyRequested(permission: String): String = "requested_${permission.lowercase()}"
+
+    fun markRuntimePermissionRequested(context: Context, permission: String) {
+        runCatching {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(prefsKeyRequested(permission), true)
+                .apply()
+        }
+    }
+
+    fun wasRuntimePermissionRequested(context: Context, permission: String): Boolean =
+        runCatching {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(prefsKeyRequested(permission), false)
+        }.getOrDefault(false)
+
+    fun isRuntimePermissionPermanentlyDenied(
+        activity: Activity?,
+        context: Context,
+        permission: String
+    ): Boolean {
+        if (ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED) {
+            return false
+        }
+        if (!wasRuntimePermissionRequested(context, permission)) {
+            return false
+        }
+        if (activity != null && ActivityCompat.shouldShowRequestPermissionRationale(activity, permission)) {
+            return false
+        }
+        return true
+    }
+
+    fun hasMicrophoneHardware(context: Context): Boolean {
+        val hasFeature = runCatching {
+            context.packageManager?.hasSystemFeature(PackageManager.FEATURE_MICROPHONE) ?: true
+        }.getOrDefault(true)
+        if (hasFeature) return true
+        val am = runCatching {
+            context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        }.getOrNull() ?: return false
+        val inputs = runCatching {
+            am.getDevices(AudioManager.GET_DEVICES_INPUTS)
+        }.getOrNull()
+        return !inputs.isNullOrEmpty()
+    }
+
+    fun supportsPrivacyToggle(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false
+        return runCatching {
+            val spm = context.getSystemService(SensorPrivacyManager::class.java)
+            spm?.supportsSensorToggle(SensorPrivacyManager.Sensors.MICROPHONE) == true
+        }.getOrDefault(false)
+    }
+
+    fun isMicrophonePrivacySilenced(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+        val am = runCatching {
+            context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        }.getOrNull() ?: return false
+        return runCatching {
+            am.activeRecordingConfigurations.any { cfg ->
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && cfg.isClientSilenced &&
+                    (cfg.audioDevice?.type ?: AudioDeviceInfo.TYPE_UNKNOWN) != AudioDeviceInfo.TYPE_UNKNOWN
+            }
+        }.getOrDefault(false)
+    }
+
+    fun isMicrophoneBusyByOtherApp(
+        context: Context,
+        ownBrowserHasActiveMic: Boolean
+    ): Boolean {
+        val am = runCatching {
+            context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        }.getOrNull() ?: return false
+        val mode = runCatching { am.mode }.getOrDefault(AudioManager.MODE_NORMAL)
+        if (mode == AudioManager.MODE_IN_CALL) return true
+        if (ownBrowserHasActiveMic) return false
+        return runCatching {
+            am.activeRecordingConfigurations.isNotEmpty()
+        }.getOrDefault(false)
+    }
+
+    fun createAppSettingsIntent(context: Context): Intent =
+        Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.fromParts("package", context.packageName, null)
+        ).apply {
+            if (context !is Activity) {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }
 }
 
 object SiteNotificationDispatcher {

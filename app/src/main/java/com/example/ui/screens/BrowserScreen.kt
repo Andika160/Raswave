@@ -300,6 +300,8 @@ fun BrowserScreen(
     onTranslatePage: (targetLangCode: String?) -> Unit,
     onUndoTranslation: () -> Unit,
     onDismissTranslateBar: () -> Unit,
+    onCancelTranslation: () -> Unit = {},
+    onToggleRememberTranslateLang: (Boolean) -> Unit = {},
     onSelectReaderTheme: (ReaderTheme) -> Unit = {},
     onAdjustReaderFontSize: (Int) -> Unit = {},
     onExitReaderMode: () -> Unit = {}
@@ -1370,6 +1372,7 @@ fun BrowserScreen(
                             onOpenLanguagePicker = { showTranslateLanguageSheet = true },
                             onUndo = onUndoTranslation,
                             onRetry = { onTranslatePage(translationState.targetLangCode) },
+                            onCancel = onCancelTranslation,
                             onDismiss = onDismissTranslateBar
                         )
                     }
@@ -1807,7 +1810,10 @@ fun BrowserScreen(
         TranslateLanguageSheet(
             translation = state.activeTranslation,
             appLanguage = state.settings.language,
+            rememberTargetLang = state.settings.rememberTranslateTargetLang,
             onSelectTargetLanguage = { langCode -> onTranslatePage(langCode) },
+            onCancel = onCancelTranslation,
+            onToggleRememberTarget = onToggleRememberTranslateLang,
             onUndo = onUndoTranslation,
             onDismiss = { showTranslateLanguageSheet = false }
         )

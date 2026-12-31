@@ -73,6 +73,49 @@ pub struct SitePermissionPolicyResult {
     pub reason: &'static str,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MicrophoneDiagnosticStatus {
+    Ready,
+    PromptSite,
+    PromptAndroid,
+    InvalidOrigin,
+    UntrustedOrigin,
+    InsecureHttp,
+    NoHardware,
+    PrivacyControlsDisabled,
+    SiteBlocked,
+    AndroidPermPermanentlyDenied,
+    MicInUse,
+}
+
+impl MicrophoneDiagnosticStatus {
+    pub fn code(self) -> &'static str {
+        match self {
+            MicrophoneDiagnosticStatus::Ready => "READY",
+            MicrophoneDiagnosticStatus::PromptSite => "PROMPT_SITE",
+            MicrophoneDiagnosticStatus::PromptAndroid => "PROMPT_ANDROID",
+            MicrophoneDiagnosticStatus::InvalidOrigin => "INVALID_ORIGIN",
+            MicrophoneDiagnosticStatus::UntrustedOrigin => "UNTRUSTED_ORIGIN",
+            MicrophoneDiagnosticStatus::InsecureHttp => "INSECURE_HTTP",
+            MicrophoneDiagnosticStatus::NoHardware => "NO_HARDWARE",
+            MicrophoneDiagnosticStatus::PrivacyControlsDisabled => "PRIVACY_CONTROLS_DISABLED",
+            MicrophoneDiagnosticStatus::SiteBlocked => "SITE_BLOCKED",
+            MicrophoneDiagnosticStatus::AndroidPermPermanentlyDenied => {
+                "ANDROID_PERM_PERMANENTLY_DENIED"
+            }
+            MicrophoneDiagnosticStatus::MicInUse => "MIC_IN_USE",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MicrophoneDiagnosticResult {
+    pub status: MicrophoneDiagnosticStatus,
+    pub can_grant_webview: bool,
+    pub should_open_app_settings: bool,
+    pub canonical_origin: String,
+}
+
 fn is_valid_hostname_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'-' || b == b'.' || b == b'_'
 }
@@ -373,6 +416,125 @@ pub fn evaluate_site_permission_policy(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_microphone_access(
+    origin_url: &str,
+    site_state_code: &str,
+    default_state_code: &str,
+    is_private: bool,
+    has_mic_hardware: bool,
+    android_perm_granted: bool,
+    android_perm_permanently_denied: bool,
+    android_privacy_blocked: bool,
+    mic_in_use_by_other_app: bool,
+) -> MicrophoneDiagnosticResult {
+    let origin = match canonicalize_origin(origin_url) {
+        Some(o) => o,
+        None => {
+            return MicrophoneDiagnosticResult {
+                status: MicrophoneDiagnosticStatus::InvalidOrigin,
+                can_grant_webview: false,
+                should_open_app_settings: false,
+                canonical_origin: String::new(),
+            };
+        }
+    };
+
+    if origin.is_suspicious_punycode {
+        return MicrophoneDiagnosticResult {
+            status: MicrophoneDiagnosticStatus::UntrustedOrigin,
+            can_grant_webview: false,
+            should_open_app_settings: false,
+            canonical_origin: origin.origin,
+        };
+    }
+
+    if !origin.is_secure_context {
+        return MicrophoneDiagnosticResult {
+            status: MicrophoneDiagnosticStatus::InsecureHttp,
+            can_grant_webview: false,
+            should_open_app_settings: false,
+            canonical_origin: origin.origin,
+        };
+    }
+
+    let site_override = normalize_state_code(site_state_code);
+    let global_default = normalize_state_code(default_state_code).unwrap_or("ASK");
+    let mut effective = site_override.unwrap_or(global_default);
+    if is_private && site_override.is_none() && effective == "ALLOW" {
+        effective = "ASK";
+    }
+
+    if effective == "BLOCK" || effective == "NOT_SUPPORTED" {
+        return MicrophoneDiagnosticResult {
+            status: MicrophoneDiagnosticStatus::SiteBlocked,
+            can_grant_webview: false,
+            should_open_app_settings: false,
+            canonical_origin: origin.origin,
+        };
+    }
+
+    if !has_mic_hardware {
+        return MicrophoneDiagnosticResult {
+            status: MicrophoneDiagnosticStatus::NoHardware,
+            can_grant_webview: false,
+            should_open_app_settings: false,
+            canonical_origin: origin.origin,
+        };
+    }
+
+    if android_privacy_blocked {
+        return MicrophoneDiagnosticResult {
+            status: MicrophoneDiagnosticStatus::PrivacyControlsDisabled,
+            can_grant_webview: false,
+            should_open_app_settings: false,
+            canonical_origin: origin.origin,
+        };
+    }
+
+    if effective == "ASK" {
+        return MicrophoneDiagnosticResult {
+            status: MicrophoneDiagnosticStatus::PromptSite,
+            can_grant_webview: false,
+            should_open_app_settings: false,
+            canonical_origin: origin.origin,
+        };
+    }
+
+    if !android_perm_granted {
+        if android_perm_permanently_denied {
+            return MicrophoneDiagnosticResult {
+                status: MicrophoneDiagnosticStatus::AndroidPermPermanentlyDenied,
+                can_grant_webview: false,
+                should_open_app_settings: true,
+                canonical_origin: origin.origin,
+            };
+        }
+        return MicrophoneDiagnosticResult {
+            status: MicrophoneDiagnosticStatus::PromptAndroid,
+            can_grant_webview: false,
+            should_open_app_settings: false,
+            canonical_origin: origin.origin,
+        };
+    }
+
+    if mic_in_use_by_other_app {
+        return MicrophoneDiagnosticResult {
+            status: MicrophoneDiagnosticStatus::MicInUse,
+            can_grant_webview: false,
+            should_open_app_settings: false,
+            canonical_origin: origin.origin,
+        };
+    }
+
+    MicrophoneDiagnosticResult {
+        status: MicrophoneDiagnosticStatus::Ready,
+        can_grant_webview: true,
+        should_open_app_settings: false,
+        canonical_origin: origin.origin,
+    }
+}
+
 pub fn analyze_download_risk(url: &str, file_name: &str, mime_type: &str) -> DownloadRiskReport {
     let url_risk = classify_url_risk(url);
     let is_apk = is_apk_file(file_name, mime_type);
@@ -626,5 +788,96 @@ mod tests {
             "https://example.com/a",
             "http://example.com/a"
         ));
+    }
+
+    #[test]
+    fn diagnoses_microphone_access_conflicts_and_readiness() {
+        let ready = diagnose_microphone_access(
+            "https://chatgpt.com/chat",
+            "ALLOW",
+            "ASK",
+            false,
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(ready.status, MicrophoneDiagnosticStatus::Ready);
+        assert!(ready.can_grant_webview);
+
+        let no_hw = diagnose_microphone_access(
+            "https://chatgpt.com/chat",
+            "ALLOW",
+            "ASK",
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(no_hw.status, MicrophoneDiagnosticStatus::NoHardware);
+        assert!(!no_hw.can_grant_webview);
+
+        let priv_off = diagnose_microphone_access(
+            "https://gemini.google.com/app",
+            "ALLOW",
+            "ASK",
+            false,
+            true,
+            true,
+            false,
+            true,
+            false,
+        );
+        assert_eq!(
+            priv_off.status,
+            MicrophoneDiagnosticStatus::PrivacyControlsDisabled
+        );
+
+        let perm_denied = diagnose_microphone_access(
+            "https://claude.ai/",
+            "ALLOW",
+            "ASK",
+            false,
+            true,
+            false,
+            true,
+            false,
+            false,
+        );
+        assert_eq!(
+            perm_denied.status,
+            MicrophoneDiagnosticStatus::AndroidPermPermanentlyDenied
+        );
+        assert!(perm_denied.should_open_app_settings);
+
+        let in_use = diagnose_microphone_access(
+            "https://meet.example.com/",
+            "ALLOW",
+            "ASK",
+            false,
+            true,
+            true,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(in_use.status, MicrophoneDiagnosticStatus::MicInUse);
+        assert!(!in_use.can_grant_webview);
+
+        let insecure = diagnose_microphone_access(
+            "http://example.com/",
+            "ALLOW",
+            "ALLOW",
+            false,
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(insecure.status, MicrophoneDiagnosticStatus::InsecureHttp);
     }
 }

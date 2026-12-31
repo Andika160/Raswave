@@ -30,15 +30,18 @@ use crate::onboarding::{
 };
 use crate::performance::PerformanceEngine;
 use crate::permission_analyzer::{
-    analyze_download_risk, canonicalize_origin, evaluate_site_permission,
-    evaluate_site_permission_policy,
+    analyze_download_risk, canonicalize_origin, diagnose_microphone_access,
+    evaluate_site_permission, evaluate_site_permission_policy,
 };
 use crate::redirect_analyzer::analyze_redirect;
 use crate::security::{build_privacy_headers, classify_url_risk};
 use crate::security_audit::SecurityAuditLog;
 use crate::task_scheduler::{evaluate_task_schedule, TaskPriority, TaskScheduleInput};
 use crate::tracker::{extract_host, is_same_site, UrlSanitizer};
-use crate::translator::{normalize_lang_code, parse_google_translate_gtx_json};
+use crate::translator::{
+    chunk_text_for_translation, deduplicate_texts, normalize_lang_code,
+    parse_google_translate_gtx_json, TranslationCache, TranslationJobTracker,
+};
 use crate::updater::{compare_semver, parse_github_latest_release, parse_tag_to_version_code};
 use crate::wallpaper::{
     calculate_sample_size, normalize_wallpaper_config, recommend_decode_max_dim,
@@ -56,6 +59,10 @@ static NETWORK_ENGINE: Lazy<Mutex<NetworkEngine>> =
     Lazy::new(|| Mutex::new(NetworkEngine::new(32)));
 static SECURITY_AUDIT: Lazy<Mutex<SecurityAuditLog>> =
     Lazy::new(|| Mutex::new(SecurityAuditLog::new(96)));
+static TRANSLATION_CACHE: Lazy<Mutex<TranslationCache>> =
+    Lazy::new(|| Mutex::new(TranslationCache::new(1024, 256 * 1024)));
+static TRANSLATION_JOBS: Lazy<Mutex<TranslationJobTracker>> =
+    Lazy::new(|| Mutex::new(TranslationJobTracker::new()));
 
 #[inline]
 fn jstring_to_string(env: &mut JNIEnv, input: &JString) -> String {
@@ -1067,6 +1074,44 @@ pub extern "system" fn Java_com_example_core_NativeBridge_nativeEvaluateSitePerm
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeDiagnoseMicrophoneAccess(
+    mut env: JNIEnv,
+    _class: JClass,
+    origin_url: JString,
+    site_state_code: JString,
+    default_state_code: JString,
+    is_private: jboolean,
+    has_mic_hardware: jboolean,
+    android_perm_granted: jboolean,
+    android_perm_permanently_denied: jboolean,
+    android_privacy_blocked: jboolean,
+    mic_in_use_by_other_app: jboolean,
+) -> jstring {
+    let origin = jstring_to_string(&mut env, &origin_url);
+    let site_state = jstring_to_string(&mut env, &site_state_code);
+    let default_state = jstring_to_string(&mut env, &default_state_code);
+    let diag = diagnose_microphone_access(
+        &origin,
+        &site_state,
+        &default_state,
+        is_private != JNI_FALSE,
+        has_mic_hardware != JNI_FALSE,
+        android_perm_granted != JNI_FALSE,
+        android_perm_permanently_denied != JNI_FALSE,
+        android_privacy_blocked != JNI_FALSE,
+        mic_in_use_by_other_app != JNI_FALSE,
+    );
+    let payload = format!(
+        "{}|{}|{}|{}",
+        diag.status.code(),
+        if diag.can_grant_webview { 1 } else { 0 },
+        if diag.should_open_app_settings { 1 } else { 0 },
+        diag.canonical_origin
+    );
+    string_to_jstring(&env, payload)
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_example_core_NativeBridge_nativeRecordSecurityEvent(
     mut env: JNIEnv,
     _class: JClass,
@@ -1185,6 +1230,143 @@ pub extern "system" fn Java_com_example_core_NativeBridge_nativeNormalizeTransla
 ) -> jstring {
     let raw = jstring_to_string(&mut env, &lang_code);
     string_to_jstring(&env, normalize_lang_code(&raw))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeChunkTextForTranslation(
+    mut env: JNIEnv,
+    _class: JClass,
+    text: JString,
+    max_chars: jint,
+) -> jstring {
+    let raw = jstring_to_string(&mut env, &text);
+    let chunks = chunk_text_for_translation(&raw, max_chars.max(32) as usize);
+    string_to_jstring(&env, chunks.join("\x1f"))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeDeduplicateTranslateTexts(
+    mut env: JNIEnv,
+    _class: JClass,
+    packed_texts: JString,
+) -> jstring {
+    let raw = jstring_to_string(&mut env, &packed_texts);
+    if raw.is_empty() {
+        return string_to_jstring(&env, "");
+    }
+    let items: Vec<String> = raw.split('\x1f').map(|s| s.to_string()).collect();
+    let (unique, mapping) = deduplicate_texts(&items);
+    let idx_csv = mapping
+        .iter()
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let payload = format!("{idx_csv}\x1e{}", unique.join("\x1f"));
+    string_to_jstring(&env, payload)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeTranslationCacheGet(
+    mut env: JNIEnv,
+    _class: JClass,
+    source_lang: JString,
+    target_lang: JString,
+    text: JString,
+) -> jstring {
+    let sl = jstring_to_string(&mut env, &source_lang);
+    let tl = jstring_to_string(&mut env, &target_lang);
+    let key_text = jstring_to_string(&mut env, &text);
+    let mut guard = TRANSLATION_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let val = guard.get(&sl, &tl, &key_text).unwrap_or_default();
+    string_to_jstring(&env, val)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeTranslationCachePut(
+    mut env: JNIEnv,
+    _class: JClass,
+    source_lang: JString,
+    target_lang: JString,
+    text: JString,
+    translated: JString,
+) {
+    let sl = jstring_to_string(&mut env, &source_lang);
+    let tl = jstring_to_string(&mut env, &target_lang);
+    let src_text = jstring_to_string(&mut env, &text);
+    let tr_text = jstring_to_string(&mut env, &translated);
+    let mut guard = TRANSLATION_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    guard.put(&sl, &tl, &src_text, &tr_text);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeTranslationCacheClear(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    let mut guard = TRANSLATION_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    guard.clear();
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeTranslationCacheSize(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jint {
+    let guard = TRANSLATION_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    guard.len() as jint
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeStartTranslationJob(
+    _env: JNIEnv,
+    _class: JClass,
+    tab_id: jlong,
+    total_items: jint,
+) -> jlong {
+    let mut guard = TRANSLATION_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+    guard.start_job(tab_id, total_items.max(0) as u32) as jlong
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeUpdateTranslationJob(
+    mut env: JNIEnv,
+    _class: JClass,
+    tab_id: jlong,
+    generation: jlong,
+    stage: JString,
+    completed: jint,
+    total: jint,
+) -> jboolean {
+    let stage_code = jstring_to_string(&mut env, &stage);
+    let mut guard = TRANSLATION_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+    to_jbool(guard.update_job(
+        tab_id,
+        generation.max(0) as u64,
+        &stage_code,
+        completed.max(0) as u32,
+        total.max(0) as u32,
+    ))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeIsTranslationJobCurrent(
+    _env: JNIEnv,
+    _class: JClass,
+    tab_id: jlong,
+    generation: jlong,
+) -> jboolean {
+    let guard = TRANSLATION_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+    to_jbool(guard.is_current(tab_id, generation.max(0) as u64))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_core_NativeBridge_nativeCancelTranslationJob(
+    _env: JNIEnv,
+    _class: JClass,
+    tab_id: jlong,
+) {
+    let mut guard = TRANSLATION_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+    guard.cancel_job(tab_id);
 }
 
 #[no_mangle]

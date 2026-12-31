@@ -78,7 +78,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import com.example.core.BrowserUiState
 import com.example.core.CanonicalOriginInfo
+import com.example.core.MicrophoneDiagnosticStatus
 import com.example.core.PendingWebPermissionPrompt
+import com.example.core.PermissionDiagnosticAlert
 import com.example.core.PermissionState
 import com.example.core.SitePermissionCategory
 import com.example.core.SitePermissionOriginValidator
@@ -141,7 +143,11 @@ fun SitePermissionCategory.honestCapabilityNote(strings: AppStrings): String? = 
         strings.permClipboardPartialNote
     }
     WebViewCapabilitySupport.GLOBAL_WEBVIEW -> strings.permCookiesGlobalNote
-    WebViewCapabilitySupport.ENFORCED -> null
+    WebViewCapabilitySupport.ENFORCED -> if (this == SitePermissionCategory.MICROPHONE) {
+        strings.permMicrophoneBridgeNote
+    } else {
+        null
+    }
 }
 
 fun PermissionState.localizedLabel(strings: AppStrings): String = when (this) {
@@ -988,6 +994,22 @@ fun WebPermissionPromptOverlay(
         }
     }
 
+    val purposeExplanation = when (prompt.promptType) {
+        WebPermissionPromptType.GEOLOCATION -> strings.permWebPromptPurposeLocation
+        WebPermissionPromptType.NOTIFICATIONS -> strings.permWebPromptPurposeNotifications
+        WebPermissionPromptType.FILE_ACCESS -> strings.permWebPromptPurposeFileAccess
+        WebPermissionPromptType.CLIPBOARD -> strings.permWebPromptPurposeClipboard
+        WebPermissionPromptType.MEDIA_CAPTURE -> {
+            val hasCam = SitePermissionCategory.CAMERA in prompt.categories
+            val hasMic = SitePermissionCategory.MICROPHONE in prompt.categories
+            when {
+                hasCam && hasMic -> strings.permWebPromptPurposeCameraMic
+                hasCam -> strings.permWebPromptPurposeCamera
+                else -> strings.permWebPromptPurposeMic
+            }
+        }
+    }
+
     Dialog(onDismissRequest = { onRespond(false, false) }) {
         Surface(
             modifier = Modifier
@@ -1040,24 +1062,45 @@ fun WebPermissionPromptOverlay(
                         }
                     }
 
-                    Text(
-                        text = String.format(strings.permWebPromptSubtitleFormat, prompt.host),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-
-                    if (prompt.missingAndroidPermissions.isNotEmpty()) {
-                        Text(
-                            text = strings.permWebPromptOsRequiredHint,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        StatusPill(
+                            text = prompt.currentSiteState.localizedLabel(strings),
+                            color = prompt.currentSiteState.statusColor()
+                        )
+                        StatusPill(
+                            text = if (prompt.missingAndroidPermissions.isNotEmpty()) {
+                                strings.permWebPromptOsRequiredHint
+                            } else {
+                                strings.permWebPromptOsReadyHint
+                            },
+                            color = if (prompt.missingAndroidPermissions.isNotEmpty()) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                ShieldGreenDark
+                            }
                         )
                     }
+
+                    Text(
+                        text = String.format(strings.permWebPromptSubtitleFormat, prompt.host),
+                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+
+                    Text(
+                        text = purposeExplanation,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
 
                     if (!prompt.isPrivate) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .heightIn(min = 48.dp)
                                 .clip(RoundedCornerShape(10.dp))
                                 .clickable { rememberDecision = !rememberDecision }
                                 .padding(vertical = 4.dp)
@@ -1070,7 +1113,7 @@ fun WebPermissionPromptOverlay(
                             )
                             Spacer(Modifier.width(4.dp))
                             Text(
-                                text = strings.siteSettingsTitle,
+                                text = strings.permWebPromptRememberChoice,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -1128,4 +1171,87 @@ fun WebPermissionPromptOverlay(
             }
         }
     }
+}
+
+@Composable
+fun PermissionDiagnosticDialog(
+    alert: PermissionDiagnosticAlert,
+    onOpenAppSettings: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val strings = LocalAppStrings.current
+    val status = remember(alert.statusCode) { MicrophoneDiagnosticStatus.fromCode(alert.statusCode) }
+    val (title, message) = when (status) {
+        MicrophoneDiagnosticStatus.ANDROID_PERM_PERMANENTLY_DENIED ->
+            strings.permDiagPermanentDeniedTitle to strings.permDiagPermanentDeniedMessage
+        MicrophoneDiagnosticStatus.NO_HARDWARE ->
+            strings.permDiagNoHardwareTitle to strings.permDiagNoHardwareMessage
+        MicrophoneDiagnosticStatus.PRIVACY_CONTROLS_DISABLED ->
+            strings.permDiagPrivacyOffTitle to strings.permDiagPrivacyOffMessage
+        MicrophoneDiagnosticStatus.MIC_IN_USE ->
+            strings.permDiagMicBusyTitle to strings.permDiagMicBusyMessage
+        else ->
+            strings.permWebPromptTitleMic to strings.permissionBlockedNotice
+    }
+    AlertDialog(
+        modifier = Modifier.testTag("permission_diagnostic_dialog"),
+        onDismissRequest = onDismiss,
+        icon = {
+            Icon(
+                imageVector = Icons.Default.Mic,
+                contentDescription = null,
+                tint = WarnAmberDark
+            )
+        },
+        title = { Text(title) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(message)
+                if (alert.originUrl.isNotBlank()) {
+                    Text(
+                        text = alert.originUrl,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            if (alert.shouldOpenAppSettings) {
+                Button(
+                    onClick = onOpenAppSettings,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("permission_open_app_settings_button")
+                ) {
+                    Text(strings.permOpenAppSettingsButton)
+                }
+            } else {
+                Button(
+                    onClick = onDismiss,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("permission_diagnostic_close_button")
+                ) {
+                    Text(strings.permDiagCloseButton)
+                }
+            }
+        },
+        dismissButton = if (alert.shouldOpenAppSettings) {
+            {
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("permission_diagnostic_close_button")
+                ) {
+                    Text(strings.permDiagCloseButton)
+                }
+            }
+        } else {
+            null
+        }
+    )
 }

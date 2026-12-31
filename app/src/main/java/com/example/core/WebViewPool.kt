@@ -353,6 +353,21 @@ interface WebViewCallbacks {
         referer: String? = null,
         isPrivate: Boolean = false
     )
+    fun onBlobDownloadCaptured(
+        tabId: Long,
+        blobUrl: String,
+        stagedFilePath: String,
+        suggestedFileName: String,
+        mimeType: String,
+        sizeBytes: Long,
+        referer: String? = null,
+        isPrivate: Boolean = false
+    ) {}
+    fun onBlobDownloadFailed(
+        tabId: Long,
+        blobUrl: String,
+        reason: String
+    ) {}
     fun onShowFullscreen(view: View, callback: WebChromeClient.CustomViewCallback)
     fun onHideFullscreen()
     fun onRecordHistory(title: String, url: String)
@@ -399,6 +414,21 @@ interface WebViewCallbacks {
         categories: List<SitePermissionCategory>,
         reason: String
     ) {}
+    fun onDiagnoseMicrophone(
+        tabId: Long,
+        originUrl: String,
+        ownBrowserHasActiveMic: Boolean
+    ): MicrophoneDiagnosticOutcome = SitePermissionPolicyEngine.diagnoseMicrophone(
+        originUrl = originUrl,
+        siteState = null,
+        defaultState = PermissionState.ASK,
+        isPrivate = isTabPrivate(tabId),
+        hasMicHardware = true,
+        androidPermGranted = false,
+        androidPermPermanentlyDenied = false,
+        androidPrivacyBlocked = false,
+        micInUseByOtherApp = false
+    )
 }
 
 /**
@@ -428,6 +458,8 @@ class WebViewPool(
     private val recentSubresourceUrls = ConcurrentHashMap<Long, MutableSet<String>>()
     private val privateVisitedOrigins = ConcurrentHashMap.newKeySet<String>()
     private val pendingStateSaves = ConcurrentHashMap<Long, Runnable>()
+    private val temporarySessionGrants = ConcurrentHashMap<Long, MutableSet<String>>()
+    private val activeMicGrantTabs = ConcurrentHashMap.newKeySet<Long>()
     private data class AppliedWebViewConfig(
         val jsAllowed: Boolean,
         val isDesktop: Boolean,
@@ -926,11 +958,19 @@ class WebViewPool(
         applySettings(wv, tab, callbacks.getCurrentSettings())
         runCatching { wv.addJavascriptInterface(NotificationJsBridge(tabId), "__rwNotifBridge") }
         runCatching { wv.addJavascriptInterface(PermissionsJsBridge(tabId), "__rwPermBridge") }
+        runCatching { wv.addJavascriptInterface(BlobDownloadJsBridge(tabId), "__rwBlobBridge") }
         if (runCatching { WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT) }.getOrDefault(false)) {
             runCatching {
                 WebViewCompat.addDocumentStartJavaScript(
                     wv,
                     FingerprintShield.buildPermissionsBridgeScript(),
+                    setOf("*")
+                )
+            }
+            runCatching {
+                WebViewCompat.addDocumentStartJavaScript(
+                    wv,
+                    BLOB_DOWNLOAD_HOOK_JS,
                     setOf("*")
                 )
             }
@@ -998,9 +1038,29 @@ class WebViewPool(
         }
 
         wv.setDownloadListener { url, userAgent, contentDisposition, mimeType, contentLength ->
+            val hintedName = consumeDownloadNameHint(tabId, url)
+            val effectiveDisposition = when {
+                !contentDisposition.isNullOrBlank() && contentDisposition.contains("filename", ignoreCase = true) ->
+                    contentDisposition
+                !hintedName.isNullOrBlank() ->
+                    "attachment; filename=\"${hintedName.replace("\"", "_")}\""
+                else -> contentDisposition
+            }
+            if (AppDownloadManager.isBlobDownloadUrl(url)) {
+                startBlobDownloadCapture(
+                    tabId = tabId,
+                    wv = wv,
+                    blobUrl = url,
+                    contentDisposition = effectiveDisposition,
+                    mimeType = mimeType,
+                    referer = wv.url,
+                    isPrivate = callbacks.isTabPrivate(tabId)
+                )
+                return@setDownloadListener
+            }
             callbacks.onDownloadRequested(
                 url = url,
-                contentDisposition = contentDisposition,
+                contentDisposition = effectiveDisposition,
                 mimeType = mimeType,
                 contentLength = contentLength,
                 userAgent = userAgent,
@@ -1253,6 +1313,7 @@ class WebViewPool(
                 val u = url.orEmpty()
                 if (u.isNotBlank() && !u.startsWith("about:")) {
                     cancelPendingPermissionsForTab(tabId, onlyIfOriginMismatchWithUrl = u)
+                    clearTemporaryGrantsOnNavigation(tabId, u)
                 }
                 if (recoveryShownForTabUrl[tabId] != u) {
                     recoveryShownForTabUrl.remove(tabId)
@@ -1370,6 +1431,7 @@ class WebViewPool(
                         view.evaluateJavascript(FingerprintShield.buildPermissionsBridgeScript(), null)
                         val notifJsState = currentNotificationJsState(tabId, finishedOrigin)
                         view.evaluateJavascript(FingerprintShield.buildNotificationBridgeScript(notifJsState), null)
+                        view.evaluateJavascript(BLOB_DOWNLOAD_HOOK_JS, null)
                     }
                     injectMatchingExtensions(view, u, ExtensionRunAt.DOCUMENT_END)
                 }
@@ -1775,8 +1837,36 @@ class WebViewPool(
         else -> null
     }
 
+    private fun recordTemporaryGrant(tabId: Long, origin: String, categoryCode: String) {
+        val set = temporarySessionGrants.getOrPut(tabId) {
+            Collections.synchronizedSet(mutableSetOf())
+        }
+        set.add("$origin|$categoryCode")
+    }
+
+    private fun hasTemporarySessionGrant(tabId: Long, origin: String, categoryCode: String): Boolean =
+        temporarySessionGrants[tabId]?.contains("$origin|$categoryCode") == true
+
+    private fun clearTemporaryGrantsOnNavigation(tabId: Long, newUrl: String) {
+        val set = temporarySessionGrants[tabId]
+        if (set != null && set.isNotEmpty()) {
+            synchronized(set) {
+                set.removeAll { entry ->
+                    val entryOrigin = entry.substringBefore('|')
+                    !SitePermissionOriginValidator.isSameOrigin(entryOrigin, newUrl)
+                }
+            }
+            if (set.isEmpty()) temporarySessionGrants.remove(tabId)
+        }
+        val prevUrl = lastMainFrameUrl[tabId]
+        if (!prevUrl.isNullOrBlank() && !SitePermissionOriginValidator.isSameOrigin(prevUrl, newUrl)) {
+            activeMicGrantTabs.remove(tabId)
+        }
+    }
+
     private fun handleWebPermissionRequest(tabId: Long, request: PermissionRequest) {
-        if (!pool.containsKey(tabId)) {
+        val wv = pool[tabId]
+        if (wv == null || isInstanceDestroyed(wv)) {
             runCatching { request.deny() }
             return
         }
@@ -1800,19 +1890,62 @@ class WebViewPool(
             return
         }
 
+        val requestsMic = PermissionRequest.RESOURCE_AUDIO_CAPTURE in resources
+        if (requestsMic) {
+            val micDiag = callbacks.onDiagnoseMicrophone(
+                tabId = tabId,
+                originUrl = originInfo.origin,
+                ownBrowserHasActiveMic = tabId in activeMicGrantTabs
+            )
+            when (micDiag.status) {
+                MicrophoneDiagnosticStatus.INVALID_ORIGIN,
+                MicrophoneDiagnosticStatus.UNTRUSTED_ORIGIN,
+                MicrophoneDiagnosticStatus.INSECURE_HTTP,
+                MicrophoneDiagnosticStatus.NO_HARDWARE,
+                MicrophoneDiagnosticStatus.PRIVACY_CONTROLS_DISABLED,
+                MicrophoneDiagnosticStatus.SITE_BLOCKED,
+                MicrophoneDiagnosticStatus.ANDROID_PERM_PERMANENTLY_DENIED,
+                MicrophoneDiagnosticStatus.MIC_IN_USE -> {
+                    NativeBridge.recordSecurityEvent(
+                        "PERMISSION",
+                        "denied_mic origin=${originInfo.origin} status=${micDiag.status.code}"
+                    )
+                    runCatching { request.deny() }
+                    callbacks.onPermissionDeniedNotice(
+                        tabId = tabId,
+                        originUrl = originInfo.origin,
+                        categories = listOf(SitePermissionCategory.MICROPHONE),
+                        reason = micDiag.status.code
+                    )
+                    return
+                }
+                MicrophoneDiagnosticStatus.READY,
+                MicrophoneDiagnosticStatus.PROMPT_SITE,
+                MicrophoneDiagnosticStatus.PROMPT_ANDROID -> Unit
+            }
+        }
+
         val categories = linkedSetOf<SitePermissionCategory>()
         val missingAndroid = linkedSetOf<String>()
         var allAllow = true
+        var audioApproved = false
+        var videoApproved = false
+        var protectedMediaApproved = false
 
         for ((res, pair) in mapped) {
             val (permCode, androidGranted) = pair!!
             SitePermissionCategory.fromCode(permCode)?.let { categories.add(it) }
-            val outcome = callbacks.onEvaluateSitePermission(
-                tabId = tabId,
-                originUrl = originInfo.origin,
-                permissionCode = permCode,
-                androidRuntimeGranted = androidGranted
-            )
+            val tempAllowed = hasTemporarySessionGrant(tabId, originInfo.origin, permCode)
+            val outcome = if (tempAllowed && androidGranted) {
+                SitePermissionPolicyOutcome(PolicyAction.ALLOW, originInfo.origin, "temporary_session_grant")
+            } else {
+                callbacks.onEvaluateSitePermission(
+                    tabId = tabId,
+                    originUrl = originInfo.origin,
+                    permissionCode = permCode,
+                    androidRuntimeGranted = androidGranted
+                )
+            }
             when (outcome.action) {
                 PolicyAction.DENY, PolicyAction.UNSUPPORTED -> {
                     NativeBridge.recordSecurityEvent("PERMISSION", "denied origin=${originInfo.origin} reason=${outcome.reason}")
@@ -1825,7 +1958,13 @@ class WebViewPool(
                     )
                     return
                 }
-                PolicyAction.ALLOW -> Unit
+                PolicyAction.ALLOW -> {
+                    when (res) {
+                        PermissionRequest.RESOURCE_AUDIO_CAPTURE -> audioApproved = androidGranted
+                        PermissionRequest.RESOURCE_VIDEO_CAPTURE -> videoApproved = androidGranted
+                        PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID -> protectedMediaApproved = true
+                    }
+                }
                 PolicyAction.PROMPT_SITE, PolicyAction.PROMPT_ANDROID -> {
                     allAllow = false
                     if (!androidGranted) {
@@ -1839,7 +1978,20 @@ class WebViewPool(
         }
 
         if (allAllow) {
-            runCatching { request.grant(resources.toTypedArray()) }
+            val approvedResources = filterApprovedMediaResources(
+                requestedResources = resources,
+                audioApproved = audioApproved,
+                videoApproved = videoApproved,
+                protectedMediaApproved = protectedMediaApproved
+            )
+            if (approvedResources.isEmpty()) {
+                runCatching { request.deny() }
+                return
+            }
+            if (PermissionRequest.RESOURCE_AUDIO_CAPTURE in approvedResources) {
+                activeMicGrantTabs.add(tabId)
+            }
+            runCatching { request.grant(approvedResources.toTypedArray()) }
                 .onFailure { runCatching { request.deny() } }
             return
         }
@@ -1848,6 +2000,9 @@ class WebViewPool(
         val topUrl = pool[tabId]?.url?.takeIf { UrlSanitizer.isSafeWebUrl(it) }
             ?: lastMainFrameUrl[tabId].orEmpty()
         val topOrigin = SitePermissionOriginValidator.canonicalize(topUrl)?.origin ?: originInfo.origin
+        val currentSitePolicy = categories.firstOrNull()?.let { cat ->
+            callbacks.onSitePermissionState(tabId, originInfo.origin, cat)
+        } ?: PermissionState.ASK
         val reqId = permissionSeq.incrementAndGet()
         activePermissions[reqId] = ActiveWebPermission.Media(
             requestId = reqId,
@@ -1869,7 +2024,8 @@ class WebViewPool(
                 promptType = WebPermissionPromptType.MEDIA_CAPTURE,
                 categories = categories.toList(),
                 requestedResources = resources,
-                missingAndroidPermissions = missingAndroid.toList()
+                missingAndroidPermissions = missingAndroid.toList(),
+                currentSiteState = currentSitePolicy
             )
         )
     }
@@ -1990,6 +2146,9 @@ class WebViewPool(
                 SitePermissionCategory.CLIPBOARD -> true
                 else -> false
             }
+            if (androidGranted && hasTemporarySessionGrant(tabId, effectiveInfo.origin, category.code)) {
+                return "granted"
+            }
             val outcome = callbacks.onEvaluateSitePermission(
                 tabId = tabId,
                 originUrl = effectiveInfo.origin,
@@ -2046,6 +2205,297 @@ class WebViewPool(
             if (originUrl.isBlank()) return
             SiteNotificationDispatcher.closeNotification(context, originUrl, tag.orEmpty())
         }
+    }
+
+    private data class DownloadNameHint(val fileName: String, val recordedAtMs: Long)
+
+    private class ActiveBlobCapture(
+        val tabId: Long,
+        val token: String,
+        val blobUrl: String,
+        val contentDisposition: String?,
+        val fallbackMimeType: String?,
+        val referer: String?,
+        val isPrivate: Boolean,
+        val tempFile: java.io.File
+    ) {
+        val lock = Any()
+        var out: java.io.BufferedOutputStream? = null
+        var mimeType: String = fallbackMimeType.orEmpty()
+        var bytesWritten: Long = 0L
+        var finished: Boolean = false
+    }
+
+    private val downloadNameHints = java.util.concurrent.ConcurrentHashMap<Long, MutableMap<String, DownloadNameHint>>()
+    private val activeBlobCaptures = java.util.concurrent.ConcurrentHashMap<String, ActiveBlobCapture>()
+
+    private fun recordDownloadNameHint(tabId: Long, rawHref: String?, rawName: String?) {
+        val href = rawHref?.trim().orEmpty()
+        val name = rawName?.trim().orEmpty()
+        if (href.isEmpty() || name.isEmpty()) return
+        val key = href.take(260)
+        val map = downloadNameHints.computeIfAbsent(tabId) {
+            java.util.Collections.synchronizedMap(LinkedHashMap())
+        }
+        val now = System.currentTimeMillis()
+        synchronized(map) {
+            val iter = map.entries.iterator()
+            while (iter.hasNext()) {
+                if (now - iter.next().value.recordedAtMs > 30_000L) iter.remove()
+            }
+            while (map.size >= 20) {
+                val first = map.entries.firstOrNull() ?: break
+                map.remove(first.key)
+            }
+            map[key] = DownloadNameHint(AppDownloadManager.sanitizeFileName(name), now)
+        }
+    }
+
+    private fun consumeDownloadNameHint(tabId: Long, rawUrl: String): String? {
+        val map = downloadNameHints[tabId] ?: return null
+        val key = rawUrl.trim().take(260)
+        val now = System.currentTimeMillis()
+        synchronized(map) {
+            val exact = map.remove(key)
+            if (exact != null && now - exact.recordedAtMs <= 30_000L) return exact.fileName
+            val latest = map.entries.lastOrNull { now - it.value.recordedAtMs <= 5_000L } ?: return null
+            if (rawUrl.startsWith("blob:", ignoreCase = true) || rawUrl.startsWith("data:", ignoreCase = true)) {
+                map.remove(latest.key)
+                return latest.value.fileName
+            }
+            return null
+        }
+    }
+
+    private fun startBlobDownloadCapture(
+        tabId: Long,
+        wv: WebView,
+        blobUrl: String,
+        contentDisposition: String?,
+        mimeType: String?,
+        referer: String?,
+        isPrivate: Boolean
+    ) {
+        if (!isWebViewAlive(tabId, wv)) return
+        val stagingDir = java.io.File(context.cacheDir, "blob_downloads").apply {
+            if (!exists()) mkdirs()
+        }
+        val token = java.util.UUID.randomUUID().toString()
+        val tempFile = java.io.File(stagingDir, "$token.tmp")
+        val capture = ActiveBlobCapture(
+            tabId = tabId,
+            token = token,
+            blobUrl = blobUrl,
+            contentDisposition = contentDisposition,
+            fallbackMimeType = mimeType,
+            referer = referer,
+            isPrivate = isPrivate,
+            tempFile = tempFile
+        )
+        activeBlobCaptures[token] = capture
+        val js = buildBlobFetchScript(blobUrl, token, AppDownloadManager.MAX_BLOB_DOWNLOAD_BYTES)
+        wv.evaluateJavascript(js, null)
+    }
+
+    private fun abortBlobCapture(token: String, reason: String?) {
+        val capture = activeBlobCaptures.remove(token) ?: return
+        synchronized(capture.lock) {
+            if (capture.finished) return
+            capture.finished = true
+            runCatching { capture.out?.close() }
+            capture.out = null
+            runCatching { capture.tempFile.delete() }
+        }
+        if (reason != null) {
+            mainHandler.post {
+                callbacks.onBlobDownloadFailed(capture.tabId, capture.blobUrl, reason)
+            }
+        }
+    }
+
+    private inner class BlobDownloadJsBridge(private val tabId: Long) {
+        @JavascriptInterface
+        fun recordDownloadName(href: String?, fileName: String?) {
+            if (!pool.containsKey(tabId)) return
+            recordDownloadNameHint(tabId, href, fileName)
+        }
+
+        @JavascriptInterface
+        fun onStart(token: String?, mimeType: String?, totalBytes: Double) {
+            val cleanToken = token?.trim().orEmpty()
+            val capture = activeBlobCaptures[cleanToken] ?: return
+            if (capture.tabId != tabId) return
+            if (totalBytes > AppDownloadManager.MAX_BLOB_DOWNLOAD_BYTES.toDouble()) {
+                abortBlobCapture(cleanToken, "File exceeds 64 MB limit")
+                return
+            }
+            synchronized(capture.lock) {
+                if (capture.finished) return
+                val cleanMime = mimeType?.trim().orEmpty()
+                if (cleanMime.isNotEmpty() && cleanMime != "application/octet-stream") {
+                    capture.mimeType = cleanMime
+                }
+                runCatching {
+                    capture.out = java.io.BufferedOutputStream(java.io.FileOutputStream(capture.tempFile), 32 * 1024)
+                }.onFailure { err ->
+                    abortBlobCapture(cleanToken, err.message ?: "Cannot create temp file")
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun onChunk(token: String?, base64Chunk: String?) {
+            val cleanToken = token?.trim().orEmpty()
+            val capture = activeBlobCaptures[cleanToken] ?: return
+            if (capture.tabId != tabId || base64Chunk.isNullOrEmpty()) return
+            val bytes = runCatching {
+                android.util.Base64.decode(base64Chunk, android.util.Base64.DEFAULT)
+            }.getOrNull() ?: run {
+                abortBlobCapture(cleanToken, "Corrupt download stream")
+                return
+            }
+            synchronized(capture.lock) {
+                if (capture.finished) return
+                val nextSize = capture.bytesWritten + bytes.size.toLong()
+                if (nextSize > AppDownloadManager.MAX_BLOB_DOWNLOAD_BYTES) {
+                    abortBlobCapture(cleanToken, "File exceeds 64 MB limit")
+                    return
+                }
+                val stream = capture.out ?: runCatching {
+                    java.io.BufferedOutputStream(java.io.FileOutputStream(capture.tempFile), 32 * 1024).also {
+                        capture.out = it
+                    }
+                }.getOrElse { err ->
+                    abortBlobCapture(cleanToken, err.message ?: "Cannot write temp file")
+                    return
+                }
+                runCatching {
+                    stream.write(bytes)
+                    capture.bytesWritten = nextSize
+                }.onFailure { err ->
+                    abortBlobCapture(cleanToken, err.message ?: "Storage write failed")
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun onFinish(token: String?) {
+            val cleanToken = token?.trim().orEmpty()
+            val capture = activeBlobCaptures.remove(cleanToken) ?: return
+            if (capture.tabId != tabId) return
+            val sizeWritten: Long
+            synchronized(capture.lock) {
+                if (capture.finished) return
+                capture.finished = true
+                runCatching {
+                    capture.out?.flush()
+                    capture.out?.close()
+                }
+                capture.out = null
+                sizeWritten = capture.bytesWritten
+            }
+            if (!capture.tempFile.exists() || sizeWritten <= 0L) {
+                runCatching { capture.tempFile.delete() }
+                mainHandler.post {
+                    callbacks.onBlobDownloadFailed(capture.tabId, capture.blobUrl, "Empty file")
+                }
+                return
+            }
+            val resolvedMime = capture.mimeType.ifBlank { "application/octet-stream" }
+            val suggested = AppDownloadManager.guessFileName(
+                url = capture.blobUrl,
+                contentDisposition = capture.contentDisposition,
+                mimeType = resolvedMime
+            )
+            mainHandler.post {
+                callbacks.onBlobDownloadCaptured(
+                    tabId = capture.tabId,
+                    blobUrl = capture.blobUrl,
+                    stagedFilePath = capture.tempFile.absolutePath,
+                    suggestedFileName = suggested,
+                    mimeType = resolvedMime,
+                    sizeBytes = sizeWritten,
+                    referer = capture.referer,
+                    isPrivate = capture.isPrivate
+                )
+            }
+        }
+
+        @JavascriptInterface
+        fun onError(token: String?, reason: String?) {
+            val cleanToken = token?.trim().orEmpty()
+            val capture = activeBlobCaptures[cleanToken] ?: return
+            if (capture.tabId != tabId) return
+            abortBlobCapture(cleanToken, reason?.take(120) ?: "Failed to read blob")
+        }
+    }
+
+    private fun buildBlobFetchScript(blobUrl: String, token: String, maxBytes: Long): String {
+        val escapedUrl = org.json.JSONObject.quote(blobUrl)
+        val escapedToken = org.json.JSONObject.quote(token)
+        return """
+            (function() {
+                var bridge = window.__rwBlobBridge;
+                if (!bridge) return;
+                var url = $escapedUrl;
+                var token = $escapedToken;
+                var maxBytes = $maxBytes;
+                var chunkSize = 262144;
+                function streamBlob(blob) {
+                    if (!blob) { bridge.onError(token, "Blob unavailable"); return; }
+                    if (blob.size > maxBytes) { bridge.onError(token, "File exceeds 64 MB limit"); return; }
+                    bridge.onStart(token, blob.type || "application/octet-stream", blob.size || 0);
+                    var offset = 0;
+                    function next() {
+                        if (offset >= blob.size) { bridge.onFinish(token); return; }
+                        var end = Math.min(offset + chunkSize, blob.size);
+                        var slice = blob.slice(offset, end);
+                        var reader = new FileReader();
+                        reader.onloadend = function() {
+                            try {
+                                var res = reader.result || "";
+                                var idx = typeof res === "string" ? res.indexOf(",") : -1;
+                                if (idx < 0) { bridge.onError(token, "Read error"); return; }
+                                bridge.onChunk(token, res.substring(idx + 1));
+                                offset = end;
+                                next();
+                            } catch (e) {
+                                bridge.onError(token, String(e || "Chunk error"));
+                            }
+                        };
+                        reader.onerror = function() { bridge.onError(token, "FileReader error"); };
+                        reader.readAsDataURL(slice);
+                    }
+                    next();
+                }
+                function viaXhr() {
+                    try {
+                        var xhr = new XMLHttpRequest();
+                        xhr.open("GET", url, true);
+                        xhr.responseType = "blob";
+                        xhr.onload = function() {
+                            if (xhr.status === 0 || (xhr.status >= 200 && xhr.status < 300)) {
+                                streamBlob(xhr.response);
+                            } else {
+                                bridge.onError(token, "HTTP " + xhr.status);
+                            }
+                        };
+                        xhr.onerror = function() { bridge.onError(token, "XHR error"); };
+                        xhr.send();
+                    } catch (e) {
+                        bridge.onError(token, String(e || "XHR exception"));
+                    }
+                }
+                if (typeof fetch === "function") {
+                    fetch(url).then(function(r) {
+                        if (!r.ok) throw new Error("HTTP " + r.status);
+                        return r.blob();
+                    }).then(streamBlob).catch(function() { viaXhr(); });
+                } else {
+                    viaXhr();
+                }
+            })();
+        """.trimIndent()
     }
 
     private fun currentNotificationJsState(tabId: Long, canonicalOrigin: String): String {
@@ -2144,7 +2594,11 @@ class WebViewPool(
         }
     }
 
-    fun resolvePendingPermission(requestId: Long, granted: Boolean) {
+    fun resolvePendingPermission(
+        requestId: Long,
+        granted: Boolean,
+        persistChoice: Boolean = false
+    ) {
         val handle = activePermissions.remove(requestId) ?: return
         val runOnMain = {
             val wv = pool[handle.tabId]
@@ -2159,23 +2613,76 @@ class WebViewPool(
 
             when (handle) {
                 is ActiveWebPermission.Media -> {
-                    val hasAllOs = handle.categories.all { cat ->
-                        when (cat) {
-                            SitePermissionCategory.CAMERA -> hasAndroidPermission(Manifest.permission.CAMERA)
-                            SitePermissionCategory.MICROPHONE -> hasAndroidPermission(Manifest.permission.RECORD_AUDIO)
-                            else -> true
+                    val audioRequested = PermissionRequest.RESOURCE_AUDIO_CAPTURE in handle.resources
+                    val videoRequested = PermissionRequest.RESOURCE_VIDEO_CAPTURE in handle.resources
+                    val drmRequested = PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID in handle.resources
+                    val audioPermOk = !audioRequested || hasAndroidPermission(Manifest.permission.RECORD_AUDIO)
+                    val videoPermOk = !videoRequested || hasAndroidPermission(Manifest.permission.CAMERA)
+
+                    val micBlockedReason: String? = if (finalGranted && audioRequested && audioPermOk) {
+                        when {
+                            !MicrophoneEnvironmentInspector.hasMicrophoneHardware(context) ->
+                                MicrophoneDiagnosticStatus.NO_HARDWARE.code
+                            MicrophoneEnvironmentInspector.isMicrophonePrivacySilenced(context) ->
+                                MicrophoneDiagnosticStatus.PRIVACY_CONTROLS_DISABLED.code
+                            MicrophoneEnvironmentInspector.isMicrophoneBusyByOtherApp(
+                                context,
+                                ownBrowserHasActiveMic = handle.tabId in activeMicGrantTabs
+                            ) -> MicrophoneDiagnosticStatus.MIC_IN_USE.code
+                            else -> null
                         }
+                    } else {
+                        null
                     }
-                    if (finalGranted && hasAllOs) {
-                        runCatching { handle.request.grant(handle.resources.toTypedArray()) }
+
+                    val approvedResources = if (finalGranted && micBlockedReason == null) {
+                        filterApprovedMediaResources(
+                            requestedResources = handle.resources,
+                            audioApproved = audioRequested && audioPermOk,
+                            videoApproved = videoRequested && videoPermOk,
+                            protectedMediaApproved = drmRequested && !callbacks.isTabPrivate(handle.tabId)
+                        )
+                    } else {
+                        emptyList()
+                    }
+
+                    if (approvedResources.isNotEmpty() && (!audioRequested || audioPermOk) && (!videoRequested || videoPermOk)) {
+                        if (!persistChoice) {
+                            handle.categories.forEach { cat ->
+                                recordTemporaryGrant(handle.tabId, handle.origin, cat.code)
+                            }
+                        }
+                        if (PermissionRequest.RESOURCE_AUDIO_CAPTURE in approvedResources) {
+                            activeMicGrantTabs.add(handle.tabId)
+                        }
+                        runCatching { handle.request.grant(approvedResources.toTypedArray()) }
                             .onFailure { runCatching { handle.request.deny() } }
+                        wv?.takeIf { !isInstanceDestroyed(it) }?.evaluateJavascript(
+                            "window.__rwRefreshPermStatuses && window.__rwRefreshPermStatuses();",
+                            null
+                        )
                     } else {
                         runCatching { handle.request.deny() }
+                        if (micBlockedReason != null) {
+                            callbacks.onPermissionDeniedNotice(
+                                tabId = handle.tabId,
+                                originUrl = handle.origin,
+                                categories = listOf(SitePermissionCategory.MICROPHONE),
+                                reason = micBlockedReason
+                            )
+                        }
                     }
                 }
                 is ActiveWebPermission.Geolocation -> {
                     if (finalGranted && hasAnyLocationPermission()) {
+                        if (!persistChoice) {
+                            recordTemporaryGrant(handle.tabId, handle.origin, SitePermissionCategory.LOCATION.code)
+                        }
                         runCatching { handle.callback.invoke(handle.rawOrigin, true, false) }
+                        wv?.takeIf { !isInstanceDestroyed(it) }?.evaluateJavascript(
+                            "window.__rwRefreshPermStatuses && window.__rwRefreshPermStatuses();",
+                            null
+                        )
                     } else {
                         runCatching { handle.callback.invoke(handle.rawOrigin, false, false) }
                     }
@@ -2192,7 +2699,11 @@ class WebViewPool(
                 }
                 is ActiveWebPermission.Notifications -> {
                     val hasOs = SiteNotificationDispatcher.hasRuntimeNotificationPermission(context)
-                    val result = if (finalGranted && hasOs) "granted" else "denied"
+                    val grantedNotif = finalGranted && hasOs
+                    if (grantedNotif && !persistChoice) {
+                        recordTemporaryGrant(handle.tabId, handle.origin, SitePermissionCategory.NOTIFICATIONS.code)
+                    }
+                    val result = if (grantedNotif) "granted" else "denied"
                     resolveJsNotificationCallback(handle.tabId, handle.jsCallbackId, result)
                 }
             }
@@ -2548,6 +3059,65 @@ class WebViewPool(
     )
 
     companion object {
+        /**
+         * Passive `<a download>` filename recorder: observes real clicks and programmatic
+         * `HTMLAnchorElement.prototype.click()` without calling preventDefault or modifying
+         * page behavior so sites like ChatGPT keep their exact file names (e.g. `skill-v1.2.md`).
+         */
+        const val BLOB_DOWNLOAD_HOOK_JS: String = """
+            (function() {
+                try {
+                    if (window.__rwBlobHooked) return;
+                    window.__rwBlobHooked = true;
+                    function reportAnchor(el) {
+                        if (!el || !el.getAttribute) return;
+                        var bridge = window.__rwBlobBridge;
+                        if (!bridge || typeof bridge.recordDownloadName !== "function") return;
+                        var name = el.getAttribute("download") || el.download || "";
+                        var href = el.href || el.getAttribute("href") || "";
+                        if (name && href) {
+                            bridge.recordDownloadName(String(href), String(name));
+                        }
+                    }
+                    document.addEventListener("click", function(ev) {
+                        var t = ev && ev.target;
+                        if (t && typeof t.closest === "function") {
+                            var a = t.closest("a[download]");
+                            if (a) reportAnchor(a);
+                        }
+                    }, true);
+                    if (typeof HTMLAnchorElement !== "undefined" && HTMLAnchorElement.prototype && HTMLAnchorElement.prototype.click) {
+                        var origClick = HTMLAnchorElement.prototype.click;
+                        HTMLAnchorElement.prototype.click = function() {
+                            try { reportAnchor(this); } catch (_) {}
+                            return origClick.apply(this, arguments);
+                        };
+                    }
+                } catch (_) {}
+            })();
+        """
+
+        fun filterApprovedMediaResources(
+            requestedResources: List<String>,
+            audioApproved: Boolean,
+            videoApproved: Boolean,
+            protectedMediaApproved: Boolean
+        ): List<String> {
+            if (requestedResources.isEmpty()) return emptyList()
+            val approved = ArrayList<String>(requestedResources.size)
+            for (res in requestedResources) {
+                when (res) {
+                    PermissionRequest.RESOURCE_AUDIO_CAPTURE ->
+                        if (audioApproved) approved.add(res)
+                    PermissionRequest.RESOURCE_VIDEO_CAPTURE ->
+                        if (videoApproved) approved.add(res)
+                    PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID ->
+                        if (protectedMediaApproved) approved.add(res)
+                }
+            }
+            return approved
+        }
+
         fun estimateDataSaverBlockedBytes(
             rawUrl: String,
             fetchDest: String = "",
@@ -2859,39 +3429,88 @@ class WebViewPool(
         }
     }
 
-    fun extractTranslatableTextNodes(tabId: Long, onResult: (List<String>) -> Unit) {
+    fun extractPageTranslationPayload(tabId: Long, onResult: (DomTextNodeBatch) -> Unit) {
+        val empty = DomTextNodeBatch(emptyList(), "", 0, 0, truncated = false, hasDynamicPending = false)
         val wv = pool[tabId]
-        if (wv == null) {
-            onResult(emptyList())
+        if (wv == null || destroyedIdentityHashes.contains(System.identityHashCode(wv))) {
+            onResult(empty)
             return
         }
         runCatching {
-            wv.evaluateJavascript(PageTranslator.EXTRACT_TEXT_NODES_JS) { raw ->
-                onResult(PageTranslator.decodeExtractedJsonStrings(raw))
+            wv.evaluateJavascript(PageTranslator.EXTRACT_PAGE_V2_JS) { raw ->
+                onResult(PageTranslator.decodePageExtractionPayload(raw))
             }
         }.onFailure {
-            onResult(emptyList())
+            onResult(empty)
         }
     }
 
-    fun applyTranslatedTextNodes(tabId: Long, translatedTexts: List<String>, onResult: (Int) -> Unit = {}) {
+    fun extractTranslatableTextNodes(tabId: Long, onResult: (List<String>) -> Unit) {
+        extractPageTranslationPayload(tabId) { batch -> onResult(batch.items) }
+    }
+
+    fun applyTranslatedTextNodes(
+        tabId: Long,
+        translatedTexts: List<String>,
+        startIndex: Int = 0,
+        onResult: (Int) -> Unit = {}
+    ) {
         val wv = pool[tabId]
-        if (wv == null || translatedTexts.isEmpty()) {
+        if (wv == null || destroyedIdentityHashes.contains(System.identityHashCode(wv)) || translatedTexts.isEmpty()) {
             onResult(0)
             return
         }
         runCatching {
-            wv.evaluateJavascript(PageTranslator.buildApplyTranslationsJs(translatedTexts)) { raw ->
-                onResult(raw?.trim()?.toIntOrNull() ?: translatedTexts.size)
+            wv.evaluateJavascript(PageTranslator.buildApplyTranslationsJs(translatedTexts, startIndex)) { raw ->
+                onResult(raw?.trim()?.toIntOrNull() ?: 0)
             }
         }.onFailure {
             onResult(0)
+        }
+    }
+
+    fun startDynamicTranslationObserver(tabId: Long, onResult: (Boolean) -> Unit = {}) {
+        val wv = pool[tabId]
+        if (wv == null || destroyedIdentityHashes.contains(System.identityHashCode(wv))) {
+            onResult(false)
+            return
+        }
+        runCatching {
+            wv.evaluateJavascript(PageTranslator.START_DYNAMIC_OBSERVER_JS) { raw ->
+                onResult(raw?.trim() == "1")
+            }
+        }.onFailure {
+            onResult(false)
+        }
+    }
+
+    fun stopDynamicTranslationObserver(tabId: Long) {
+        val wv = pool[tabId] ?: return
+        if (destroyedIdentityHashes.contains(System.identityHashCode(wv))) return
+        runCatching {
+            wv.evaluateJavascript(PageTranslator.STOP_DYNAMIC_OBSERVER_JS, null)
+        }
+    }
+
+    fun drainDynamicTranslationNodes(tabId: Long, onResult: (Int, List<String>) -> Unit) {
+        val wv = pool[tabId]
+        if (wv == null || destroyedIdentityHashes.contains(System.identityHashCode(wv))) {
+            onResult(0, emptyList())
+            return
+        }
+        runCatching {
+            wv.evaluateJavascript(PageTranslator.DRAIN_DYNAMIC_NODES_JS) { raw ->
+                val pair = PageTranslator.decodeDynamicNodesPayload(raw)
+                onResult(pair.first, pair.second)
+            }
+        }.onFailure {
+            onResult(0, emptyList())
         }
     }
 
     fun restoreOriginalPageTranslation(tabId: Long, onResult: () -> Unit = {}) {
         val wv = pool[tabId]
-        if (wv == null) {
+        if (wv == null || destroyedIdentityHashes.contains(System.identityHashCode(wv))) {
             onResult()
             return
         }
@@ -2918,6 +3537,11 @@ class WebViewPool(
         recoveryShownForTabUrl.remove(tabId)
         pendingScrollRestore.remove(tabId)
         continueCacheModeOverride.remove(tabId)
+        temporarySessionGrants.remove(tabId)
+        activeMicGrantTabs.remove(tabId)
+        downloadNameHints.remove(tabId)
+        val staleTokens = activeBlobCaptures.entries.filter { it.value.tabId == tabId }.map { it.key }
+        staleTokens.forEach { abortBlobCapture(it, reason = null) }
         contextWrappers.remove(tabId)?.baseContext = context.applicationContext
         themedWrappers.remove(tabId)
     }
@@ -2940,6 +3564,8 @@ class WebViewPool(
             }
             applyRendererPriority(wv, isActive = false)
             runCatching { wv.removeJavascriptInterface("__rwNotifBridge") }
+            runCatching { wv.removeJavascriptInterface("__rwPermBridge") }
+            runCatching { wv.removeJavascriptInterface("__rwBlobBridge") }
             wv.setDownloadListener(null)
             wv.setOnTouchListener(null)
             wv.setOnLongClickListener(null)

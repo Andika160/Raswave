@@ -66,6 +66,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.core.AppLanguage
 import com.example.core.BrowserViewModel
 import com.example.core.DefaultBrowserHelper
+import com.example.core.MicrophoneEnvironmentInspector
 import com.example.core.ScreenRoute
 import com.example.core.ThemeMode
 import com.example.core.WebFileChooserRequest
@@ -79,6 +80,7 @@ import com.example.ui.screens.ExtensionsScreen
 import com.example.ui.screens.GithubReleaseUpdateDialog
 import com.example.ui.screens.HistoryScreen
 import com.example.ui.screens.MemorySaverScreen
+import com.example.ui.screens.PermissionDiagnosticDialog
 import com.example.ui.screens.PrivacyDashboardScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.ShieldsBottomSheet
@@ -342,11 +344,29 @@ class MainActivity : ComponentActivity() {
                 val siteAndroidPermissionLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.RequestMultiplePermissions()
                 ) { grantedMap ->
-                    viewModel.onAndroidPermissionsResultForPrompt(grantedMap)
+                    val permanentlyDenied = grantedMap.entries
+                        .filter { (perm, granted) ->
+                            !granted &&
+                                ContextCompat.checkSelfPermission(context, perm) != PackageManager.PERMISSION_GRANTED &&
+                                MicrophoneEnvironmentInspector.isRuntimePermissionPermanentlyDenied(
+                                    activity = this@MainActivity,
+                                    context = context,
+                                    permission = perm
+                                )
+                        }
+                        .map { it.key }
+                        .toSet()
+                    viewModel.onAndroidPermissionsResultForPrompt(
+                        grantedMap = grantedMap,
+                        permanentlyDeniedPermissions = permanentlyDenied
+                    )
                 }
 
                 LaunchedEffect(state.pendingAndroidPermissionGrant) {
                     val grant = state.pendingAndroidPermissionGrant ?: return@LaunchedEffect
+                    grant.requiredAndroidPermissions.forEach { perm ->
+                        MicrophoneEnvironmentInspector.markRuntimePermissionRequested(context, perm)
+                    }
                     runCatching {
                         siteAndroidPermissionLauncher.launch(grant.requiredAndroidPermissions.toTypedArray())
                     }.onFailure {
@@ -490,6 +510,8 @@ class MainActivity : ComponentActivity() {
                                     onTranslatePage = { targetLang -> viewModel.translateActiveTab(targetLangCode = targetLang) },
                                     onUndoTranslation = { viewModel.undoTabTranslation() },
                                     onDismissTranslateBar = { viewModel.dismissTranslateBar() },
+                                    onCancelTranslation = { viewModel.cancelTranslation() },
+                                    onToggleRememberTranslateLang = viewModel::setRememberTranslateTargetLang,
                                     onSelectReaderTheme = viewModel::setReaderTheme,
                                     onAdjustReaderFontSize = viewModel::adjustReaderFontSize,
                                     onExitReaderMode = viewModel::activateReaderMode
@@ -707,6 +729,19 @@ class MainActivity : ComponentActivity() {
                     WebPermissionPromptOverlay(
                         prompt = prompt,
                         onRespond = viewModel::respondToWebPermissionPrompt
+                    )
+                }
+
+                state.permissionDiagnosticAlert?.let { alert ->
+                    PermissionDiagnosticDialog(
+                        alert = alert,
+                        onOpenAppSettings = {
+                            viewModel.dismissPermissionDiagnosticAlert()
+                            runCatching {
+                                startActivity(MicrophoneEnvironmentInspector.createAppSettingsIntent(this@MainActivity))
+                            }
+                        },
+                        onDismiss = viewModel::dismissPermissionDiagnosticAlert
                     )
                 }
 

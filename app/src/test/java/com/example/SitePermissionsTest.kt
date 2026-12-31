@@ -11,12 +11,17 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import android.Manifest
+import android.webkit.PermissionRequest
 import com.example.core.AppLanguage
 import com.example.core.BrowserDatabase
 import com.example.core.BrowserSettings
 import com.example.core.BrowserUiState
 import com.example.core.BrowserViewModel
+import com.example.core.MicrophoneDiagnosticStatus
+import com.example.core.PendingAndroidPermissionGrant
 import com.example.core.PendingWebPermissionPrompt
+import com.example.core.PermissionDiagnosticAlert
 import com.example.core.PermissionState
 import com.example.core.PolicyAction
 import com.example.core.ProtectionLevel
@@ -28,6 +33,8 @@ import com.example.core.SitePermissionSnapshot
 import com.example.core.TabItem
 import com.example.core.WebPermissionPromptType
 import com.example.core.WebViewCapabilitySupport
+import com.example.core.WebViewPool
+import com.example.ui.screens.PermissionDiagnosticDialog
 import com.example.ui.screens.ShieldsBottomSheet
 import com.example.ui.screens.SiteSettingsScreen
 import com.example.ui.screens.WebPermissionPromptOverlay
@@ -541,5 +548,306 @@ class SitePermissionsTest {
         assertTrue(permBridgeJs.contains("'camera': 'CAMERA'"))
         assertTrue(permBridgeJs.contains("__rwRefreshPermStatuses"))
         assertTrue(permBridgeJs.contains("navigator"))
+    }
+
+    @Test
+    fun `microphone diagnostic covers first ask permanent denial hardware privacy busy and insecure http`() {
+        // 1. Website asks for mic first time -> PROMPT_SITE
+        val firstAsk = SitePermissionPolicyEngine.diagnoseMicrophone(
+            originUrl = "https://chatgpt.com/chat",
+            siteState = null,
+            defaultState = PermissionState.ASK,
+            isPrivate = false,
+            hasMicHardware = true,
+            androidPermGranted = false,
+            androidPermPermanentlyDenied = false,
+            androidPrivacyBlocked = false,
+            micInUseByOtherApp = false
+        )
+        assertEquals(MicrophoneDiagnosticStatus.PROMPT_SITE, firstAsk.status)
+        assertFalse(firstAsk.canGrantWebView)
+
+        // 2 & 5. Site ALLOW + OS granted + ready hardware -> READY
+        val ready = SitePermissionPolicyEngine.diagnoseMicrophone(
+            originUrl = "https://gemini.google.com/app",
+            siteState = PermissionState.ALLOW,
+            defaultState = PermissionState.ASK,
+            isPrivate = false,
+            hasMicHardware = true,
+            androidPermGranted = true,
+            androidPermPermanentlyDenied = false,
+            androidPrivacyBlocked = false,
+            micInUseByOtherApp = false
+        )
+        assertEquals(MicrophoneDiagnosticStatus.READY, ready.status)
+        assertTrue(ready.canGrantWebView)
+
+        // 3. Site blocked -> SITE_BLOCKED
+        val blocked = SitePermissionPolicyEngine.diagnoseMicrophone(
+            originUrl = "https://claude.ai/",
+            siteState = PermissionState.BLOCK,
+            defaultState = PermissionState.ASK,
+            isPrivate = false,
+            hasMicHardware = true,
+            androidPermGranted = true,
+            androidPermPermanentlyDenied = false,
+            androidPrivacyBlocked = false,
+            micInUseByOtherApp = false
+        )
+        assertEquals(MicrophoneDiagnosticStatus.SITE_BLOCKED, blocked.status)
+        assertFalse(blocked.canGrantWebView)
+
+        // 4. Permanently denied -> ANDROID_PERM_PERMANENTLY_DENIED with Settings CTA
+        val permDenied = SitePermissionPolicyEngine.diagnoseMicrophone(
+            originUrl = "https://chatgpt.com/",
+            siteState = PermissionState.ALLOW,
+            defaultState = PermissionState.ASK,
+            isPrivate = false,
+            hasMicHardware = true,
+            androidPermGranted = false,
+            androidPermPermanentlyDenied = true,
+            androidPrivacyBlocked = false,
+            micInUseByOtherApp = false
+        )
+        assertEquals(MicrophoneDiagnosticStatus.ANDROID_PERM_PERMANENTLY_DENIED, permDenied.status)
+        assertTrue(permDenied.shouldOpenAppSettings)
+
+        // 7. Non-HTTPS site -> INSECURE_HTTP
+        val httpDenied = SitePermissionPolicyEngine.diagnoseMicrophone(
+            originUrl = "http://voice.example.com/",
+            siteState = PermissionState.ALLOW,
+            defaultState = PermissionState.ALLOW,
+            isPrivate = false,
+            hasMicHardware = true,
+            androidPermGranted = true,
+            androidPermPermanentlyDenied = false,
+            androidPrivacyBlocked = false,
+            micInUseByOtherApp = false
+        )
+        assertEquals(MicrophoneDiagnosticStatus.INSECURE_HTTP, httpDenied.status)
+
+        // 10. Hardware unavailable, OS privacy toggle off, mic in use by other app
+        assertEquals(
+            MicrophoneDiagnosticStatus.NO_HARDWARE,
+            SitePermissionPolicyEngine.diagnoseMicrophone(
+                originUrl = "https://meet.example.com/",
+                siteState = PermissionState.ALLOW,
+                defaultState = PermissionState.ASK,
+                isPrivate = false,
+                hasMicHardware = false,
+                androidPermGranted = true,
+                androidPermPermanentlyDenied = false,
+                androidPrivacyBlocked = false,
+                micInUseByOtherApp = false
+            ).status
+        )
+        assertEquals(
+            MicrophoneDiagnosticStatus.PRIVACY_CONTROLS_DISABLED,
+            SitePermissionPolicyEngine.diagnoseMicrophone(
+                originUrl = "https://meet.example.com/",
+                siteState = PermissionState.ALLOW,
+                defaultState = PermissionState.ASK,
+                isPrivate = false,
+                hasMicHardware = true,
+                androidPermGranted = true,
+                androidPermPermanentlyDenied = false,
+                androidPrivacyBlocked = true,
+                micInUseByOtherApp = false
+            ).status
+        )
+        assertEquals(
+            MicrophoneDiagnosticStatus.MIC_IN_USE,
+            SitePermissionPolicyEngine.diagnoseMicrophone(
+                originUrl = "https://meet.example.com/",
+                siteState = PermissionState.ALLOW,
+                defaultState = PermissionState.ASK,
+                isPrivate = false,
+                hasMicHardware = true,
+                androidPermGranted = true,
+                androidPermPermanentlyDenied = false,
+                androidPrivacyBlocked = false,
+                micInUseByOtherApp = true
+            ).status
+        )
+
+        // 11. Private tab ignores inherited ALLOW unless explicitly set in session
+        assertEquals(
+            MicrophoneDiagnosticStatus.PROMPT_SITE,
+            SitePermissionPolicyEngine.diagnoseMicrophone(
+                originUrl = "https://chatgpt.com/",
+                siteState = null,
+                defaultState = PermissionState.ALLOW,
+                isPrivate = true,
+                hasMicHardware = true,
+                androidPermGranted = true,
+                androidPermPermanentlyDenied = false,
+                androidPrivacyBlocked = false,
+                micInUseByOtherApp = false
+            ).status
+        )
+    }
+
+    @Test
+    fun `webview resource filter grants strictly approved microphone resource only`() {
+        val micOnly = WebViewPool.filterApprovedMediaResources(
+            requestedResources = listOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE),
+            audioApproved = true,
+            videoApproved = false,
+            protectedMediaApproved = false
+        )
+        assertEquals(listOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE), micOnly)
+
+        // When site requested both camera & mic, never blanket-grant video if only audio is approved
+        val micApprovedVideoDenied = WebViewPool.filterApprovedMediaResources(
+            requestedResources = listOf(
+                PermissionRequest.RESOURCE_AUDIO_CAPTURE,
+                PermissionRequest.RESOURCE_VIDEO_CAPTURE
+            ),
+            audioApproved = true,
+            videoApproved = false,
+            protectedMediaApproved = false
+        )
+        assertEquals(listOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE), micApprovedVideoDenied)
+
+        // Unknown / unrequested resources are never granted
+        val unknownIgnored = WebViewPool.filterApprovedMediaResources(
+            requestedResources = listOf(PermissionRequest.RESOURCE_MIDI_SYSEX),
+            audioApproved = true,
+            videoApproved = true,
+            protectedMediaApproved = true
+        )
+        assertTrue(unknownIgnored.isEmpty())
+    }
+
+    @Test
+    fun `microphone prompt ui displays purpose remember choice status pills and permanent denial settings cta`() {
+        val prompt = PendingWebPermissionPrompt(
+            requestId = 202L,
+            tabId = 1L,
+            origin = "https://chatgpt.com",
+            host = "chatgpt.com",
+            isHttps = true,
+            isPrivate = false,
+            promptType = WebPermissionPromptType.MEDIA_CAPTURE,
+            categories = listOf(SitePermissionCategory.MICROPHONE),
+            requestedResources = listOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE),
+            missingAndroidPermissions = listOf(Manifest.permission.RECORD_AUDIO),
+            currentSiteState = PermissionState.ASK
+        )
+        var onceAllowed = false
+        var oncePersist = true
+
+        composeRule.setContent {
+            RustLightTheme(darkTheme = true, dynamicColor = false) {
+                CompositionLocalProvider(LocalAppStrings provides IndonesianStrings) {
+                    WebPermissionPromptOverlay(
+                        prompt = prompt,
+                        onRespond = { allow, persist ->
+                            onceAllowed = allow
+                            oncePersist = persist
+                        }
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithText(IndonesianStrings.permWebPromptTitleMic).assertIsDisplayed()
+        composeRule.onNodeWithText(IndonesianStrings.permWebPromptPurposeMic).assertIsDisplayed()
+        composeRule.onNodeWithText(IndonesianStrings.permWebPromptRememberChoice).assertIsDisplayed()
+        composeRule.onNodeWithText(IndonesianStrings.permStatusAsk).assertIsDisplayed()
+        composeRule.onNodeWithTag("perm_prompt_allow_once_button").performClick()
+        assertTrue(onceAllowed)
+        assertFalse(oncePersist)
+    }
+
+    @Test
+    fun `permanent denial diagnostic dialog opens app settings and prompt dismissal cancels cleanly`() {
+        var openedAppSettings = false
+        var dismissed = false
+        val alert = PermissionDiagnosticAlert(
+            originUrl = "https://gemini.google.com",
+            statusCode = MicrophoneDiagnosticStatus.ANDROID_PERM_PERMANENTLY_DENIED.code,
+            categories = listOf(SitePermissionCategory.MICROPHONE),
+            shouldOpenAppSettings = true
+        )
+
+        composeRule.setContent {
+            RustLightTheme(darkTheme = false, dynamicColor = false) {
+                CompositionLocalProvider(LocalAppStrings provides IndonesianStrings) {
+                    PermissionDiagnosticDialog(
+                        alert = alert,
+                        onOpenAppSettings = { openedAppSettings = true },
+                        onDismiss = { dismissed = true }
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("permission_diagnostic_dialog").assertIsDisplayed()
+        composeRule.onNodeWithText(IndonesianStrings.permDiagPermanentDeniedTitle).assertIsDisplayed()
+        composeRule.onNodeWithTag("permission_open_app_settings_button")
+            .assertIsDisplayed()
+            .performClick()
+        assertTrue(openedAppSettings)
+
+        // Scenario 9: ViewModel prompt cancellation & permanent denial state clearance
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val vm = BrowserViewModel(app)
+        vm.onRequestWebPermissionPrompt(
+            PendingWebPermissionPrompt(
+                requestId = 555L,
+                tabId = 1L,
+                origin = "https://claude.ai",
+                host = "claude.ai",
+                isHttps = true,
+                isPrivate = false,
+                promptType = WebPermissionPromptType.MEDIA_CAPTURE,
+                categories = listOf(SitePermissionCategory.MICROPHONE),
+                requestedResources = listOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE),
+                missingAndroidPermissions = listOf(Manifest.permission.RECORD_AUDIO)
+            )
+        )
+        assertNotNull(vm.uiState.value.pendingWebPermissionPrompt)
+        vm.onDismissWebPermissionPrompt(555L)
+        assertNull(vm.uiState.value.pendingWebPermissionPrompt)
+
+        // Scenario 6: Microphone permission change and reset in Site Settings
+        vm.setSitePermissionState("https://claude.ai", SitePermissionCategory.MICROPHONE, PermissionState.BLOCK, isPrivateTab = false)
+        assertEquals(PermissionState.BLOCK, vm.uiState.value.sitePermissionsMap["https://claude.ai"]?.microphone)
+        vm.resetSitePermissions("https://claude.ai", isPrivateTab = false)
+        assertNull(vm.uiState.value.sitePermissionsMap["https://claude.ai"])
+
+        // Scenario 4: ViewModel records PermissionDiagnosticAlert when Android reports permanent denial
+        vm.onRequestWebPermissionPrompt(
+            PendingWebPermissionPrompt(
+                requestId = 556L,
+                tabId = 1L,
+                origin = "https://claude.ai",
+                host = "claude.ai",
+                isHttps = true,
+                isPrivate = false,
+                promptType = WebPermissionPromptType.MEDIA_CAPTURE,
+                categories = listOf(SitePermissionCategory.MICROPHONE),
+                requestedResources = listOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE),
+                missingAndroidPermissions = listOf(Manifest.permission.RECORD_AUDIO)
+            )
+        )
+        vm.respondToWebPermissionPrompt(allow = true, persistChoice = true)
+        val pendingGrant = vm.uiState.value.pendingAndroidPermissionGrant
+        if (pendingGrant != null) {
+            vm.onAndroidPermissionsResultForPrompt(
+                grantedMap = mapOf(Manifest.permission.RECORD_AUDIO to false),
+                permanentlyDeniedPermissions = setOf(Manifest.permission.RECORD_AUDIO)
+            )
+            assertEquals(
+                MicrophoneDiagnosticStatus.ANDROID_PERM_PERMANENTLY_DENIED.code,
+                vm.uiState.value.permissionDiagnosticAlert?.statusCode
+            )
+            assertTrue(vm.uiState.value.permissionDiagnosticAlert?.shouldOpenAppSettings == true)
+            vm.dismissPermissionDiagnosticAlert()
+            assertNull(vm.uiState.value.permissionDiagnosticAlert)
+        }
     }
 }

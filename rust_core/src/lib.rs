@@ -68,9 +68,10 @@ pub use onboarding::{
 };
 pub use performance::{PerformanceEngine, PerformanceTuning};
 pub use permission_analyzer::{
-    analyze_download_risk, canonicalize_origin, evaluate_site_permission,
-    evaluate_site_permission_policy, is_same_origin, CanonicalOrigin, DownloadRiskReport,
-    PermissionAction, PermissionDecision, RiskLevel, SitePermissionPolicyResult,
+    analyze_download_risk, canonicalize_origin, diagnose_microphone_access,
+    evaluate_site_permission, evaluate_site_permission_policy, is_same_origin, CanonicalOrigin,
+    DownloadRiskReport, MicrophoneDiagnosticResult, MicrophoneDiagnosticStatus, PermissionAction,
+    PermissionDecision, RiskLevel, SitePermissionPolicyResult,
 };
 pub use redirect_analyzer::{analyze_redirect, RedirectAnalysis, RedirectVerdict};
 pub use security::{build_privacy_headers, classify_url_risk, UrlRisk};
@@ -79,6 +80,10 @@ pub use startup_metrics::{classify_cold_start, StartupGrade, StartupMetricsTrack
 pub use storage_policy::{evaluate_storage_policy, StorageHealth, StoragePolicyDecision};
 pub use task_scheduler::{
     evaluate_task_schedule, ScheduleAction, ScheduleDecision, TaskPriority, TaskScheduleInput,
+};
+pub use translator::{
+    chunk_text_for_translation, deduplicate_texts, lang_display_name, normalize_lang_code,
+    parse_google_translate_gtx_json, TabTranslationJob, TranslationCache, TranslationJobTracker,
 };
 pub use tracker::{
     extract_host, is_private_or_local_host, is_same_site, normalize_host, percent_decode,

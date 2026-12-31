@@ -3,6 +3,7 @@ package com.example.core
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -11,6 +12,7 @@ import android.os.Environment
 import android.os.storage.StorageManager
 import android.provider.DocumentsContract
 import android.provider.MediaStore
+import android.util.Base64
 import android.webkit.MimeTypeMap
 import androidx.core.app.NotificationCompat
 import androidx.core.content.FileProvider
@@ -373,6 +375,13 @@ class AppDownloadManager(
         private const val UI_EMIT_INTERVAL_MS = 400L
         private const val NOTIF_EMIT_INTERVAL_MS = 800L
         private const val MAX_REDIRECTS = 5
+        const val MAX_INLINE_DATA_BYTES = 25 * 1024 * 1024L
+        const val MAX_BLOB_DOWNLOAD_BYTES = 64 * 1024 * 1024L
+
+        data class ParsedDataDownload(
+            val bytes: ByteArray,
+            val mimeType: String
+        )
 
         enum class DownloadCategory {
             ALL,
@@ -495,6 +504,79 @@ class AppDownloadManager(
             return parsed.isHttps && parsed.host.isNotBlank()
         }
 
+        /**
+         * Returns true only for HTTPS-origin `blob:` URLs (`blob:https://host/...`),
+         * preserving Raswave's HTTPS-only policy while enabling modern web app downloads
+         * (e.g., ChatGPT, Claude, Gemini, GitHub, PDF/Markdown exporters).
+         */
+        fun isBlobDownloadUrl(rawUrl: String): Boolean {
+            val trimmed = rawUrl.trim()
+            if (!trimmed.startsWith("blob:", ignoreCase = true)) return false
+            val inner = trimmed.substring(5).trim()
+            return isAllowedDownloadUrl(inner)
+        }
+
+        fun isDataDownloadUrl(rawUrl: String): Boolean {
+            val trimmed = rawUrl.trim()
+            if (!trimmed.startsWith("data:", ignoreCase = true)) return false
+            return trimmed.indexOf(',') > 4
+        }
+
+        fun isSupportedDownloadUrl(rawUrl: String): Boolean =
+            isAllowedDownloadUrl(rawUrl) || isBlobDownloadUrl(rawUrl) || isDataDownloadUrl(rawUrl)
+
+        fun sanitizeInlineDisplayUrl(rawUrl: String, resolvedMime: String): String {
+            val trimmed = rawUrl.trim()
+            return when {
+                trimmed.startsWith("data:", ignoreCase = true) -> "data:${resolvedMime.ifBlank { "application/octet-stream" }};inline"
+                trimmed.startsWith("blob:", ignoreCase = true) -> trimmed.take(240)
+                else -> trimmed
+            }
+        }
+
+        fun extractDataUrlMimeType(rawUrl: String): String? {
+            val trimmed = rawUrl.trim()
+            if (!trimmed.startsWith("data:", ignoreCase = true)) return null
+            val commaIdx = trimmed.indexOf(',')
+            if (commaIdx <= 4) return null
+            val header = trimmed.substring(5, commaIdx)
+            val mime = header.substringBefore(';').trim().lowercase(java.util.Locale.ROOT)
+            return mime.takeIf { it.contains('/') && it.length <= 128 }
+        }
+
+        private val Base64AlphabetRegex = Regex("""^[A-Za-z0-9+/]+={0,2}$""")
+
+        fun parseDataDownloadUrl(rawUrl: String, maxBytes: Long = MAX_INLINE_DATA_BYTES): ParsedDataDownload? {
+            val trimmed = rawUrl.trim()
+            if (!trimmed.startsWith("data:", ignoreCase = true)) return null
+            val commaIdx = trimmed.indexOf(',')
+            if (commaIdx <= 4) return null
+            val header = trimmed.substring(5, commaIdx)
+            val payload = trimmed.substring(commaIdx + 1)
+            val parts = header.split(';').map { it.trim() }.filter { it.isNotEmpty() }
+            val isBase64 = parts.any { it.equals("base64", ignoreCase = true) }
+            val mimeType = parts.firstOrNull { it.contains('/') }
+                ?.lowercase(java.util.Locale.ROOT)
+                ?: "text/plain"
+
+            val bytes = runCatching {
+                if (isBase64) {
+                    val cleaned = payload.filterNot { it.isWhitespace() }
+                    if (cleaned.isEmpty() || !Base64AlphabetRegex.matches(cleaned)) return null
+                    val estimatedSize = (cleaned.length.toLong() * 3L) / 4L
+                    if (estimatedSize > maxBytes) return null
+                    Base64.decode(cleaned, Base64.DEFAULT)
+                } else {
+                    if (payload.length.toLong() > maxBytes * 3L) return null
+                    val decoded = java.net.URLDecoder.decode(payload.replace("+", "%2B"), "UTF-8")
+                    decoded.toByteArray(Charsets.UTF_8)
+                }
+            }.getOrNull() ?: return null
+
+            if (bytes.size.toLong() > maxBytes) return null
+            return ParsedDataDownload(bytes = bytes, mimeType = mimeType)
+        }
+
         fun computeSha256Hex(input: InputStream): String {
             val md = MessageDigest.getInstance("SHA-256")
             val buf = ByteArray(16 * 1024)
@@ -546,10 +628,17 @@ class AppDownloadManager(
         )
 
         fun guessFileName(url: String, contentDisposition: String?, mimeType: String?): String {
-            NativeBridge.guessFileName(url, contentDisposition, mimeType)?.let { return it }
+            val isBlobOrData = url.trim().startsWith("blob:", ignoreCase = true) ||
+                url.trim().startsWith("data:", ignoreCase = true)
+            val effectiveMime = mimeType?.takeIf { it.isNotBlank() }
+                ?: if (url.trim().startsWith("data:", ignoreCase = true)) extractDataUrlMimeType(url) else null
+
+            if (!isBlobOrData) {
+                NativeBridge.guessFileName(url, contentDisposition, effectiveMime)?.let { return it }
+            }
             var candidate = extractFromContentDisposition(contentDisposition)
 
-            if (candidate.isNullOrBlank()) {
+            if (!isBlobOrData && candidate.isNullOrBlank()) {
                 val pathPart = url.substringBefore('?').substringBefore('#')
                 val lastSeg = pathPart.substringAfterLast('/', "").trim()
                 if (lastSeg.isNotBlank() && lastSeg.lowercase() !in setOf("download", "get", "b", "file", "index", "apk", "xapk")) {
@@ -557,7 +646,7 @@ class AppDownloadManager(
                 }
             }
 
-            if (candidate.isNullOrBlank() && url.contains('?')) {
+            if (!isBlobOrData && candidate.isNullOrBlank() && url.contains('?')) {
                 val query = url.substringAfter('?').substringBefore('#')
                 for (pair in query.split('&')) {
                     val key = pair.substringBefore('=').lowercase()
@@ -577,8 +666,8 @@ class AppDownloadManager(
 
             if (hasKnownExt) return baseName
 
-            val mimeExt = resolveExtensionFromMime(mimeType)
-            val urlHintExt = resolveExtensionHintFromUrl(url)
+            val mimeExt = resolveExtensionFromMime(effectiveMime)
+            val urlHintExt = if (isBlobOrData) null else resolveExtensionHintFromUrl(url)
             val bestExt = mimeExt ?: urlHintExt
 
             return when {
@@ -620,8 +709,13 @@ class AppDownloadManager(
                 "application/x-7z-compressed" -> "7z"
                 "application/gzip", "application/x-gzip" -> "gz"
                 "application/json" -> "json"
+                "application/xml", "text/xml" -> "xml"
+                "application/yaml", "application/x-yaml", "text/yaml", "text/x-yaml" -> "yaml"
+                "text/markdown", "text/x-markdown" -> "md"
+                "text/csv" -> "csv"
                 "text/html" -> "html"
                 "text/plain" -> "txt"
+                "image/svg+xml" -> "svg"
                 "image/jpeg" -> "jpg"
                 "image/png" -> "png"
                 "image/webp" -> "webp"
@@ -657,6 +751,9 @@ class AppDownloadManager(
                 "xapk" -> "application/vnd.apkpure.xapk"
                 "pdf" -> "application/pdf"
                 "zip" -> "application/zip"
+                "md" -> "text/markdown"
+                "csv" -> "text/csv"
+                "svg" -> "image/svg+xml"
                 else -> fallbackMime?.takeIf { it.isNotBlank() && it != "application/octet-stream" }
                     ?: MimeTypeMap.getSingleton()?.getMimeTypeFromExtension(ext)
                     ?: "application/octet-stream"
@@ -737,6 +834,192 @@ class AppDownloadManager(
             )
         }
         return chosenName
+    }
+
+    /**
+     * Saves a locally staged file (captured from a `blob:` URL inside WebView) into the
+     * user's configured Downloads destination, records it in Room, posts completion
+     * notification, and deletes the temporary staging file afterwards.
+     */
+    fun saveStagedFile(
+        stagedFilePath: String,
+        sourceUrl: String,
+        fileName: String,
+        mimeType: String?,
+        targetDirPath: String? = null
+    ): String? {
+        val stagedFile = File(stagedFilePath)
+        if (!stagedFile.exists()) return null
+        val chosenName = sanitizeFileName(fileName)
+        val resolvedMime = resolveMimeForFileName(chosenName, mimeType)
+        val displayUrl = sanitizeInlineDisplayUrl(sourceUrl, resolvedMime)
+        val storageTarget = resolveStorageTarget(targetDirPath)
+        val totalBytes = stagedFile.length().coerceAtLeast(0L)
+
+        scope.launch(Dispatchers.IO) {
+            persistInlineStream(
+                displayUrl = displayUrl,
+                chosenName = chosenName,
+                resolvedMime = resolvedMime,
+                storageTarget = storageTarget,
+                expectedBytes = totalBytes,
+                openSource = { stagedFile.inputStream() },
+                cleanup = { runCatching { stagedFile.delete() } }
+            )
+        }
+        return chosenName
+    }
+
+    /**
+     * Decodes a `data:` URI (base64 or UTF-8 text) and saves it to Downloads without
+     * using OkHttp or storing huge inline payloads in the Room database.
+     */
+    fun saveDataUrl(
+        dataUrl: String,
+        contentDisposition: String?,
+        mimeType: String?,
+        customFileName: String? = null,
+        targetDirPath: String? = null
+    ): String? {
+        val parsed = parseDataDownloadUrl(dataUrl) ?: return null
+        val effectiveMime = mimeType?.takeIf { it.isNotBlank() && it != "application/octet-stream" }
+            ?: parsed.mimeType
+        val chosenName = if (!customFileName.isNullOrBlank()) {
+            sanitizeFileName(customFileName)
+        } else {
+            guessFileName(dataUrl, contentDisposition, effectiveMime)
+        }
+        val resolvedMime = resolveMimeForFileName(chosenName, effectiveMime)
+        val displayUrl = sanitizeInlineDisplayUrl(dataUrl, resolvedMime)
+        val storageTarget = resolveStorageTarget(targetDirPath)
+        val payload = parsed.bytes
+
+        scope.launch(Dispatchers.IO) {
+            persistInlineStream(
+                displayUrl = displayUrl,
+                chosenName = chosenName,
+                resolvedMime = resolvedMime,
+                storageTarget = storageTarget,
+                expectedBytes = payload.size.toLong(),
+                openSource = { payload.inputStream() },
+                cleanup = {}
+            )
+        }
+        return chosenName
+    }
+
+    private suspend fun persistInlineStream(
+        displayUrl: String,
+        chosenName: String,
+        resolvedMime: String,
+        storageTarget: String,
+        expectedBytes: Long,
+        openSource: () -> InputStream,
+        cleanup: () -> Unit
+    ) {
+        val initialLocalPath = when {
+            storageTarget == PUBLIC_MEDIASTORE_DOWNLOADS -> PUBLIC_MEDIASTORE_DOWNLOADS
+            storageTarget.startsWith("content://") -> storageTarget
+            else -> {
+                val dir = File(storageTarget).apply { if (!exists()) mkdirs() }
+                resolveUniqueFile(dir, chosenName).absolutePath
+            }
+        }
+        val id = downloadDao.insert(
+            DownloadEntity(
+                fileName = chosenName,
+                url = displayUrl,
+                localPath = initialLocalPath,
+                mimeType = resolvedMime,
+                totalBytes = expectedBytes,
+                status = "DOWNLOADING"
+            )
+        )
+        val notifId = id.toInt()
+        var finalLocalPath = initialLocalPath
+        var pendingMediaStoreUri: Uri? = null
+        try {
+            val out = when {
+                storageTarget == PUBLIC_MEDIASTORE_DOWNLOADS && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> {
+                    val values = ContentValues().apply {
+                        put(MediaStore.MediaColumns.DISPLAY_NAME, chosenName)
+                        put(MediaStore.MediaColumns.MIME_TYPE, resolvedMime)
+                        put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                        put(MediaStore.MediaColumns.IS_PENDING, 1)
+                    }
+                    val inserted = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                        ?: error("Cannot create file in Download folder")
+                    pendingMediaStoreUri = inserted
+                    finalLocalPath = inserted.toString()
+                    downloadDao.updateLocalPath(id, finalLocalPath)
+                    context.contentResolver.openOutputStream(inserted, "w")
+                        ?: error("Cannot open Download output stream")
+                }
+                storageTarget.startsWith("content://") -> {
+                    val treeUri = Uri.parse(storageTarget)
+                    val docId = DocumentsContract.getTreeDocumentId(treeUri)
+                    val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                    val createdUri = DocumentsContract.createDocument(
+                        context.contentResolver,
+                        parentUri,
+                        resolvedMime,
+                        chosenName
+                    ) ?: error("Cannot create file in selected folder")
+                    finalLocalPath = createdUri.toString()
+                    downloadDao.updateLocalPath(id, finalLocalPath)
+                    context.contentResolver.openOutputStream(createdUri, "w")
+                        ?: error("Cannot open selected folder stream")
+                }
+                else -> {
+                    val dest = File(finalLocalPath)
+                    dest.parentFile?.let { if (!it.exists()) it.mkdirs() }
+                    dest.outputStream()
+                }
+            }
+
+            val md = MessageDigest.getInstance("SHA-256")
+            var written = 0L
+            openSource().use { input ->
+                out.use { output ->
+                    val buf = ByteArray(16 * 1024)
+                    var read = input.read(buf)
+                    while (read != -1) {
+                        output.write(buf, 0, read)
+                        md.update(buf, 0, read)
+                        written += read
+                        read = input.read(buf)
+                    }
+                    output.flush()
+                }
+            }
+            if (pendingMediaStoreUri != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val publish = ContentValues().apply {
+                    put(MediaStore.MediaColumns.IS_PENDING, 0)
+                }
+                context.contentResolver.update(pendingMediaStoreUri, publish, null, null)
+            }
+            val shaHex = md.digest().joinToString("") { "%02x".format(it) }
+            downloadDao.updateProgress(
+                id = id,
+                downloaded = written,
+                total = written.coerceAtLeast(expectedBytes),
+                status = "COMPLETED",
+                sha = shaHex
+            )
+            notifyCompleted(notifId, chosenName, finalLocalPath, resolvedMime, written)
+            onDownloadCompleted?.invoke(finalLocalPath, chosenName, resolvedMime)
+        } catch (e: Exception) {
+            if (pendingMediaStoreUri != null) {
+                runCatching { context.contentResolver.delete(pendingMediaStoreUri, null, null) }
+            } else if (!finalLocalPath.startsWith("mediastore://")) {
+                deleteLocalTarget(finalLocalPath)
+            }
+            val errText = e.message?.take(100) ?: "Failed to save file"
+            downloadDao.updateProgress(id, 0L, expectedBytes, "FAILED", err = errText)
+            notifyState(notifId, chosenName, "Failed · $errText")
+        } finally {
+            cleanup()
+        }
     }
 
     private fun resolveStorageTarget(requestedPath: String?): String {

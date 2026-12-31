@@ -823,6 +823,48 @@ object NativeBridge {
         )
     }
 
+    data class NativeMicrophoneDiagnostic(
+        val statusCode: String,
+        val canGrantWebView: Boolean,
+        val shouldOpenAppSettings: Boolean,
+        val canonicalOrigin: String
+    )
+
+    fun diagnoseMicrophoneAccess(
+        originUrl: String,
+        siteStateCode: String,
+        defaultStateCode: String,
+        isPrivate: Boolean,
+        hasMicHardware: Boolean,
+        androidPermGranted: Boolean,
+        androidPermPermanentlyDenied: Boolean,
+        androidPrivacyBlocked: Boolean,
+        micInUseByOtherApp: Boolean
+    ): NativeMicrophoneDiagnostic? {
+        if (!isRustNativeLoaded) return null
+        val raw = runCatching {
+            nativeDiagnoseMicrophoneAccess(
+                originUrl = originUrl,
+                siteStateCode = siteStateCode,
+                defaultStateCode = defaultStateCode,
+                isPrivate = isPrivate,
+                hasMicHardware = hasMicHardware,
+                androidPermGranted = androidPermGranted,
+                androidPermPermanentlyDenied = androidPermPermanentlyDenied,
+                androidPrivacyBlocked = androidPrivacyBlocked,
+                micInUseByOtherApp = micInUseByOtherApp
+            )
+        }.getOrNull()?.takeIf { it.isNotEmpty() } ?: return null
+        val parts = raw.split('|', limit = 4)
+        if (parts.size < 4) return null
+        return NativeMicrophoneDiagnostic(
+            statusCode = parts[0],
+            canGrantWebView = parts[1] == "1",
+            shouldOpenAppSettings = parts[2] == "1",
+            canonicalOrigin = parts[3]
+        )
+    }
+
     fun recordSecurityEvent(
         kindCode: String,
         detail: String,
@@ -945,6 +987,70 @@ object NativeBridge {
         if (isRustNativeLoaded) {
             runCatching { nativeNormalizeTranslateLang(langCode) }.getOrNull()?.takeIf { it.isNotBlank() }
         } else null
+
+    fun chunkTextForTranslation(text: String, maxChars: Int): List<String>? {
+        if (!isRustNativeLoaded) return null
+        val raw = runCatching { nativeChunkTextForTranslation(text, maxChars) }.getOrNull() ?: return null
+        if (raw.isEmpty()) return emptyList()
+        return raw.split('\u001f').filter { it.isNotEmpty() }
+    }
+
+    fun deduplicateTranslateTexts(items: List<String>): Pair<List<String>, IntArray>? {
+        if (!isRustNativeLoaded || items.isEmpty()) return null
+        if (items.any { it.contains('\u001f') || it.contains('\u001e') }) return null
+        val raw = runCatching {
+            nativeDeduplicateTranslateTexts(items.joinToString("\u001f"))
+        }.getOrNull()?.takeIf { it.isNotEmpty() } ?: return null
+        val sep = raw.indexOf('\u001e')
+        if (sep <= 0) return null
+        val indexParts = raw.substring(0, sep).split(',')
+        if (indexParts.size != items.size) return null
+        val indices = IntArray(indexParts.size) { idx ->
+            indexParts[idx].toIntOrNull() ?: return null
+        }
+        val unique = raw.substring(sep + 1).split('\u001f')
+        return unique to indices
+    }
+
+    fun translationCacheGet(sourceLang: String, targetLang: String, text: String): String? {
+        if (!isRustNativeLoaded) return null
+        return runCatching { nativeTranslationCacheGet(sourceLang, targetLang, text) }
+            .getOrNull()?.takeIf { it.isNotEmpty() }
+    }
+
+    fun translationCachePut(sourceLang: String, targetLang: String, text: String, translated: String) {
+        if (!isRustNativeLoaded) return
+        runCatching { nativeTranslationCachePut(sourceLang, targetLang, text, translated) }
+    }
+
+    fun translationCacheClear() {
+        if (!isRustNativeLoaded) return
+        runCatching { nativeTranslationCacheClear() }
+    }
+
+    fun translationCacheSize(): Int? =
+        if (isRustNativeLoaded) runCatching { nativeTranslationCacheSize() }.getOrNull() else null
+
+    fun startTranslationJob(tabId: Long, totalItems: Int): Long? =
+        if (isRustNativeLoaded) runCatching { nativeStartTranslationJob(tabId, totalItems) }.getOrNull() else null
+
+    fun updateTranslationJob(
+        tabId: Long,
+        generation: Long,
+        stage: String,
+        completed: Int,
+        total: Int
+    ): Boolean? = if (isRustNativeLoaded) {
+        runCatching { nativeUpdateTranslationJob(tabId, generation, stage, completed, total) }.getOrNull()
+    } else null
+
+    fun isTranslationJobCurrent(tabId: Long, generation: Long): Boolean? =
+        if (isRustNativeLoaded) runCatching { nativeIsTranslationJobCurrent(tabId, generation) }.getOrNull() else null
+
+    fun cancelTranslationJob(tabId: Long) {
+        if (!isRustNativeLoaded) return
+        runCatching { nativeCancelTranslationJob(tabId) }
+    }
 
     // ---------- First Launch Onboarding Core ----------
 
@@ -1113,6 +1219,17 @@ object NativeBridge {
         defaultStateCode: String,
         isPrivate: Boolean,
         androidRuntimeGranted: Boolean
+    ): String
+    private external fun nativeDiagnoseMicrophoneAccess(
+        originUrl: String,
+        siteStateCode: String,
+        defaultStateCode: String,
+        isPrivate: Boolean,
+        hasMicHardware: Boolean,
+        androidPermGranted: Boolean,
+        androidPermPermanentlyDenied: Boolean,
+        androidPrivacyBlocked: Boolean,
+        micInUseByOtherApp: Boolean
     ): String
     private external fun nativeRecordSecurityEvent(
         timestampSecs: Long,
@@ -1375,4 +1492,52 @@ object NativeBridge {
         currentBps: Long,
         maxConns: Int
     ): Int
+
+    private external fun nativeChunkTextForTranslation(
+        text: String,
+        maxChars: Int
+    ): String
+
+    private external fun nativeDeduplicateTranslateTexts(
+        packedTexts: String
+    ): String
+
+    private external fun nativeTranslationCacheGet(
+        sourceLang: String,
+        targetLang: String,
+        text: String
+    ): String
+
+    private external fun nativeTranslationCachePut(
+        sourceLang: String,
+        targetLang: String,
+        text: String,
+        translated: String
+    )
+
+    private external fun nativeTranslationCacheClear()
+
+    private external fun nativeTranslationCacheSize(): Int
+
+    private external fun nativeStartTranslationJob(
+        tabId: Long,
+        totalItems: Int
+    ): Long
+
+    private external fun nativeUpdateTranslationJob(
+        tabId: Long,
+        generation: Long,
+        stage: String,
+        completed: Int,
+        total: Int
+    ): Boolean
+
+    private external fun nativeIsTranslationJobCurrent(
+        tabId: Long,
+        generation: Long
+    ): Boolean
+
+    private external fun nativeCancelTranslationJob(
+        tabId: Long
+    )
 }

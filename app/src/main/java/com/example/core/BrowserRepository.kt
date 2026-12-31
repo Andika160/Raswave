@@ -358,7 +358,9 @@ class BrowserRepository(
             ),
             defaultPermFileAccess = SitePermissionCategory.FILE_ACCESS.coerceSupportedState(
                 PermissionState.fromCode(map["defaultPermFileAccess"]) ?: PermissionState.ASK
-            )
+            ),
+            rememberTranslateTargetLang = map["rememberTranslateTargetLang"]?.toBooleanStrictOrNull() ?: true,
+            lastTranslateTargetLang = map["lastTranslateTargetLang"] ?: ""
         )
     }
 
@@ -432,7 +434,9 @@ class BrowserRepository(
             "defaultPermAutoplay" to s.defaultPermAutoplay.code,
             "defaultPermCookies" to s.defaultPermCookies.code,
             "defaultPermSiteStorage" to s.defaultPermSiteStorage.code,
-            "defaultPermFileAccess" to s.defaultPermFileAccess.code
+            "defaultPermFileAccess" to s.defaultPermFileAccess.code,
+            "rememberTranslateTargetLang" to s.rememberTranslateTargetLang.toString(),
+            "lastTranslateTargetLang" to s.lastTranslateTargetLang
         ).map { KvSettingEntity(it.first, it.second) }
         db.kvSettingDao().putAll(pairs)
     }

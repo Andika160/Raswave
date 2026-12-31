@@ -164,6 +164,26 @@ interface AppStrings {
     val translateLanguageTitle: String
     val sourceLanguageLabel: String
     val translateToConnector: String
+    val translatePreparingLabel: String
+    val translateDetectingLabel: String
+    val translateApplyingLabel: String
+    val translateCancelledLabel: String
+    val translateAgainLabel: String
+    val translateNowLabel: String
+    val cancelLabel: String
+    val rememberTargetLanguageLabel: String
+    val translateEngineGoogleBadge: String
+    val translateEngineBackupBadge: String
+    val translateEngineCacheBadge: String
+    val translatePartialIframesFormat: String
+    val translatePartialTruncatedLabel: String
+    val translateSameLanguageHint: String
+    val translateNoTextLabel: String
+    val translateErrorNetworkLabel: String
+    val translateErrorRateLimitLabel: String
+    val translateErrorTimeoutLabel: String
+    val translateErrorUnsupportedLabel: String
+    val translateErrorGenericLabel: String
 
     // About Licenses
     val openSourceLicensesTitle: String
@@ -475,6 +495,26 @@ interface AppStrings {
     val permissionInsecureOriginBlocked: String
     val permissionOsDeniedNotice: String
     val permissionAutoDownloadBlocked: String
+    val permWebPromptRememberChoice: String
+    val permWebPromptOsReadyHint: String
+    val permWebPromptPurposeMic: String
+    val permWebPromptPurposeCamera: String
+    val permWebPromptPurposeCameraMic: String
+    val permWebPromptPurposeLocation: String
+    val permWebPromptPurposeNotifications: String
+    val permWebPromptPurposeFileAccess: String
+    val permWebPromptPurposeClipboard: String
+    val permMicrophoneBridgeNote: String
+    val permOpenAppSettingsButton: String
+    val permDiagCloseButton: String
+    val permDiagPermanentDeniedTitle: String
+    val permDiagPermanentDeniedMessage: String
+    val permDiagNoHardwareTitle: String
+    val permDiagNoHardwareMessage: String
+    val permDiagPrivacyOffTitle: String
+    val permDiagPrivacyOffMessage: String
+    val permDiagMicBusyTitle: String
+    val permDiagMicBusyMessage: String
 }
 
 object EnglishStrings : AppStrings {
@@ -621,10 +661,30 @@ object EnglishStrings : AppStrings {
     override val translatePage = "Translate..."
     override val translatingTo = "Translating to"
     override val pageTranslatedTo = "Page translated to"
-    override val undoLabel = "Undo"
-    override val translateLanguageTitle = "Translate page to"
+    override val undoLabel = "Show original"
+    override val translateLanguageTitle = "Translate page"
     override val sourceLanguageLabel = "Source language"
     override val translateToConnector = "to"
+    override val translatePreparingLabel = "Preparing translation..."
+    override val translateDetectingLabel = "Detecting language..."
+    override val translateApplyingLabel = "Applying translation..."
+    override val translateCancelledLabel = "Translation cancelled"
+    override val translateAgainLabel = "Translate again"
+    override val translateNowLabel = "Translate"
+    override val cancelLabel = "Cancel"
+    override val rememberTargetLanguageLabel = "Remember last target language"
+    override val translateEngineGoogleBadge = "Online · Google"
+    override val translateEngineBackupBadge = "Online · MyMemory"
+    override val translateEngineCacheBadge = "Cached"
+    override val translatePartialIframesFormat = "%d cross-origin iframe(s) couldn't be translated"
+    override val translatePartialTruncatedLabel = "Long page partially translated"
+    override val translateSameLanguageHint = "This page is already in the selected language"
+    override val translateNoTextLabel = "No translatable text found on this page"
+    override val translateErrorNetworkLabel = "No internet connection for online translation"
+    override val translateErrorRateLimitLabel = "Online translation temporarily rate-limited"
+    override val translateErrorTimeoutLabel = "Translation timed out. Please retry."
+    override val translateErrorUnsupportedLabel = "Language pair is not supported"
+    override val translateErrorGenericLabel = "Could not translate this page"
     override val openSourceLicensesTitle = "Open-Source & Third-Party Licenses"
     override val tapLicenseHint = "Tap any item to view full license & attribution"
     override val clearAppCache = "Clear App Cache"
@@ -913,6 +973,26 @@ object EnglishStrings : AppStrings {
     override val permissionInsecureOriginBlocked = "Permission denied: HTTPS is required for device access"
     override val permissionOsDeniedNotice = "Android permission denied by user"
     override val permissionAutoDownloadBlocked = "Automatic downloads blocked for this site"
+    override val permWebPromptRememberChoice = "Remember my choice"
+    override val permWebPromptOsReadyHint = "Android permission ready"
+    override val permWebPromptPurposeMic = "Allows this website to capture audio from your microphone only while you use voice features."
+    override val permWebPromptPurposeCamera = "Allows this website to access your camera only while this page is active."
+    override val permWebPromptPurposeCameraMic = "Allows this website to access your camera and microphone only while this page is active."
+    override val permWebPromptPurposeLocation = "Allows this website to read your approximate or precise location while open."
+    override val permWebPromptPurposeNotifications = "Allows this website to show notifications while its tab is open."
+    override val permWebPromptPurposeFileAccess = "Allows this website to open the Android file picker."
+    override val permWebPromptPurposeClipboard = "Allows this website to read or write your clipboard."
+    override val permMicrophoneBridgeNote = "Supports HTTPS microphone capture (getUserMedia). Keyboard voice dictation uses your Android Keyboard directly."
+    override val permOpenAppSettingsButton = "Open App Settings"
+    override val permDiagCloseButton = "Close"
+    override val permDiagPermanentDeniedTitle = "Microphone Permission Disabled"
+    override val permDiagPermanentDeniedMessage = "Microphone access was permanently denied in Android. Open Raswave App Settings, enable Microphone under Permissions, then return and try again."
+    override val permDiagNoHardwareTitle = "Microphone Unavailable"
+    override val permDiagNoHardwareMessage = "No working microphone input hardware was detected on this device."
+    override val permDiagPrivacyOffTitle = "Blocked by Android Privacy Controls"
+    override val permDiagPrivacyOffMessage = "Android system privacy controls are currently muting or blocking the microphone. Enable Microphone access in Android Quick Settings or Privacy settings."
+    override val permDiagMicBusyTitle = "Microphone Busy"
+    override val permDiagMicBusyMessage = "Another app or active phone call is currently using the microphone. Close or end that session, then try again."
 }
 
 object IndonesianStrings : AppStrings {
@@ -1059,10 +1139,30 @@ object IndonesianStrings : AppStrings {
     override val translatePage = "Terjemahkan..."
     override val translatingTo = "Menerjemahkan ke"
     override val pageTranslatedTo = "Halaman diterjemahkan ke"
-    override val undoLabel = "Asli"
-    override val translateLanguageTitle = "Terjemahkan halaman ke"
+    override val undoLabel = "Tampilkan Asli"
+    override val translateLanguageTitle = "Terjemahkan halaman"
     override val sourceLanguageLabel = "Bahasa sumber"
     override val translateToConnector = "ke"
+    override val translatePreparingLabel = "Menyiapkan terjemahan..."
+    override val translateDetectingLabel = "Mendeteksi bahasa..."
+    override val translateApplyingLabel = "Menerapkan terjemahan..."
+    override val translateCancelledLabel = "Terjemahan dibatalkan"
+    override val translateAgainLabel = "Terjemahkan lagi"
+    override val translateNowLabel = "Terjemahkan"
+    override val cancelLabel = "Batal"
+    override val rememberTargetLanguageLabel = "Ingat bahasa tujuan terakhir"
+    override val translateEngineGoogleBadge = "Online · Google"
+    override val translateEngineBackupBadge = "Online · MyMemory"
+    override val translateEngineCacheBadge = "Dari cache"
+    override val translatePartialIframesFormat = "%d iframe lintas origin tidak dapat diterjemahkan"
+    override val translatePartialTruncatedLabel = "Halaman panjang diterjemahkan sebagian"
+    override val translateSameLanguageHint = "Halaman ini sudah dalam bahasa tujuan"
+    override val translateNoTextLabel = "Tidak ada teks yang dapat diterjemahkan di halaman ini"
+    override val translateErrorNetworkLabel = "Tidak ada koneksi internet untuk terjemahan online"
+    override val translateErrorRateLimitLabel = "Layanan terjemahan online sedang dibatasi sementara"
+    override val translateErrorTimeoutLabel = "Waktu penerjemahan habis. Silakan coba lagi."
+    override val translateErrorUnsupportedLabel = "Pasangan bahasa belum didukung"
+    override val translateErrorGenericLabel = "Gagal menerjemahkan halaman"
     override val openSourceLicensesTitle = "Lisensi Open-Source & Pihak Ketiga"
     override val tapLicenseHint = "Ketuk item untuk melihat lisensi & atribusi lengkap"
     override val clearAppCache = "Hapus Cache Aplikasi"
@@ -1351,6 +1451,26 @@ object IndonesianStrings : AppStrings {
     override val permissionInsecureOriginBlocked = "Izin ditolak: akses perangkat wajib HTTPS"
     override val permissionOsDeniedNotice = "Izin Android ditolak oleh pengguna"
     override val permissionAutoDownloadBlocked = "Download otomatis diblokir untuk situs ini"
+    override val permWebPromptRememberChoice = "Ingat pilihan saya"
+    override val permWebPromptOsReadyHint = "Izin Android siap"
+    override val permWebPromptPurposeMic = "Mengizinkan situs ini merekam audio dari mikrofon perangkat hanya saat fitur suara aktif."
+    override val permWebPromptPurposeCamera = "Mengizinkan situs ini mengakses kamera hanya saat halaman aktif."
+    override val permWebPromptPurposeCameraMic = "Mengizinkan situs ini mengakses kamera dan mikrofon hanya saat halaman aktif."
+    override val permWebPromptPurposeLocation = "Mengizinkan situs ini membaca lokasi Anda saat halaman terbuka."
+    override val permWebPromptPurposeNotifications = "Mengizinkan situs ini menampilkan notifikasi selama tab terbuka."
+    override val permWebPromptPurposeFileAccess = "Mengizinkan situs ini membuka pemilih file Android."
+    override val permWebPromptPurposeClipboard = "Mengizinkan situs ini membaca atau menyalin ke clipboard."
+    override val permMicrophoneBridgeNote = "Mendukung situs HTTPS dengan akses mikrofon (getUserMedia). Dikte suara keyboard dikontrol langsung oleh keyboard Android."
+    override val permOpenAppSettingsButton = "Buka Pengaturan Aplikasi"
+    override val permDiagCloseButton = "Tutup"
+    override val permDiagPermanentDeniedTitle = "Izin Mikrofon Dinonaktifkan"
+    override val permDiagPermanentDeniedMessage = "Akses mikrofon ditolak permanen oleh Android. Buka Pengaturan Aplikasi Raswave, aktifkan izin Mikrofon di menu Izin, lalu coba lagi."
+    override val permDiagNoHardwareTitle = "Mikrofon Tidak Tersedia"
+    override val permDiagNoHardwareMessage = "Perangkat tidak mendeteksi perangkat keras input mikrofon yang dapat digunakan."
+    override val permDiagPrivacyOffTitle = "Diblokir Privasi Sistem Android"
+    override val permDiagPrivacyOffMessage = "Kontrol privasi sistem Android sedang membisukan atau memblokir mikrofon. Aktifkan sakelar Akses Mikrofon di Setelan Cepat atau Privasi Android."
+    override val permDiagMicBusyTitle = "Mikrofon Sedang Digunakan"
+    override val permDiagMicBusyMessage = "Aplikasi lain atau panggilan aktif sedang memakai mikrofon. Tutup sesi tersebut terlebih dahulu, lalu coba lagi."
 }
 
 fun appStringsFor(language: AppLanguage): AppStrings = when (language) {

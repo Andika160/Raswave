@@ -28,6 +28,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 
@@ -54,6 +55,7 @@ data class BrowserUiState(
     val privateSessionPermissions: Map<Long, Map<String, SitePermissionSnapshot>> = emptyMap(),
     val pendingWebPermissionPrompt: PendingWebPermissionPrompt? = null,
     val pendingAndroidPermissionGrant: PendingAndroidPermissionGrant? = null,
+    val permissionDiagnosticAlert: PermissionDiagnosticAlert? = null,
     val selectedSitePermissionOrigin: String? = null,
     val protectedSiteCounts: Map<String, Int> = emptyMap(),
     val pendingDownload: PendingDownloadPrompt? = null,
@@ -77,7 +79,11 @@ data class BrowserUiState(
 
     val activeTranslation: TabTranslationState
         get() = tabTranslations[activeTabId] ?: TabTranslationState(
-            targetLangCode = PageTranslator.defaultTargetLang(settings.language)
+            targetLangCode = if (settings.rememberTranslateTargetLang && settings.lastTranslateTargetLang.isNotBlank()) {
+                PageTranslator.normalizeLangCode(settings.lastTranslateTargetLang)
+            } else {
+                PageTranslator.defaultTargetLang(settings.language)
+            }
         )
 }
 
@@ -145,6 +151,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private var autoDeepFreezeJob: Job? = null
     private var suggestJob: Job? = null
     private val translateJobs = mutableMapOf<Long, Job>()
+    private val translateGenerations = mutableMapOf<Long, Long>()
+    private val translateFallbackGenSeq = AtomicLong(1L)
+    private val dynamicTranslateJobs = mutableMapOf<Long, Job>()
     private val sessionPersistScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var cachedCustomRules: List<String> = emptyList()
     private val pendingFilteredCount = AtomicLong(0L)
@@ -1213,6 +1222,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     private fun clearTranslationForTab(tabId: Long) {
         translateJobs.remove(tabId)?.cancel()
+        dynamicTranslateJobs.remove(tabId)?.cancel()
+        translateGenerations.remove(tabId)
+        NativeBridge.cancelTranslationJob(tabId)
+        webViewPool.stopDynamicTranslationObserver(tabId)
         _uiState.update { st ->
             if (st.tabTranslations.containsKey(tabId)) {
                 st.copy(tabTranslations = st.tabTranslations - tabId)
@@ -1220,7 +1233,93 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun translateActiveTab(targetLangCode: String? = null, sourceLangCode: String = "auto") {
+    private fun startTranslationGeneration(tabId: Long, totalItems: Int): Long {
+        val nativeGen = NativeBridge.startTranslationJob(tabId, totalItems)
+        val gen = nativeGen ?: translateFallbackGenSeq.incrementAndGet()
+        translateGenerations[tabId] = gen
+        return gen
+    }
+
+    private fun isTranslationGenerationCurrent(tabId: Long, generation: Long): Boolean {
+        if (translateGenerations[tabId] != generation) return false
+        return NativeBridge.isTranslationJobCurrent(tabId, generation) ?: true
+    }
+
+    private fun updateTabTranslationState(
+        tabId: Long,
+        generation: Long,
+        transform: (TabTranslationState) -> TabTranslationState
+    ) {
+        if (!isTranslationGenerationCurrent(tabId, generation)) return
+        _uiState.update { cur ->
+            val existing = cur.tabTranslations[tabId] ?: TabTranslationState(
+                targetLangCode = preferredTranslateTargetLang(cur.settings)
+            )
+            cur.copy(tabTranslations = cur.tabTranslations + (tabId to transform(existing)))
+        }
+    }
+
+    private fun preferredTranslateTargetLang(settings: BrowserSettings): String {
+        if (settings.rememberTranslateTargetLang && settings.lastTranslateTargetLang.isNotBlank()) {
+            val norm = PageTranslator.normalizeLangCode(settings.lastTranslateTargetLang)
+            if (norm != "auto") return norm
+        }
+        return PageTranslator.defaultTargetLang(settings.language)
+    }
+
+    private fun localizedTranslateError(reason: TranslationErrorReason, detail: String?, lang: AppLanguage): String {
+        val strings = appStringsFor(lang)
+        val base = when (reason) {
+            TranslationErrorReason.NO_TEXT -> strings.translateNoTextLabel
+            TranslationErrorReason.SAME_LANGUAGE -> strings.translateSameLanguageHint
+            TranslationErrorReason.NETWORK_UNAVAILABLE -> strings.translateErrorNetworkLabel
+            TranslationErrorReason.RATE_LIMITED -> strings.translateErrorRateLimitLabel
+            TranslationErrorReason.TIMEOUT -> strings.translateErrorTimeoutLabel
+            TranslationErrorReason.UNSUPPORTED_LANGUAGE -> strings.translateErrorUnsupportedLabel
+            TranslationErrorReason.CANCELLED -> strings.translateCancelledLabel
+            else -> strings.translateErrorGenericLabel
+        }
+        return if (!detail.isNullOrBlank() && reason in setOf(
+                TranslationErrorReason.HTTP_ERROR,
+                TranslationErrorReason.INVALID_RESPONSE,
+                TranslationErrorReason.ENGINE_ERROR
+            )
+        ) "$base ($detail)" else base
+    }
+
+    fun setRememberTranslateTargetLang(enabled: Boolean) {
+        updateSettings { s ->
+            if (enabled) s.copy(rememberTranslateTargetLang = true)
+            else s.copy(rememberTranslateTargetLang = false, lastTranslateTargetLang = "")
+        }
+    }
+
+    fun cancelTranslation(tabId: Long = _uiState.value.activeTabId) {
+        translateJobs.remove(tabId)?.cancel()
+        dynamicTranslateJobs.remove(tabId)?.cancel()
+        translateGenerations.remove(tabId)
+        NativeBridge.cancelTranslationJob(tabId)
+        val appLang = _uiState.value.settings.language
+        _uiState.update { cur ->
+            val existing = cur.tabTranslations[tabId] ?: return@update cur
+            cur.copy(
+                tabTranslations = cur.tabTranslations + (tabId to existing.copy(
+                    barVisible = true,
+                    status = TranslateStatus.IDLE,
+                    stage = TranslateStage.CANCELLED,
+                    errorReason = TranslationErrorReason.CANCELLED,
+                    errorMessage = appStringsFor(appLang).translateCancelledLabel,
+                    progressPct = 0,
+                    canRetry = true
+                ))
+            )
+        }
+    }
+
+    fun translateActiveTab(
+        targetLangCode: String? = null,
+        sourceLangCode: String = "auto"
+    ) {
         val st = _uiState.value
         val tab = st.activeTab
         if (tab.isHome || tab.isSuspended) {
@@ -1229,95 +1328,239 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
         val prev = st.tabTranslations[tab.id]
         val resolvedTarget = PageTranslator.normalizeLangCode(
-            targetLangCode ?: prev?.targetLangCode ?: PageTranslator.defaultTargetLang(st.settings.language)
+            targetLangCode ?: prev?.targetLangCode ?: preferredTranslateTargetLang(st.settings)
         ).let { if (it == "auto") PageTranslator.defaultTargetLang(st.settings.language) else it }
         val resolvedSource = PageTranslator.normalizeLangCode(sourceLangCode)
         val tabUrlSnapshot = tab.url
 
+        if (st.settings.rememberTranslateTargetLang && st.settings.lastTranslateTargetLang != resolvedTarget) {
+            updateSettings { it.copy(lastTranslateTargetLang = resolvedTarget) }
+        }
+
         translateJobs.remove(tab.id)?.cancel()
+        dynamicTranslateJobs.remove(tab.id)?.cancel()
+        val generation = startTranslationGeneration(tab.id, 0)
+
         _uiState.update { cur ->
             cur.copy(
                 menuSheetVisible = false,
                 tabTranslations = cur.tabTranslations + (tab.id to TabTranslationState(
                     barVisible = true,
                     status = TranslateStatus.TRANSLATING,
+                    stage = TranslateStage.PREPARING,
                     sourceLangCode = resolvedSource,
                     targetLangCode = resolvedTarget,
                     detectedSourceCode = prev?.detectedSourceCode,
-                    errorMessage = null
+                    progressPct = 5,
+                    errorReason = TranslationErrorReason.NONE,
+                    errorMessage = null,
+                    canRetry = false
                 ))
             )
         }
 
         val job = viewModelScope.launch {
-            val extracted = suspendCancellableCoroutine<List<String>> { cont ->
-                webViewPool.extractTranslatableTextNodes(tab.id) { items ->
-                    if (cont.isActive) cont.resume(items)
-                }
-            }
-            if (extracted.isEmpty()) {
-                val noTextMsg = if (_uiState.value.settings.language == AppLanguage.INDONESIAN) {
-                    "Tidak ada teks yang dapat diterjemahkan di halaman ini"
-                } else {
-                    "No translatable text found on this page"
-                }
-                _uiState.update { cur ->
-                    val existing = cur.tabTranslations[tab.id] ?: return@update cur
-                    cur.copy(
-                        tabTranslations = cur.tabTranslations + (tab.id to existing.copy(
-                            barVisible = true,
-                            status = TranslateStatus.ERROR,
-                            errorMessage = noTextMsg
-                        ))
-                    )
-                }
-                return@launch
-            }
-
-            val result = PageTranslator.translateStrings(
-                texts = extracted,
-                sourceLang = resolvedSource,
-                targetLang = resolvedTarget
-            )
-
-            val latestTab = _uiState.value.tabs.firstOrNull { it.id == tab.id }
-            if (latestTab == null || latestTab.url != tabUrlSnapshot || latestTab.isSuspended) {
-                return@launch
-            }
-
-            result.onSuccess { translated ->
-                val appliedCount = suspendCancellableCoroutine<Int> { cont ->
-                    webViewPool.applyTranslatedTextNodes(tab.id, translated.translatedItems) { count ->
-                        if (cont.isActive) cont.resume(count)
+            try {
+                // 1) Extract DOM text nodes with bounded timeout so suspended WebViews never spin forever.
+                NativeBridge.updateTranslationJob(tab.id, generation, "PREPARING", 0, 0)
+                val extraction = withTimeoutOrNull(10_000L) {
+                    suspendCancellableCoroutine<DomTextNodeBatch> { cont ->
+                        webViewPool.extractPageTranslationPayload(tab.id) { batch ->
+                            if (cont.isActive) cont.resume(batch)
+                        }
                     }
                 }
-                _uiState.update { cur ->
-                    cur.copy(
-                        tabTranslations = cur.tabTranslations + (tab.id to TabTranslationState(
-                            barVisible = true,
-                            status = TranslateStatus.TRANSLATED,
-                            sourceLangCode = resolvedSource,
-                            targetLangCode = resolvedTarget,
-                            detectedSourceCode = translated.detectedSourceLang,
-                            errorMessage = null,
-                            translatedNodeCount = appliedCount
-                        ))
+                if (!isTranslationGenerationCurrent(tab.id, generation)) return@launch
+                if (extraction == null) {
+                    updateTabTranslationState(tab.id, generation) {
+                        it.copy(
+                            status = TranslateStatus.ERROR,
+                            stage = TranslateStage.ERROR,
+                            errorReason = TranslationErrorReason.TIMEOUT,
+                            errorMessage = localizedTranslateError(TranslationErrorReason.TIMEOUT, null, _uiState.value.settings.language),
+                            canRetry = true,
+                            progressPct = 0
+                        )
+                    }
+                    return@launch
+                }
+                if (extraction.items.isEmpty()) {
+                    updateTabTranslationState(tab.id, generation) {
+                        it.copy(
+                            status = TranslateStatus.ERROR,
+                            stage = TranslateStage.ERROR,
+                            inaccessibleIframeCount = extraction.inaccessibleIframeCount,
+                            errorReason = TranslationErrorReason.NO_TEXT,
+                            errorMessage = localizedTranslateError(TranslationErrorReason.NO_TEXT, null, _uiState.value.settings.language),
+                            canRetry = true,
+                            progressPct = 0
+                        )
+                    }
+                    return@launch
+                }
+
+                // 2) Lightweight local language hint detection (0 KB) before online call.
+                NativeBridge.updateTranslationJob(tab.id, generation, "DETECTING_LANGUAGE", 0, extraction.items.size)
+                updateTabTranslationState(tab.id, generation) {
+                    it.copy(
+                        stage = TranslateStage.DETECTING_LANGUAGE,
+                        totalItems = extraction.items.size,
+                        inaccessibleIframeCount = extraction.inaccessibleIframeCount,
+                        truncated = extraction.truncated,
+                        progressPct = 12
                     )
                 }
-            }.onFailure { err ->
-                val errMsg = if (_uiState.value.settings.language == AppLanguage.INDONESIAN) {
-                    "Gagal menerjemahkan halaman"
+                val sample = extraction.items.take(12).joinToString(" ").take(1000)
+                val hintSource = if (resolvedSource == "auto") {
+                    PageTranslator.detectSourceLangHint(sample, extraction.htmlLangHint)
                 } else {
-                    "Could not translate this page"
+                    resolvedSource
                 }
-                _uiState.update { cur ->
-                    val existing = cur.tabTranslations[tab.id] ?: return@update cur
-                    cur.copy(
-                        tabTranslations = cur.tabTranslations + (tab.id to existing.copy(
-                            barVisible = true,
+                if (!isTranslationGenerationCurrent(tab.id, generation)) return@launch
+
+                if (hintSource != "auto" && hintSource.equals(resolvedTarget, ignoreCase = true)) {
+                    updateTabTranslationState(tab.id, generation) {
+                        it.copy(
+                            status = TranslateStatus.TRANSLATED,
+                            stage = TranslateStage.TRANSLATED,
+                            detectedSourceCode = hintSource,
+                            engineSource = TranslateEngineSource.CACHE_ONLY,
+                            progressPct = 100,
+                            errorReason = TranslationErrorReason.SAME_LANGUAGE,
+                            errorMessage = localizedTranslateError(TranslationErrorReason.SAME_LANGUAGE, null, _uiState.value.settings.language),
+                            translatedNodeCount = 0,
+                            lastUpdatedAtMs = System.currentTimeMillis()
+                        )
+                    }
+                    return@launch
+                }
+
+                // 3) Translate online with multi-provider failover, dedup, and bounded LRU cache.
+                val (uniqueItems, _) = PageTranslator.deduplicate(extraction.items)
+                NativeBridge.updateTranslationJob(tab.id, generation, "TRANSLATING", 0, uniqueItems.size)
+                updateTabTranslationState(tab.id, generation) {
+                    it.copy(
+                        stage = TranslateStage.TRANSLATING,
+                        detectedSourceCode = hintSource.takeIf { h -> h != "auto" },
+                        completedItems = 0,
+                        totalItems = uniqueItems.size,
+                        progressPct = 18
+                    )
+                }
+
+                val onlineRes = PageTranslator.translateOnline(
+                    texts = extraction.items,
+                    sourceLang = if (resolvedSource == "auto") "auto" else resolvedSource,
+                    targetLang = resolvedTarget,
+                    htmlLangHint = extraction.htmlLangHint,
+                    onProgress = { done, total ->
+                        val safeTotal = total.coerceAtLeast(1)
+                        val pct = (18 + (done.toFloat() / safeTotal) * 68f).toInt().coerceIn(18, 86)
+                        NativeBridge.updateTranslationJob(tab.id, generation, "TRANSLATING", done, safeTotal)
+                        updateTabTranslationState(tab.id, generation) {
+                            it.copy(
+                                stage = TranslateStage.TRANSLATING,
+                                completedItems = done,
+                                totalItems = safeTotal,
+                                progressPct = pct
+                            )
+                        }
+                    }
+                )
+                if (!isTranslationGenerationCurrent(tab.id, generation)) return@launch
+
+                val batchOut = onlineRes.getOrElse { err ->
+                    val reason = (err as? PageTranslator.TranslationException)?.reason
+                        ?: TranslationErrorReason.NETWORK_UNAVAILABLE
+                    updateTabTranslationState(tab.id, generation) {
+                        it.copy(
                             status = TranslateStatus.ERROR,
-                            errorMessage = err.message?.takeIf { it.isNotBlank() }?.let { "$errMsg ($it)" } ?: errMsg
-                        ))
+                            stage = TranslateStage.ERROR,
+                            detectedSourceCode = hintSource.takeIf { h -> h != "auto" },
+                            errorReason = reason,
+                            errorMessage = localizedTranslateError(reason, err.message, _uiState.value.settings.language),
+                            canRetry = true,
+                            progressPct = 0
+                        )
+                    }
+                    return@launch
+                }
+
+                val detectedSource = PageTranslator.normalizeLangCode(batchOut.detectedSourceLang)
+                    .takeIf { it != "auto" } ?: hintSource.takeIf { it != "auto" } ?: "auto"
+                val usedEngine = batchOut.engineSource
+
+                // Guard against tab navigation / suspension before mutating DOM.
+                val latestTab = _uiState.value.tabs.firstOrNull { it.id == tab.id }
+                if (latestTab == null || latestTab.url != tabUrlSnapshot || latestTab.isSuspended || !isTranslationGenerationCurrent(tab.id, generation)) {
+                    return@launch
+                }
+
+                // 4) Apply translated nodes in incremental chunks so main thread stays responsive.
+                val fullTranslations = batchOut.translatedItems
+                NativeBridge.updateTranslationJob(tab.id, generation, "APPLYING", uniqueItems.size, uniqueItems.size)
+                updateTabTranslationState(tab.id, generation) {
+                    it.copy(stage = TranslateStage.APPLYING, progressPct = 90)
+                }
+
+                var appliedTotal = 0
+                val applyChunkSize = 180
+                var offset = 0
+                while (offset < fullTranslations.size) {
+                    if (!isTranslationGenerationCurrent(tab.id, generation)) return@launch
+                    val end = minOf(offset + applyChunkSize, fullTranslations.size)
+                    val slice = fullTranslations.subList(offset, end)
+                    val applied = withTimeoutOrNull(8_000L) {
+                        suspendCancellableCoroutine<Int> { cont ->
+                            webViewPool.applyTranslatedTextNodes(tab.id, slice, startIndex = offset) { count ->
+                                if (cont.isActive) cont.resume(count)
+                            }
+                        }
+                    } ?: 0
+                    appliedTotal += applied
+                    offset = end
+                }
+
+                // Start lightweight observer for infinite scroll / SPA dynamic nodes.
+                webViewPool.startDynamicTranslationObserver(tab.id)
+                NativeBridge.updateTranslationJob(tab.id, generation, "COMPLETED", uniqueItems.size, uniqueItems.size)
+                updateTabTranslationState(tab.id, generation) {
+                    TabTranslationState(
+                        barVisible = true,
+                        status = TranslateStatus.TRANSLATED,
+                        stage = TranslateStage.TRANSLATED,
+                        sourceLangCode = resolvedSource,
+                        targetLangCode = resolvedTarget,
+                        detectedSourceCode = detectedSource.takeIf { d -> d != "auto" },
+                        engineSource = usedEngine,
+                        progressPct = 100,
+                        completedItems = uniqueItems.size,
+                        totalItems = uniqueItems.size,
+                        translatedNodeCount = appliedTotal,
+                        inaccessibleIframeCount = extraction.inaccessibleIframeCount,
+                        truncated = extraction.truncated,
+                        lastUpdatedAtMs = System.currentTimeMillis()
+                    )
+                }
+                scheduleDynamicTranslationPass(
+                    tabId = tab.id,
+                    generation = generation,
+                    sourceLang = detectedSource,
+                    targetLang = resolvedTarget,
+                    urlSnapshot = tabUrlSnapshot,
+                    htmlLangHint = extraction.htmlLangHint
+                )
+            } catch (_: kotlinx.coroutines.CancellationException) {
+                // Cancelled explicitly via navigation/undo/cancel button.
+            } catch (t: Throwable) {
+                updateTabTranslationState(tab.id, generation) {
+                    it.copy(
+                        status = TranslateStatus.ERROR,
+                        stage = TranslateStage.ERROR,
+                        errorReason = TranslationErrorReason.ENGINE_ERROR,
+                        errorMessage = localizedTranslateError(TranslationErrorReason.ENGINE_ERROR, t.message, _uiState.value.settings.language),
+                        canRetry = true,
+                        progressPct = 0
                     )
                 }
             }
@@ -1325,8 +1568,61 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         translateJobs[tab.id] = job
     }
 
+    private fun scheduleDynamicTranslationPass(
+        tabId: Long,
+        generation: Long,
+        sourceLang: String,
+        targetLang: String,
+        urlSnapshot: String,
+        htmlLangHint: String = ""
+    ) {
+        dynamicTranslateJobs.remove(tabId)?.cancel()
+        dynamicTranslateJobs[tabId] = viewModelScope.launch {
+            var checks = 0
+            while (checks < 10 && isTranslationGenerationCurrent(tabId, generation)) {
+                delay(2_200L)
+                checks++
+                val latestTab = _uiState.value.tabs.firstOrNull { it.id == tabId }
+                if (latestTab == null || latestTab.url != urlSnapshot || latestTab.isSuspended) break
+                val (startIndex, newItems) = withTimeoutOrNull(4_000L) {
+                    suspendCancellableCoroutine<Pair<Int, List<String>>> { cont ->
+                        webViewPool.drainDynamicTranslationNodes(tabId) { start, items ->
+                            if (cont.isActive) cont.resume(start to items)
+                        }
+                    }
+                } ?: break
+                if (newItems.isEmpty()) continue
+                val res = PageTranslator.translateOnline(
+                    texts = newItems,
+                    sourceLang = sourceLang,
+                    targetLang = targetLang,
+                    htmlLangHint = htmlLangHint
+                ).getOrNull() ?: continue
+                if (!isTranslationGenerationCurrent(tabId, generation)) break
+                val addedCount = withTimeoutOrNull(5_000L) {
+                    suspendCancellableCoroutine<Int> { cont ->
+                        webViewPool.applyTranslatedTextNodes(tabId, res.translatedItems, startIndex = startIndex) { count ->
+                            if (cont.isActive) cont.resume(count)
+                        }
+                    }
+                } ?: 0
+                if (addedCount > 0) {
+                    updateTabTranslationState(tabId, generation) {
+                        it.copy(
+                            translatedNodeCount = it.translatedNodeCount + addedCount,
+                            lastUpdatedAtMs = System.currentTimeMillis()
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     fun undoTabTranslation(tabId: Long = _uiState.value.activeTabId) {
         translateJobs.remove(tabId)?.cancel()
+        dynamicTranslateJobs.remove(tabId)?.cancel()
+        translateGenerations.remove(tabId)
+        NativeBridge.cancelTranslationJob(tabId)
         webViewPool.restoreOriginalPageTranslation(tabId)
         _uiState.update { st ->
             st.copy(tabTranslations = st.tabTranslations - tabId)
@@ -1491,29 +1787,49 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 defaultPermAutoDownload = if (dontShowAgain) PermissionState.ALLOW else s.defaultPermAutoDownload
             )
         }
-        val savedName = downloadManager.enqueue(
-            url = prompt.url,
-            contentDisposition = prompt.contentDisposition,
-            mimeType = prompt.mimeType,
-            customFileName = fileName,
-            targetDirPath = storagePath,
-            estimatedSizeBytes = prompt.contentLengthBytes,
-            userAgent = prompt.userAgent,
-            referer = prompt.referer,
-            isPrivate = prompt.isPrivate
-        )
+        val savedName = when {
+            !prompt.stagedFilePath.isNullOrBlank() -> downloadManager.saveStagedFile(
+                stagedFilePath = prompt.stagedFilePath,
+                sourceUrl = prompt.url,
+                fileName = fileName,
+                mimeType = prompt.mimeType,
+                targetDirPath = storagePath
+            )
+            AppDownloadManager.isDataDownloadUrl(prompt.url) -> downloadManager.saveDataUrl(
+                dataUrl = prompt.url,
+                contentDisposition = prompt.contentDisposition,
+                mimeType = prompt.mimeType,
+                customFileName = fileName,
+                targetDirPath = storagePath
+            )
+            else -> downloadManager.enqueue(
+                url = prompt.url,
+                contentDisposition = prompt.contentDisposition,
+                mimeType = prompt.mimeType,
+                customFileName = fileName,
+                targetDirPath = storagePath,
+                estimatedSizeBytes = prompt.contentLengthBytes,
+                userAgent = prompt.userAgent,
+                referer = prompt.referer,
+                isPrivate = prompt.isPrivate
+            )
+        }
         _uiState.update { it.copy(pendingDownload = null) }
         if (savedName != null) {
             showToast("Downloading $savedName")
         } else {
             showToast(
-                if (_uiState.value.settings.language == AppLanguage.INDONESIAN) "Hanya unduhan HTTPS yang didukung"
-                else "Only HTTPS downloads are supported"
+                if (_uiState.value.settings.language == AppLanguage.INDONESIAN) "Hanya unduhan HTTPS, blob, atau data yang didukung"
+                else "Only HTTPS, blob, or data downloads are supported"
             )
         }
     }
 
     fun dismissPendingDownload() {
+        val stagedPath = _uiState.value.pendingDownload?.stagedFilePath
+        if (!stagedPath.isNullOrBlank()) {
+            runCatching { java.io.File(stagedPath).delete() }
+        }
         _uiState.update { it.copy(pendingDownload = null) }
     }
 
@@ -2121,6 +2437,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun dismissPermissionDiagnosticAlert() {
+        _uiState.update { it.copy(permissionDiagnosticAlert = null) }
+    }
+
     fun respondToWebPermissionPrompt(allow: Boolean, persistChoice: Boolean) {
         val prompt = _uiState.value.pendingWebPermissionPrompt ?: return
         _uiState.update { it.copy(pendingWebPermissionPrompt = null) }
@@ -2138,7 +2458,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     )
                 }
             }
-            webViewPool.resolvePendingPermission(prompt.requestId, granted = false)
+            webViewPool.resolvePendingPermission(prompt.requestId, granted = false, persistChoice = false)
             return
         }
 
@@ -2179,10 +2499,13 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 )
             }
         }
-        webViewPool.resolvePendingPermission(prompt.requestId, granted = true)
+        webViewPool.resolvePendingPermission(prompt.requestId, granted = true, persistChoice = persistChoice)
     }
 
-    fun onAndroidPermissionsResultForPrompt(grantedMap: Map<String, Boolean>) {
+    fun onAndroidPermissionsResultForPrompt(
+        grantedMap: Map<String, Boolean>,
+        permanentlyDeniedPermissions: Set<String> = emptySet()
+    ) {
         val pending = _uiState.value.pendingAndroidPermissionGrant ?: return
         _uiState.update { it.copy(pendingAndroidPermissionGrant = null) }
 
@@ -2217,9 +2540,30 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             }
         } else if (!allGranted) {
             val strings = appStringsFor(_uiState.value.settings.language)
-            showToast(strings.permissionOsDeniedNotice)
+            val isPermanent = permanentlyDeniedPermissions.isNotEmpty() ||
+                pending.requiredAndroidPermissions.any { perm ->
+                    MicrophoneEnvironmentInspector.isRuntimePermissionPermanentlyDenied(null, app, perm)
+                }
+            if (isPermanent) {
+                _uiState.update {
+                    it.copy(
+                        permissionDiagnosticAlert = PermissionDiagnosticAlert(
+                            originUrl = pending.origin,
+                            statusCode = MicrophoneDiagnosticStatus.ANDROID_PERM_PERMANENTLY_DENIED.code,
+                            categories = pending.categories,
+                            shouldOpenAppSettings = true
+                        )
+                    )
+                }
+            } else {
+                showToast(strings.permissionOsDeniedNotice)
+            }
         }
-        webViewPool.resolvePendingPermission(pending.requestId, granted = allGranted)
+        webViewPool.resolvePendingPermission(
+            requestId = pending.requestId,
+            granted = allGranted,
+            persistChoice = pending.persistSiteAllow
+        )
     }
 
     fun addCustomRule(rule: String) {
@@ -2603,6 +2947,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         suggestJob = null
         translateJobs.values.forEach { it.cancel() }
         translateJobs.clear()
+        dynamicTranslateJobs.values.forEach { it.cancel() }
+        dynamicTranslateJobs.clear()
         flushPendingFilteredCount()
         flushPendingBlockedUpdates()
     }
@@ -2891,6 +3237,14 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         } else if (idleSecs > 0L) {
             lastPausedAtMs = 0L
         }
+        val micNowGranted = ContextCompat.checkSelfPermission(app, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        if (micNowGranted && _uiState.value.permissionDiagnosticAlert?.statusCode ==
+            MicrophoneDiagnosticStatus.ANDROID_PERM_PERMANENTLY_DENIED.code
+        ) {
+            _uiState.update { it.copy(permissionDiagnosticAlert = null) }
+        }
+        webViewPool.refreshOriginPermissionJs("", _uiState.value.tabs)
     }
 
     private fun runIdleStorageAndBatteryMaintenance(isForeground: Boolean) {
@@ -3376,6 +3730,94 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(securityWarning = warning) }
     }
 
+    private val recentInlineDownloads = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    private fun isDuplicateInlineDownload(key: String): Boolean {
+        val now = System.currentTimeMillis()
+        val prev = recentInlineDownloads.put(key, now)
+        if (recentInlineDownloads.size > 32) {
+            recentInlineDownloads.entries.removeIf { now - it.value > 5_000L }
+        }
+        return prev != null && (now - prev) < 1_500L
+    }
+
+    override fun onBlobDownloadCaptured(
+        tabId: Long,
+        blobUrl: String,
+        stagedFilePath: String,
+        suggestedFileName: String,
+        mimeType: String,
+        sizeBytes: Long,
+        referer: String?,
+        isPrivate: Boolean
+    ) {
+        if (isDuplicateInlineDownload("blob:$tabId:${blobUrl.take(200)}:$suggestedFileName")) {
+            runCatching { java.io.File(stagedFilePath).delete() }
+            return
+        }
+        val activeTab = _uiState.value.activeTab
+        val pageOriginUrl = referer?.takeIf { UrlSanitizer.isSafeWebUrl(it) }
+            ?: activeTab.url.takeIf { UrlSanitizer.isSafeWebUrl(it) }
+            ?: blobUrl.removePrefix("blob:").removePrefix("BLOB:")
+        val autoDownloadState = onSitePermissionState(
+            tabId = tabId,
+            originUrl = pageOriginUrl,
+            category = SitePermissionCategory.AUTO_DOWNLOAD
+        )
+        if (autoDownloadState == PermissionState.BLOCK) {
+            runCatching { java.io.File(stagedFilePath).delete() }
+            val strings = appStringsFor(_uiState.value.settings.language)
+            showToast(strings.permissionAutoDownloadBlocked)
+            return
+        }
+        val shouldPromptLocation = when (autoDownloadState) {
+            PermissionState.ALLOW -> false
+            PermissionState.ASK -> true
+            else -> _uiState.value.settings.askWhereToDownload
+        }
+        if (shouldPromptLocation) {
+            val prevStaged = _uiState.value.pendingDownload?.stagedFilePath
+            if (!prevStaged.isNullOrBlank() && prevStaged != stagedFilePath) {
+                runCatching { java.io.File(prevStaged).delete() }
+            }
+            _uiState.update {
+                it.copy(
+                    pendingDownload = PendingDownloadPrompt(
+                        url = blobUrl,
+                        suggestedFileName = suggestedFileName,
+                        contentDisposition = null,
+                        mimeType = mimeType,
+                        contentLengthBytes = sizeBytes.coerceAtLeast(0L),
+                        referer = referer,
+                        isPrivate = isPrivate,
+                        stagedFilePath = stagedFilePath
+                    )
+                )
+            }
+        } else {
+            val savedName = downloadManager.saveStagedFile(
+                stagedFilePath = stagedFilePath,
+                sourceUrl = blobUrl,
+                fileName = suggestedFileName,
+                mimeType = mimeType,
+                targetDirPath = _uiState.value.settings.preferredDownloadStoragePath.ifBlank { null }
+            )
+            if (savedName != null) {
+                showToast("Downloading $savedName")
+            } else {
+                val isIndo = _uiState.value.settings.language == AppLanguage.INDONESIAN
+                showToast(if (isIndo) "Gagal menyimpan file unduhan" else "Failed to save downloaded file")
+            }
+        }
+    }
+
+    override fun onBlobDownloadFailed(tabId: Long, blobUrl: String, reason: String) {
+        val isIndo = _uiState.value.settings.language == AppLanguage.INDONESIAN
+        showToast(
+            if (isIndo) "Gagal mengunduh file ($reason)" else "Download failed ($reason)"
+        )
+    }
+
     override fun onDownloadRequested(
         url: String,
         contentDisposition: String?,
@@ -3386,28 +3828,35 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         isPrivate: Boolean
     ) {
         val isIndo = _uiState.value.settings.language == AppLanguage.INDONESIAN
-        if (!AppDownloadManager.isAllowedDownloadUrl(url)) {
-            val msg = if (url.startsWith("http://", true)) {
-                if (isIndo) "Unduhan HTTP tidak terenkripsi diblokir (wajib HTTPS)"
-                else "Unencrypted HTTP downloads are blocked (HTTPS required)"
-            } else {
-                if (isIndo) "Tautan unduhan tidak didukung" else "Unsupported download link"
+        val isDataUrl = AppDownloadManager.isDataDownloadUrl(url)
+        if (!AppDownloadManager.isAllowedDownloadUrl(url) && !isDataUrl) {
+            val msg = when {
+                url.startsWith("http://", true) || url.startsWith("blob:http://", true) -> {
+                    if (isIndo) "Unduhan HTTP tidak terenkripsi diblokir (wajib HTTPS)"
+                    else "Unencrypted HTTP downloads are blocked (HTTPS required)"
+                }
+                else -> if (isIndo) "Tautan unduhan tidak didukung" else "Unsupported download link"
             }
             showToast(msg)
             return
         }
+        val activeTab = _uiState.value.activeTab
+        if (isDataUrl && isDuplicateInlineDownload("data:${activeTab.id}:${url.hashCode()}:$mimeType")) {
+            return
+        }
         val suggested = downloadManager.guessFileName(url, contentDisposition, mimeType)
-        val risk = NativeBridge.analyzeDownloadRisk(url, suggested, mimeType.orEmpty())
-        if (risk != null && (risk.riskLevel == "CRITICAL" || risk.riskLevel == "HIGH")) {
-            NativeBridge.recordSecurityEvent(
-                "DOWNLOAD",
-                "risk=${risk.riskLevel} host=${UrlSanitizer.extractHost(url)} reason=${risk.reason}"
-            )
-            if (risk.riskLevel == "CRITICAL") {
-                showToast("Warning: unencrypted or risky file (${risk.reason})")
+        if (!isDataUrl) {
+            val risk = NativeBridge.analyzeDownloadRisk(url, suggested, mimeType.orEmpty())
+            if (risk != null && (risk.riskLevel == "CRITICAL" || risk.riskLevel == "HIGH")) {
+                NativeBridge.recordSecurityEvent(
+                    "DOWNLOAD",
+                    "risk=${risk.riskLevel} host=${UrlSanitizer.extractHost(url)} reason=${risk.reason}"
+                )
+                if (risk.riskLevel == "CRITICAL") {
+                    showToast("Warning: unencrypted or risky file (${risk.reason})")
+                }
             }
         }
-        val activeTab = _uiState.value.activeTab
         val pageOriginUrl = referer?.takeIf { UrlSanitizer.isSafeWebUrl(it) }
             ?: activeTab.url.takeIf { UrlSanitizer.isSafeWebUrl(it) }
             ?: url
@@ -3442,18 +3891,29 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 )
             }
         } else {
-            val savedName = downloadManager.enqueue(
-                url = url,
-                contentDisposition = contentDisposition,
-                mimeType = mimeType,
-                targetDirPath = _uiState.value.settings.preferredDownloadStoragePath.ifBlank { null },
-                estimatedSizeBytes = contentLength.coerceAtLeast(0L),
-                userAgent = userAgent,
-                referer = referer,
-                isPrivate = isPrivate
-            )
+            val savedName = if (isDataUrl) {
+                downloadManager.saveDataUrl(
+                    dataUrl = url,
+                    contentDisposition = contentDisposition,
+                    mimeType = mimeType,
+                    targetDirPath = _uiState.value.settings.preferredDownloadStoragePath.ifBlank { null }
+                )
+            } else {
+                downloadManager.enqueue(
+                    url = url,
+                    contentDisposition = contentDisposition,
+                    mimeType = mimeType,
+                    targetDirPath = _uiState.value.settings.preferredDownloadStoragePath.ifBlank { null },
+                    estimatedSizeBytes = contentLength.coerceAtLeast(0L),
+                    userAgent = userAgent,
+                    referer = referer,
+                    isPrivate = isPrivate
+                )
+            }
             if (savedName != null) {
                 showToast("Downloading $savedName")
+            } else if (isDataUrl) {
+                showToast(if (isIndo) "Gagal memproses data unduhan" else "Failed to decode download data")
             }
         }
     }
@@ -3564,11 +4024,71 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         reason: String
     ) {
         val strings = appStringsFor(_uiState.value.settings.language)
-        if (reason == "insecure_http_origin" || reason == "untrusted_punycode_origin") {
-            showToast(strings.permissionInsecureOriginBlocked)
-        } else if (categories.isNotEmpty()) {
-            showToast(strings.permissionBlockedNotice)
+        when (reason) {
+            "insecure_http_origin",
+            "untrusted_punycode_origin",
+            MicrophoneDiagnosticStatus.INSECURE_HTTP.code,
+            MicrophoneDiagnosticStatus.UNTRUSTED_ORIGIN.code,
+            MicrophoneDiagnosticStatus.INVALID_ORIGIN.code -> {
+                showToast(strings.permissionInsecureOriginBlocked)
+            }
+            MicrophoneDiagnosticStatus.NO_HARDWARE.code,
+            MicrophoneDiagnosticStatus.PRIVACY_CONTROLS_DISABLED.code,
+            MicrophoneDiagnosticStatus.ANDROID_PERM_PERMANENTLY_DENIED.code,
+            MicrophoneDiagnosticStatus.MIC_IN_USE.code -> {
+                _uiState.update {
+                    it.copy(
+                        permissionDiagnosticAlert = PermissionDiagnosticAlert(
+                            originUrl = originUrl,
+                            statusCode = reason,
+                            categories = categories,
+                            shouldOpenAppSettings = reason == MicrophoneDiagnosticStatus.ANDROID_PERM_PERMANENTLY_DENIED.code
+                        )
+                    )
+                }
+            }
+            else -> if (categories.isNotEmpty()) {
+                showToast(strings.permissionBlockedNotice)
+            }
         }
+    }
+
+    override fun onDiagnoseMicrophone(
+        tabId: Long,
+        originUrl: String,
+        ownBrowserHasActiveMic: Boolean
+    ): MicrophoneDiagnosticOutcome {
+        val st = _uiState.value
+        val originInfo = SitePermissionOriginValidator.canonicalize(originUrl)
+        val isPrivate = st.tabs.firstOrNull { it.id == tabId }?.isPrivate ?: false
+        val snapshot = if (originInfo != null) {
+            if (isPrivate) {
+                st.privateSessionPermissions[tabId]?.get(originInfo.origin)
+                    ?: st.sitePermissionsMap[originInfo.origin]
+            } else {
+                st.sitePermissionsMap[originInfo.origin]
+            }
+        } else {
+            null
+        }
+        val androidGranted = ContextCompat.checkSelfPermission(
+            app,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        return SitePermissionPolicyEngine.diagnoseMicrophone(
+            originUrl = originUrl,
+            siteState = snapshot?.microphone,
+            defaultState = st.settings.defaultPermMicrophone,
+            isPrivate = isPrivate,
+            hasMicHardware = MicrophoneEnvironmentInspector.hasMicrophoneHardware(app),
+            androidPermGranted = androidGranted,
+            androidPermPermanentlyDenied = false,
+            androidPrivacyBlocked = MicrophoneEnvironmentInspector.isMicrophonePrivacySilenced(app),
+            micInUseByOtherApp = MicrophoneEnvironmentInspector.isMicrophoneBusyByOtherApp(
+                context = app,
+                ownBrowserHasActiveMic = ownBrowserHasActiveMic
+            )
+        )
     }
 
     override fun getCurrentSettings(): BrowserSettings = _uiState.value.settings
@@ -3840,6 +4360,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         suggestJob?.cancel()
         translateJobs.values.forEach { it.cancel() }
         translateJobs.clear()
+        dynamicTranslateJobs.values.forEach { it.cancel() }
+        dynamicTranslateJobs.clear()
+        translateGenerations.clear()
         fullscreenCallback = null
         _fullscreenView.value = null
         webViewPool.cancelPendingFileChooser()
