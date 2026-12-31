@@ -64,6 +64,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -72,6 +73,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -99,6 +101,7 @@ import com.example.core.MemoryMode
 import com.example.core.NativeBridge
 import com.example.core.SearchEngine
 import com.example.core.ThemeMode
+import com.example.core.UiSurfaceStyle
 import com.example.core.UrlSanitizer
 import com.example.ui.components.EmptyStatePanel
 import com.example.ui.components.FaviconBadge
@@ -971,6 +974,12 @@ fun SettingsScreen(
                     }
 
                     SettingsCategory.APPEARANCE -> item {
+                        val appearanceChipColors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                            selectedLabelColor = MaterialTheme.colorScheme.primary,
+                            containerColor = Color.Transparent,
+                            labelColor = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                         InsetGroupedSection(header = strings.themeHeader) {
                             Row(
                                 modifier = Modifier.padding(16.dp),
@@ -980,7 +989,42 @@ fun SettingsScreen(
                                     FilterChip(
                                         selected = s.themeMode == mode,
                                         onClick = { onUpdateSettings { it.copy(themeMode = mode) } },
-                                        label = { Text(mode.label) }
+                                        label = { Text(mode.label) },
+                                        colors = appearanceChipColors
+                                    )
+                                }
+                            }
+                            GroupedSeparator()
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = strings.uiSurfaceStyleTitle,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = strings.uiSurfaceStyleSubtitle,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    FilterChip(
+                                        selected = s.uiSurfaceStyle == UiSurfaceStyle.STANDARD,
+                                        onClick = { onUpdateSettings { it.copy(uiSurfaceStyle = UiSurfaceStyle.STANDARD) } },
+                                        label = { Text(strings.uiSurfaceStandardLabel) },
+                                        colors = appearanceChipColors,
+                                        modifier = Modifier.testTag("ui_style_standard")
+                                    )
+                                    FilterChip(
+                                        selected = s.uiSurfaceStyle == UiSurfaceStyle.FROSTED,
+                                        onClick = { onUpdateSettings { it.copy(uiSurfaceStyle = UiSurfaceStyle.FROSTED) } },
+                                        label = { Text(strings.uiSurfaceFrostedLabel) },
+                                        colors = appearanceChipColors,
+                                        modifier = Modifier.testTag("ui_style_frosted")
                                     )
                                 }
                             }
@@ -1005,12 +1049,23 @@ fun SettingsScreen(
                             SettingToggleRow(strings.reduceMotionTitle, strings.reduceMotionSubtitle, s.reduceMotion, { v -> onUpdateSettings { it.copy(reduceMotion = v) } }, "set_reduce_motion")
                             GroupedSeparator()
                             Column(modifier = Modifier.padding(16.dp)) {
-                                Text("${strings.pageTextScaling}: ${s.textZoomPercent}%", style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    text = "${strings.pageTextScaling}: ${s.textZoomPercent}%",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
                                 Slider(
                                     value = s.textZoomPercent.toFloat(),
                                     onValueChange = { v -> onUpdateSettings { it.copy(textZoomPercent = v.toInt()) } },
                                     valueRange = 75f..175f,
-                                    steps = 9
+                                    steps = 9,
+                                    colors = SliderDefaults.colors(
+                                        thumbColor = MaterialTheme.colorScheme.primary,
+                                        activeTrackColor = MaterialTheme.colorScheme.primary,
+                                        inactiveTrackColor = MaterialTheme.colorScheme.surfaceVariant,
+                                        activeTickColor = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.65f),
+                                        inactiveTickColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+                                    )
                                 )
                             }
                         }

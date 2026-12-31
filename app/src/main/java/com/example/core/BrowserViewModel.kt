@@ -3037,7 +3037,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             }
             return
         }
-        viewModelScope.launch(Dispatchers.Main.immediate) {
+        viewModelScope.launch(Dispatchers.Main) {
             if (parentTab != null && !parentTab.isHome && !parentTab.isSuspended && !parentTab.isPrivate) {
                 webViewPool.saveLiveTabState(parentTab.id)
                 webViewPool.captureThumbnail(parentTab.id)
@@ -3057,8 +3057,14 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val isPriv = parentTab?.isPrivate ?: state.activeTab.isPrivate
         val group = if (isPriv) "Private" else (parentTab?.groupName ?: "General")
         if (parentTab != null && !parentTab.isHome && !parentTab.isSuspended && !parentTab.isPrivate) {
-            webViewPool.saveLiveTabState(parentTab.id)
-            webViewPool.captureThumbnail(parentTab.id)
+            val parentId = parentTab.id
+            // Defer parent snapshot off Chromium's synchronous onCreateWindow stack.
+            viewModelScope.launch(Dispatchers.Main) {
+                if (_uiState.value.tabs.any { it.id == parentId && !it.isSuspended }) {
+                    webViewPool.saveLiveTabState(parentId)
+                    webViewPool.captureThumbnail(parentId)
+                }
+            }
         }
         val popupTab = TabItem(
             id = tabIdSeq.incrementAndGet(),
@@ -3084,6 +3090,38 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             )
         }
         return popupTab
+    }
+
+    override fun onAbortPopupTab(tabId: Long) {
+        val preferredParent = popupParents.remove(tabId)
+        popupParents.entries.removeIf { it.value == tabId }
+        synchronized(blockedLock) { pendingTabBlocked.remove(tabId) }
+        VisualCache.removeThumbnail(tabId)
+        TabStateStore.delete(app, tabId)
+        webViewPool.suspendTab(tabId)
+        _uiState.update { state ->
+            val remaining = state.tabs.filterNot { it.id == tabId }
+            if (remaining.size == state.tabs.size) {
+                return@update state
+            }
+            if (remaining.isEmpty()) {
+                val replacement = TabItem(id = tabIdSeq.incrementAndGet(), title = "New Tab")
+                state.copy(tabs = listOf(replacement), activeTabId = replacement.id)
+            } else {
+                val nextActive = if (state.activeTabId == tabId) {
+                    if (preferredParent != null && remaining.any { it.id == preferredParent }) {
+                        preferredParent
+                    } else {
+                        remaining.last().id
+                    }
+                } else {
+                    state.activeTabId
+                }
+                state.copy(tabs = remaining, activeTabId = nextActive)
+            }
+        }
+        syncDeepFreezeAfterMutation()
+        refreshMemorySnapshot()
     }
 
     override fun onClosePopupTab(tabId: Long) {

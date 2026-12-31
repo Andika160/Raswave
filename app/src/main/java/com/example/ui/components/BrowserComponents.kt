@@ -6,6 +6,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -24,6 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -41,8 +43,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -53,11 +59,94 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.core.UiSurfaceStyle
 import com.example.core.UrlSanitizer
 import com.example.core.VisualCache
+import com.example.ui.theme.LocalUiSurfaceStyle
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+data class FrostedSurfacePalette(
+    val containerColor: Color,
+    val sheenBrush: Brush,
+    val borderColor: Color,
+    val borderWidth: Dp,
+    val isFrosted: Boolean
+)
+
+fun frostedSurfacePalette(
+    style: UiSurfaceStyle,
+    colorScheme: ColorScheme,
+    onWallpaper: Boolean = false,
+    isWallpaperLight: Boolean = colorScheme.background.luminance() >= 0.5f,
+    adaptToWallpaperBrightness: Boolean = false
+): FrostedSurfacePalette {
+    val isDarkTheme = colorScheme.background.luminance() < 0.5f
+    if (style != UiSurfaceStyle.FROSTED) {
+        return FrostedSurfacePalette(
+            containerColor = if (onWallpaper) colorScheme.surface.copy(alpha = 0.90f) else colorScheme.surface,
+            sheenBrush = Brush.verticalGradient(listOf(Color.Transparent, Color.Transparent)),
+            borderColor = colorScheme.outlineVariant,
+            borderWidth = 0.5.dp,
+            isFrosted = false
+        )
+    }
+
+    val useLightGlass = if (onWallpaper && adaptToWallpaperBrightness) isWallpaperLight else !isDarkTheme
+    return if (useLightGlass) {
+        FrostedSurfacePalette(
+            containerColor = if (onWallpaper) {
+                Color.White.copy(alpha = 0.48f)
+            } else {
+                Color.White.copy(alpha = 0.84f)
+            },
+            sheenBrush = Brush.verticalGradient(
+                colors = listOf(
+                    Color.White.copy(alpha = if (onWallpaper) 0.28f else 0.36f),
+                    Color(0xFFE6EEF9).copy(alpha = if (onWallpaper) 0.08f else 0.14f)
+                )
+            ),
+            borderColor = if (onWallpaper) {
+                Color.White.copy(alpha = 0.76f)
+            } else {
+                Color(0xFFB5C4DA).copy(alpha = 0.72f)
+            },
+            borderWidth = 0.85.dp,
+            isFrosted = true
+        )
+    } else {
+        FrostedSurfacePalette(
+            containerColor = if (onWallpaper) {
+                Color(0xFF101520).copy(alpha = 0.44f)
+            } else {
+                Color(0xFF1F2430).copy(alpha = 0.84f)
+            },
+            sheenBrush = Brush.verticalGradient(
+                colors = listOf(
+                    Color.White.copy(alpha = if (onWallpaper) 0.13f else 0.08f),
+                    Color(0xFF0A0D14).copy(alpha = if (onWallpaper) 0.14f else 0.10f)
+                )
+            ),
+            borderColor = Color.White.copy(alpha = if (onWallpaper) 0.26f else 0.16f),
+            borderWidth = 0.8.dp,
+            isFrosted = true
+        )
+    }
+}
+
+@Composable
+fun BoxScope.FrostedSheenLayer(
+    palette: FrostedSurfacePalette,
+    shape: Shape = RectangleShape,
+    tintAlphaScale: Float = 1f
+) {
+    FrostedGlassBackdropLayer(
+        palette = palette,
+        shape = shape,
+        tintAlphaScale = tintAlphaScale
+    )
+}
 
 fun formatBytes(bytes: Long): String {
     if (bytes <= 0L) return "0 B"
@@ -138,8 +227,17 @@ fun InsetGroupedSection(
     modifier: Modifier = Modifier,
     header: String? = null,
     footer: String? = null,
+    onWallpaper: Boolean = false,
+    isWallpaperLight: Boolean = false,
     content: @Composable ColumnScope.() -> Unit
 ) {
+    val uiStyle = LocalUiSurfaceStyle.current
+    val palette = frostedSurfacePalette(
+        style = uiStyle,
+        colorScheme = MaterialTheme.colorScheme,
+        onWallpaper = onWallpaper,
+        isWallpaperLight = isWallpaperLight
+    )
     Column(modifier = modifier.fillMaxWidth()) {
         if (!header.isNullOrBlank()) {
             Text(
@@ -152,11 +250,21 @@ fun InsetGroupedSection(
         Surface(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(16.dp),
-            color = MaterialTheme.colorScheme.surface,
-            border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant)
+            color = if (palette.isFrosted) Color.Transparent else palette.containerColor,
+            contentColor = MaterialTheme.colorScheme.onSurface,
+            border = BorderStroke(palette.borderWidth, palette.borderColor)
         ) {
-            Column(modifier = Modifier.fillMaxWidth()) {
-                content()
+            if (palette.isFrosted) {
+                Box(modifier = Modifier.fillMaxWidth()) {
+                    FrostedSheenLayer(palette, RoundedCornerShape(16.dp))
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        content()
+                    }
+                }
+            } else {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    content()
+                }
             }
         }
         if (!footer.isNullOrBlank()) {

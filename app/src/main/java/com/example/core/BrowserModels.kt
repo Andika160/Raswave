@@ -6,6 +6,11 @@ enum class ThemeMode(val label: String) {
     LIGHT("Light")
 }
 
+enum class UiSurfaceStyle(val label: String) {
+    STANDARD("Standard"),
+    FROSTED("Frosted Blur")
+}
+
 enum class ReaderTheme(val code: String) {
     LIGHT("LIGHT"),
     SEPIA("SEPIA"),
@@ -142,6 +147,7 @@ enum class StartPageBackground(val label: String) {
 
 data class BrowserSettings(
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    val uiSurfaceStyle: UiSurfaceStyle = UiSurfaceStyle.STANDARD,
     val dynamicColor: Boolean = false,
     val protectionLevel: ProtectionLevel = ProtectionLevel.STANDARD,
     val adBlockEnabled: Boolean = true,

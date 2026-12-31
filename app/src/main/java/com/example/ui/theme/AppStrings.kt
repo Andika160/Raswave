@@ -100,6 +100,10 @@ interface AppStrings {
     val searchSuggestionsTitle: String
     val searchSuggestionsSubtitle: String
     val themeHeader: String
+    val uiSurfaceStyleTitle: String
+    val uiSurfaceStyleSubtitle: String
+    val uiSurfaceStandardLabel: String
+    val uiSurfaceFrostedLabel: String
     val dynamicColorTitle: String
     val dynamicColorSubtitle: String
     val reduceMotionTitle: String
@@ -390,6 +394,19 @@ interface AppStrings {
     val wallpaperApplyLabel: String
     val wallpaperProcessingLabel: String
     val wallpaperActiveLabel: String
+    // Start Page Voice & Visual Search
+    val voiceSearchLabel: String
+    val voiceSearchPrompt: String
+    val voiceSearchUnavailable: String
+    val imageSearchLabel: String
+    val imageSearchSheetTitle: String
+    val imageSearchTakePhoto: String
+    val imageSearchTakePhotoSubtitle: String
+    val imageSearchFromGallery: String
+    val imageSearchFromGallerySubtitle: String
+    val imageSearchCameraUnavailable: String
+    val imageSearchCameraPermissionDenied: String
+    val imageSearchFallbackNote: String
 }
 
 object EnglishStrings : AppStrings {
@@ -482,6 +499,10 @@ object EnglishStrings : AppStrings {
     override val searchSuggestionsTitle = "Search Suggestions"
     override val searchSuggestionsSubtitle = "Show live search hints as you type"
     override val themeHeader = "Theme"
+    override val uiSurfaceStyleTitle = "UI Element Style"
+    override val uiSurfaceStyleSubtitle = "Choose standard surfaces or lightweight frosted blur synced to your theme"
+    override val uiSurfaceStandardLabel = "Standard"
+    override val uiSurfaceFrostedLabel = "Frosted Blur"
     override val dynamicColorTitle = "Dynamic Color (Android 12+)"
     override val dynamicColorSubtitle = "Use wallpaper accent colors"
     override val reduceMotionTitle = "Reduce Motion"
@@ -746,6 +767,18 @@ object EnglishStrings : AppStrings {
     override val wallpaperApplyLabel = "Apply"
     override val wallpaperProcessingLabel = "Processing image..."
     override val wallpaperActiveLabel = "Active"
+    override val voiceSearchLabel = "Voice search"
+    override val voiceSearchPrompt = "Speak to search"
+    override val voiceSearchUnavailable = "Voice search is not available on this device"
+    override val imageSearchLabel = "Search by image"
+    override val imageSearchSheetTitle = "Search by image"
+    override val imageSearchTakePhoto = "Take a photo"
+    override val imageSearchTakePhotoSubtitle = "Use your camera to capture and search"
+    override val imageSearchFromGallery = "Choose from gallery"
+    override val imageSearchFromGallerySubtitle = "Pick an existing image from your device"
+    override val imageSearchCameraUnavailable = "No camera app available on this device"
+    override val imageSearchCameraPermissionDenied = "Camera permission is needed to take a photo"
+    override val imageSearchFallbackNote = "Opening visual search page directly"
 }
 
 object IndonesianStrings : AppStrings {
@@ -838,6 +871,10 @@ object IndonesianStrings : AppStrings {
     override val searchSuggestionsTitle = "Hint Pencarian"
     override val searchSuggestionsSubtitle = "Tampilkan saran kata kunci saat mengetik"
     override val themeHeader = "Tema"
+    override val uiSurfaceStyleTitle = "Gaya Elemen UI"
+    override val uiSurfaceStyleSubtitle = "Pilih tampilan biasa atau frosted blur ringan yang menyesuaikan tema"
+    override val uiSurfaceStandardLabel = "Biasa"
+    override val uiSurfaceFrostedLabel = "Frosted Blur"
     override val dynamicColorTitle = "Warna Dinamis (Android 12+)"
     override val dynamicColorSubtitle = "Gunakan warna aksen wallpaper perangkat"
     override val reduceMotionTitle = "Kurangi Animasi"
@@ -1102,6 +1139,18 @@ object IndonesianStrings : AppStrings {
     override val wallpaperApplyLabel = "Terapkan"
     override val wallpaperProcessingLabel = "Memproses gambar..."
     override val wallpaperActiveLabel = "Aktif"
+    override val voiceSearchLabel = "Pencarian suara"
+    override val voiceSearchPrompt = "Ucapkan yang ingin dicari"
+    override val voiceSearchUnavailable = "Pencarian suara tidak tersedia di perangkat ini"
+    override val imageSearchLabel = "Cari dengan gambar"
+    override val imageSearchSheetTitle = "Cari dengan gambar"
+    override val imageSearchTakePhoto = "Ambil foto"
+    override val imageSearchTakePhotoSubtitle = "Gunakan kamera untuk memotret dan mencari"
+    override val imageSearchFromGallery = "Pilih dari galeri"
+    override val imageSearchFromGallerySubtitle = "Pilih gambar yang sudah ada di perangkat"
+    override val imageSearchCameraUnavailable = "Aplikasi kamera tidak tersedia di perangkat ini"
+    override val imageSearchCameraPermissionDenied = "Izin kamera diperlukan untuk mengambil foto"
+    override val imageSearchFallbackNote = "Membuka halaman pencarian gambar secara langsung"
 }
 
 fun appStringsFor(language: AppLanguage): AppStrings = when (language) {

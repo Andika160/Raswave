@@ -221,7 +221,8 @@ class MainActivity : ComponentActivity() {
 
             RustLightTheme(
                 darkTheme = darkTheme,
-                dynamicColor = state.settings.dynamicColor
+                dynamicColor = state.settings.dynamicColor,
+                uiSurfaceStyle = state.settings.uiSurfaceStyle
             ) {
                 CompositionLocalProvider(
                     LocalAppStrings provides appStringsFor(state.settings.language)

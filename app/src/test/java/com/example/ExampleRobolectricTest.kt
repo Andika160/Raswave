@@ -674,7 +674,8 @@ class ExampleRobolectricTest {
             }
         }
 
-        composeRule.onNodeWithTag("omnibox_pill").performClick()
+        composeRule.onNodeWithTag("omnibox_pill").assertDoesNotExist()
+        composeRule.onNodeWithTag("start_page_search_input_trigger").performClick()
         composeRule.onNodeWithTag("focused_search_overlay").assertIsDisplayed()
         composeRule.onNodeWithTag("focused_search_context_banner", useUnmergedTree = true).assertIsDisplayed()
         composeRule.onNodeWithText("Startpage", useUnmergedTree = true).assertIsDisplayed()

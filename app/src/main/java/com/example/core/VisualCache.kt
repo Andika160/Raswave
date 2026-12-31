@@ -289,23 +289,23 @@ object VisualCache {
         if (webView == null || !webView.isAttachedToWindow || !webView.isLaidOut) return
         if (webView.width <= 0 || webView.height <= 0) return
 
-        val activity = webView.context.findActivity() ?: return
-        val window = activity.window ?: return
-        val location = IntArray(2)
-        webView.getLocationInWindow(location)
-        val srcRect = Rect(
-            location[0],
-            location[1],
-            location[0] + webView.width,
-            location[1] + webView.height
-        )
-        if (srcRect.isEmpty) return
-
-        val tw = 220
-        val aspect = (webView.height.toFloat() / webView.width.toFloat()).coerceIn(1.0f, 1.8f)
-        val th = (tw * aspect).toInt().coerceIn(220, 360)
-
         runCatching {
+            val activity = webView.context.findActivity() ?: return@runCatching
+            val window = activity.window ?: return@runCatching
+            val location = IntArray(2)
+            webView.getLocationInWindow(location)
+            val srcRect = Rect(
+                location[0],
+                location[1],
+                location[0] + webView.width,
+                location[1] + webView.height
+            )
+            if (srcRect.isEmpty) return@runCatching
+
+            val tw = 220
+            val aspect = (webView.height.toFloat() / webView.width.toFloat()).coerceIn(1.0f, 1.8f)
+            val th = (tw * aspect).toInt().coerceIn(220, 360)
+
             val bmp = Bitmap.createBitmap(tw, th, Bitmap.Config.RGB_565)
             PixelCopy.request(
                 window,

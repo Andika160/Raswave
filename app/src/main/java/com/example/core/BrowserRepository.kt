@@ -243,6 +243,7 @@ class BrowserRepository(
         val map = db.kvSettingDao().getAll().associate { it.key to it.value }
         BrowserSettings(
             themeMode = runCatching { ThemeMode.valueOf(map["themeMode"] ?: "SYSTEM") }.getOrDefault(ThemeMode.SYSTEM),
+            uiSurfaceStyle = runCatching { UiSurfaceStyle.valueOf(map["uiSurfaceStyle"] ?: "STANDARD") }.getOrDefault(UiSurfaceStyle.STANDARD),
             dynamicColor = map["dynamicColor"]?.toBooleanStrictOrNull() ?: false,
             protectionLevel = runCatching { ProtectionLevel.valueOf(map["protectionLevel"] ?: "STANDARD") }.getOrDefault(ProtectionLevel.STANDARD),
             adBlockEnabled = map["adBlockEnabled"]?.toBooleanStrictOrNull() ?: true,
@@ -321,6 +322,7 @@ class BrowserRepository(
     suspend fun saveSettings(s: BrowserSettings) = withContext(Dispatchers.IO) {
         val pairs = listOf(
             "themeMode" to s.themeMode.name,
+            "uiSurfaceStyle" to s.uiSurfaceStyle.name,
             "dynamicColor" to s.dynamicColor.toString(),
             "protectionLevel" to s.protectionLevel.name,
             "adBlockEnabled" to s.adBlockEnabled.toString(),

@@ -11,11 +11,17 @@ object UrlSanitizer {
         "spm", "ref_src", "ref_url", "oly_anon_id", "oly_enc_id"
     )
 
+    private val OPAQUE_NON_HOST_SCHEMES = listOf(
+        "about:", "data:", "blob:", "javascript:", "vbscript:", "file:", "content:", "mailto:", "tel:"
+    )
+
     fun extractHost(rawUrl: String): String {
-        if (rawUrl.isBlank()) return ""
-        NativeBridge.extractHost(rawUrl)?.let { return it }
+        val trimmed = rawUrl.trim()
+        if (trimmed.isBlank()) return ""
+        val lower = trimmed.lowercase()
+        if (OPAQUE_NON_HOST_SCHEMES.any { lower.startsWith(it) }) return ""
+        NativeBridge.extractHost(trimmed)?.let { return it }
         return try {
-            val trimmed = rawUrl.trim()
             val normalized = if (trimmed.contains("://")) trimmed else "https://$trimmed"
             val uriHost = java.net.URI(normalized).host
             if (!uriHost.isNullOrBlank()) {
@@ -28,7 +34,7 @@ object UrlSanitizer {
                 normalizeHost(hostPort)
             }
         } catch (_: Throwable) {
-            val afterScheme = rawUrl.trim().substringAfter("://")
+            val afterScheme = trimmed.substringAfter("://")
             val authority = afterScheme.substringBefore('/').substringBefore('?').substringBefore('#')
             normalizeHost(authority.substringAfterLast('@').substringBefore(':'))
         }

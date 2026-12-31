@@ -50,9 +50,25 @@ pub fn normalize_host(host: &str) -> String {
     no_www.trim_end_matches('.').to_string()
 }
 
+const OPAQUE_NON_HOST_SCHEMES: &[&str] = &[
+    "about:",
+    "data:",
+    "blob:",
+    "javascript:",
+    "vbscript:",
+    "file:",
+    "content:",
+    "mailto:",
+    "tel:",
+];
+
 pub fn extract_host(raw_url: &str) -> String {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if OPAQUE_NON_HOST_SCHEMES.iter().any(|s| lower.starts_with(s)) {
         return String::new();
     }
     let normalized = if trimmed.contains("://") {
@@ -270,7 +286,10 @@ impl UrlSanitizer {
     }
 
     pub fn upgrade_to_https(raw_url: &str) -> String {
-        if raw_url.len() < 7 || !raw_url[..7].eq_ignore_ascii_case("http://") {
+        let Some(prefix) = raw_url.get(..7) else {
+            return raw_url.to_string();
+        };
+        if !prefix.eq_ignore_ascii_case("http://") {
             return raw_url.to_string();
         }
         let host = extract_host(raw_url);

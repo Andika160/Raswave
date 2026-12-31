@@ -1,7 +1,9 @@
 package com.example.core
 
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.MutableContextWrapper
 import android.content.Intent
 import android.graphics.Bitmap
@@ -355,6 +357,7 @@ interface WebViewCallbacks {
     fun onRenderProcessGone(tabId: Long, didCrash: Boolean)
     fun onOpenUrlInNewTab(sourceTabId: Long, url: String)
     fun onCreatePopupTab(sourceTabId: Long): TabItem?
+    fun onAbortPopupTab(tabId: Long) {}
     fun onClosePopupTab(tabId: Long)
     fun getEnabledExtensions(): List<BrowserExtension>
     fun onSwitchSearchEngineAndSearch(
@@ -394,7 +397,22 @@ class WebViewPool(
     private val recentSubresourceUrls = ConcurrentHashMap<Long, MutableSet<String>>()
     private val privateVisitedOrigins = ConcurrentHashMap.newKeySet<String>()
     private val pendingStateSaves = ConcurrentHashMap<Long, Runnable>()
+    private data class AppliedWebViewConfig(
+        val jsAllowed: Boolean,
+        val isDesktop: Boolean,
+        val isPrivate: Boolean,
+        val blockPopups: Boolean,
+        val textZoomPercent: Int,
+        val blockImages: Boolean,
+        val cacheMode: Int,
+        val safeBrowsingEnabled: Boolean,
+        val acceptThirdPartyCookies: Boolean,
+        val isDarkActive: Boolean,
+        val algorithmicDarkeningAllowed: Boolean
+    )
+
     private val lastStateSaveMeta = ConcurrentHashMap<Long, Pair<String, Long>>()
+    private val lastAppliedWebViewConfig = ConcurrentHashMap<Long, AppliedWebViewConfig>()
     private val destroyedIdentityHashes = Collections.synchronizedSet(HashSet<Int>())
     private val destroyedCount = AtomicLong(0L)
     private val rendererGoneCount = AtomicLong(0L)
@@ -538,6 +556,19 @@ class WebViewPool(
         }
     }
 
+    private fun findActivity(ctx: Context?): Activity? {
+        var current = ctx
+        var depth = 0
+        while (current is ContextWrapper && depth < 12) {
+            if (current is Activity) return current
+            val next = current.baseContext
+            if (next === current) break
+            current = next
+            depth++
+        }
+        return current as? Activity
+    }
+
     private fun applyRendererPriority(wv: WebView, isActive: Boolean) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             runCatching {
@@ -673,6 +704,34 @@ class WebViewPool(
         val jsAllowed = siteOverride?.javascriptAllowed ?: settings.javascriptEnabled
         val isDesktop = siteOverride?.desktopMode ?: tab.desktopMode
         val isPrivate = tab.isPrivate
+        val blockImages = settings.dataSaverEnabled && settings.dataSaverBlockImages
+        val targetTextZoom = settings.textZoomPercent.coerceIn(75, 175)
+        val targetCacheMode = when {
+            isPrivate -> WebSettings.LOAD_NO_CACHE
+            continueCacheModeOverride[tab.id] == true -> WebSettings.LOAD_CACHE_ELSE_NETWORK
+            settings.dataSaverEnabled && settings.dataSaverPreferCache -> WebSettings.LOAD_CACHE_ELSE_NETWORK
+            else -> WebSettings.LOAD_DEFAULT
+        }
+        val acceptThirdPartyCookies = !isPrivate && !settings.blockThirdPartyCookies
+        val isDarkActive = isDarkThemeActive(settings)
+        val algorithmicDarkeningAllowed = settings.webDarkModeEnabled && isDarkActive
+
+        val nextConfig = AppliedWebViewConfig(
+            jsAllowed = jsAllowed,
+            isDesktop = isDesktop,
+            isPrivate = isPrivate,
+            blockPopups = settings.blockPopups,
+            textZoomPercent = targetTextZoom,
+            blockImages = blockImages,
+            cacheMode = targetCacheMode,
+            safeBrowsingEnabled = settings.safeBrowsingEnabled,
+            acceptThirdPartyCookies = acceptThirdPartyCookies,
+            isDarkActive = isDarkActive,
+            algorithmicDarkeningAllowed = algorithmicDarkeningAllowed
+        )
+        if (lastAppliedWebViewConfig[tab.id] == nextConfig) {
+            return
+        }
 
         wv.settings.apply {
             javaScriptEnabled = jsAllowed
@@ -690,21 +749,18 @@ class WebViewPool(
             displayZoomControls = false
             useWideViewPort = isDesktop
             loadWithOverviewMode = true
-            textZoom = settings.textZoomPercent.coerceIn(75, 175)
-            val blockImages = settings.dataSaverEnabled && settings.dataSaverBlockImages
+            textZoom = targetTextZoom
             loadsImagesAutomatically = !blockImages
             blockNetworkImage = blockImages
             mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-            cacheMode = when {
-                isPrivate -> WebSettings.LOAD_NO_CACHE
-                continueCacheModeOverride[tab.id] == true -> WebSettings.LOAD_CACHE_ELSE_NETWORK
-                settings.dataSaverEnabled && settings.dataSaverPreferCache -> WebSettings.LOAD_CACHE_ELSE_NETWORK
-                else -> WebSettings.LOAD_DEFAULT
-            }
+            cacheMode = targetCacheMode
             if (mobileUserAgent == null) {
                 mobileUserAgent = userAgentString
             }
-            userAgentString = if (isDesktop) desktopUserAgent else (mobileUserAgent ?: userAgentString)
+            val targetUa = if (isDesktop) desktopUserAgent else (mobileUserAgent ?: userAgentString)
+            if (userAgentString != targetUa) {
+                userAgentString = targetUa
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 safeBrowsingEnabled = settings.safeBrowsingEnabled
             }
@@ -718,11 +774,10 @@ class WebViewPool(
         // Keep third-party cookies strictly blocked on private tabs and honor user preference on normal tabs.
         CookieManager.getInstance().apply {
             setAcceptCookie(true)
-            setAcceptThirdPartyCookies(wv, !isPrivate && !settings.blockThirdPartyCookies)
+            setAcceptThirdPartyCookies(wv, acceptThirdPartyCookies)
         }
 
         // Apply algorithmic darkening via androidx.webkit matched to active app theme.
-        val isDarkActive = isDarkThemeActive(settings)
         themedWrappers[tab.id]?.setTheme(
             if (isDarkActive) {
                 android.R.style.Theme_DeviceDefault_NoActionBar
@@ -734,10 +789,11 @@ class WebViewPool(
             runCatching {
                 WebSettingsCompat.setAlgorithmicDarkeningAllowed(
                     wv.settings,
-                    settings.webDarkModeEnabled && isDarkActive
+                    algorithmicDarkeningAllowed
                 )
             }
         }
+        lastAppliedWebViewConfig[tab.id] = nextConfig
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -1367,14 +1423,56 @@ class WebViewPool(
                     return false
                 }
 
+                // For user-tapped non-auth anchor links (target="_blank"), open directly in a
+                // managed tab to avoid spawning an empty about:blank WebViewTransport window.
+                val hit = runCatching { parent.hitTestResult }.getOrNull()
+                val directUrl = shouldHandleWindowOpenAsNewTab(
+                    isDialog = isDialog,
+                    isUserGesture = isUserGesture,
+                    hitTestType = hit?.type ?: WebView.HitTestResult.UNKNOWN_TYPE,
+                    hitTestExtra = hit?.extra
+                )
+                if (directUrl != null) {
+                    val targetHost = UrlSanitizer.extractHost(directUrl)
+                    if (adBlockEngine.isKnownThreatDomain(targetHost)) {
+                        NativeBridge.recordSecurityEvent("MALWARE_BLOCK", "host=$targetHost")
+                        callbacks.onSecurityWarning(
+                            SecurityWarningState(
+                                url = directUrl,
+                                host = targetHost,
+                                reason = "Blocked locally by Raswave Malvertising / Crypto-Miner list.",
+                                isCertificateError = false
+                            )
+                        )
+                        return false
+                    }
+                    var finalUrl = directUrl
+                    if (settings.stripTrackingParams && !shouldBypassUrlRewrite(finalUrl, isRedirect = false)) {
+                        val (cleaned, removed) = UrlSanitizer.stripTrackingParams(finalUrl)
+                        if (removed > 0) callbacks.onParamsStripped(removed)
+                        finalUrl = cleaned
+                    }
+                    callbacks.onOpenUrlInNewTab(tabId, finalUrl)
+                    return false
+                }
+
                 // Attach a real managed popup tab WebView directly via WebViewTransport
                 // so window.opener, OAuth postMessage(), and window.close() remain intact.
                 val popupTab = callbacks.onCreatePopupTab(tabId) ?: return false
-                val hostCtx = contextWrappers[tabId]?.baseContext ?: parent.context
-                val childWebView = getOrCreate(popupTab, hostCtx)
-                transport.webView = childWebView
-                resultMsg.sendToTarget()
-                return true
+                val hostCtx = findActivity(contextWrappers[tabId]?.baseContext)
+                    ?: findActivity(parent.context)
+                    ?: contextWrappers[tabId]?.baseContext
+                    ?: parent.context
+                return runCatching {
+                    val childWebView = getOrCreate(popupTab, hostCtx)
+                    transport.webView = childWebView
+                    resultMsg.sendToTarget()
+                    true
+                }.getOrElse {
+                    suspendTab(popupTab.id)
+                    callbacks.onAbortPopupTab(popupTab.id)
+                    false
+                }
             }
 
             override fun onCloseWindow(window: WebView?) {
@@ -1738,6 +1836,27 @@ class WebViewPool(
             return authPathHints.any { lowerUrl.contains(it) }
         }
 
+        fun shouldHandleWindowOpenAsNewTab(
+            isDialog: Boolean,
+            isUserGesture: Boolean,
+            hitTestType: Int,
+            hitTestExtra: String?
+        ): String? {
+            if (isDialog || !isUserGesture) return null
+            if (hitTestType != WebView.HitTestResult.SRC_ANCHOR_TYPE) return null
+            val candidate = hitTestExtra?.trim().orEmpty()
+            if (!candidate.startsWith("http://", ignoreCase = true) &&
+                !candidate.startsWith("https://", ignoreCase = true)
+            ) {
+                return null
+            }
+            val host = UrlSanitizer.extractHost(candidate)
+            if (host.isBlank() || isAuthHost(host)) return null
+            val lowerUrl = candidate.lowercase()
+            if (authPathHints.any { lowerUrl.contains(it) }) return null
+            return candidate
+        }
+
         fun shouldOpenCrossSiteInNewTab(
             sourceHost: String,
             targetUrl: String,
@@ -2007,6 +2126,7 @@ class WebViewPool(
     private fun clearTabRuntimeMaps(tabId: Long) {
         pendingStateSaves.remove(tabId)?.let { mainHandler.removeCallbacks(it) }
         lastStateSaveMeta.remove(tabId)
+        lastAppliedWebViewConfig.remove(tabId)
         cancelPendingFileChooser(onlyForTabId = tabId)
         clearTabUrlTracking(tabId)
         currentPageHosts.remove(tabId)

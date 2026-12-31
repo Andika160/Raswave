@@ -138,17 +138,21 @@ import com.example.core.PendingDownloadPrompt
 import com.example.core.ProtectionLevel
 import com.example.core.ScreenRoute
 import com.example.core.TabItem
+import com.example.core.UiSurfaceStyle
 import com.example.core.UrlSanitizer
 import com.example.core.VisualCache
 import com.example.ui.components.EmptyStatePanel
 import com.example.ui.components.FaviconBadge
+import com.example.ui.components.FrostedSheenLayer
 import com.example.ui.components.GroupedNavRow
 import com.example.ui.components.GroupedSeparator
 import com.example.ui.components.InsetGroupedSection
 import com.example.ui.components.StatusPill
 import com.example.ui.components.formatBytes
+import com.example.ui.components.frostedSurfacePalette
 import com.example.ui.components.raswaveSwitchColors
 import com.example.ui.theme.LocalAppStrings
+import com.example.ui.theme.LocalUiSurfaceStyle
 import com.example.ui.theme.PrivateAccentDark
 import com.example.ui.theme.ShieldGreenDark
 import com.example.ui.theme.WarnAmberDark
@@ -1127,11 +1131,16 @@ fun BrowserMenuSheet(
 ) {
     val tab = state.activeTab
     val strings = LocalAppStrings.current
+    val uiStyle = com.example.ui.theme.LocalUiSurfaceStyle.current
     val activeExtensionCount = state.extensions.count { it.enabled }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        containerColor = MaterialTheme.colorScheme.background
+        containerColor = if (uiStyle == com.example.core.UiSurfaceStyle.FROSTED) {
+            MaterialTheme.colorScheme.background.copy(alpha = 0.92f)
+        } else {
+            MaterialTheme.colorScheme.background
+        }
     ) {
         Column(
             modifier = Modifier
@@ -1336,12 +1345,17 @@ fun WebContextMenuBottomSheet(
     onSaveImage: (url: String) -> Unit
 ) {
     val strings = LocalAppStrings.current
+    val uiStyle = com.example.ui.theme.LocalUiSurfaceStyle.current
     val previewUrl = request.linkUrl ?: request.imageUrl.orEmpty()
     val previewHost = UrlSanitizer.extractHost(previewUrl).ifBlank { previewUrl }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        containerColor = MaterialTheme.colorScheme.background
+        containerColor = if (uiStyle == com.example.core.UiSurfaceStyle.FROSTED) {
+            MaterialTheme.colorScheme.background.copy(alpha = 0.92f)
+        } else {
+            MaterialTheme.colorScheme.background
+        }
     ) {
         Column(
             modifier = Modifier
@@ -1436,37 +1450,54 @@ private fun QuickMenuPill(
     activeColor: Color = MaterialTheme.colorScheme.primary,
     onClick: () -> Unit
 ) {
+    val uiStyle = LocalUiSurfaceStyle.current
+    val frosted = frostedSurfacePalette(
+        style = uiStyle,
+        colorScheme = MaterialTheme.colorScheme
+    )
     val contentTint = if (isActive) activeColor else MaterialTheme.colorScheme.onSurface
     Surface(
         onClick = onClick,
         modifier = modifier,
         shape = RoundedCornerShape(14.dp),
-        color = if (isActive) activeColor.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surface,
+        color = when {
+            isActive -> activeColor.copy(alpha = 0.14f)
+            frosted.isFrosted -> Color.Transparent
+            else -> frosted.containerColor
+        },
+        contentColor = contentTint,
         border = BorderStroke(
-            width = if (isActive) 1.dp else 0.5.dp,
-            color = if (isActive) activeColor.copy(alpha = 0.6f) else MaterialTheme.colorScheme.outlineVariant
+            width = if (isActive) 1.dp else frosted.borderWidth,
+            color = if (isActive) activeColor.copy(alpha = 0.6f) else frosted.borderColor
         )
     ) {
-        Column(
-            modifier = Modifier.padding(vertical = 12.dp, horizontal = 4.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(5.dp)
-        ) {
+        Box(modifier = Modifier.fillMaxWidth()) {
+            if (!isActive) {
+                FrostedSheenLayer(frosted, RoundedCornerShape(14.dp))
+            }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 12.dp, horizontal = 4.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
             Icon(
                 imageVector = icon,
                 contentDescription = label,
                 tint = contentTint,
                 modifier = Modifier.size(20.dp)
             )
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelSmall.copy(
-                    fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium
-                ),
-                color = contentTint,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium
+                    ),
+                    color = contentTint,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
     }
 }

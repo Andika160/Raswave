@@ -1,12 +1,18 @@
 package com.example.ui.screens
 
+import android.Manifest
+import android.app.Activity
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
+import android.speech.RecognizerIntent
 import android.view.ViewGroup
 import android.widget.Toast
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -103,6 +109,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -111,6 +118,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -121,11 +129,15 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -135,9 +147,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.example.R
+import com.example.core.AppLanguage
 import com.example.core.BookmarkEntity
 import com.example.core.BrowserSettings
 import com.example.core.BrowserUiState
@@ -150,28 +164,42 @@ import com.example.core.PullAwareWebView
 import com.example.core.ReaderTheme
 import com.example.core.ScreenRoute
 import com.example.core.StartPageBackground
+import com.example.core.StartPageClockFormatter
 import com.example.core.TabItem
 import com.example.core.TabTranslationState
 import com.example.core.ThemeMode
 import com.example.core.TranslateStatus
+import com.example.core.UiSurfaceStyle
 import com.example.core.UrlSanitizer
 import com.example.core.VisualCache
+import com.example.core.VisualSearchHelper
 import com.example.core.WallpaperCatalog
 import com.example.core.WallpaperConfig
 import com.example.core.WallpaperSourceType
 import com.example.core.WallpaperStore
 import com.example.core.WebViewPool
 import com.example.ui.components.FaviconBadge
+import com.example.ui.components.FrostedBackdropState
+import com.example.ui.components.FrostedSheenLayer
 import com.example.ui.components.GroupedSeparator
 import com.example.ui.components.InsetGroupedSection
+import com.example.ui.components.LocalFrostedBackdrop
 import com.example.ui.components.SettingToggleRow
+import com.example.ui.components.StartPageClockHeader
+import com.example.ui.components.StartPageSearchBar
+import com.example.ui.components.VisualSearchSourceSheet
+import com.example.ui.components.createBlurredBackdropImage
 import com.example.ui.components.formatBytes
 import com.example.ui.components.formatTimeShort
+import com.example.ui.components.frostedSurfacePalette
 import com.example.ui.components.hasBundledSiteLogo
+import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.example.ui.theme.LocalAppStrings
+import com.example.ui.theme.LocalUiSurfaceStyle
 import com.example.ui.theme.PrivateAccentDark
 import com.example.ui.theme.PrivatePillDark
 import com.example.ui.theme.ShieldGreenDark
@@ -284,6 +312,11 @@ fun BrowserScreen(
     var showWallpaperStudio by remember { mutableStateOf(false) }
     var isImportingWallpaper by remember { mutableStateOf(false) }
     var showTranslateLanguageSheet by remember { mutableStateOf(false) }
+    var showVisualSearchSheet by remember { mutableStateOf(false) }
+    var isUploadingVisualSearch by remember { mutableStateOf(false) }
+    var pendingVisualCameraUri by remember { mutableStateOf<Uri?>(null) }
+    var pendingVisualCameraPath by remember { mutableStateOf<String?>(null) }
+    val coroutineScope = rememberCoroutineScope()
     val searchFocusRequester = remember { FocusRequester() }
 
     LaunchedEffect(state.settings.customWallpaperPath) {
@@ -366,6 +399,196 @@ fun BrowserScreen(
         }
     }
 
+    val voiceSearchLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val matches = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+            val spoken = matches?.firstOrNull { it.isNotBlank() }?.trim()
+            if (!spoken.isNullOrBlank()) {
+                onSubmitUrl(spoken)
+            }
+        }
+    }
+    val launchVoiceSearch: () -> Unit = {
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(
+                RecognizerIntent.EXTRA_LANGUAGE,
+                if (state.settings.language == AppLanguage.INDONESIAN) "id-ID" else "en-US"
+            )
+            putExtra(RecognizerIntent.EXTRA_PROMPT, strings.voiceSearchPrompt)
+        }
+        val launched = runCatching {
+            if (intent.resolveActivity(context.packageManager) != null) {
+                voiceSearchLauncher.launch(intent)
+                true
+            } else {
+                false
+            }
+        }.getOrDefault(false)
+        if (!launched) {
+            Toast.makeText(context, strings.voiceSearchUnavailable, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val submitVisualSearchImage: (Uri, String?) -> Unit = { uri, tempPath ->
+        if (!isUploadingVisualSearch) {
+            isUploadingVisualSearch = true
+            coroutineScope.launch {
+                val result = withContext(Dispatchers.IO) {
+                    VisualSearchHelper.uploadAndResolveSearchUrl(
+                        context = context,
+                        uri = uri,
+                        engine = state.settings.searchEngine,
+                        tempCameraFilePath = tempPath
+                    )
+                }
+                isUploadingVisualSearch = false
+                if (!result.uploaded) {
+                    Toast.makeText(context, strings.imageSearchFallbackNote, Toast.LENGTH_SHORT).show()
+                }
+                onSubmitUrl(result.url)
+            }
+        } else if (!tempPath.isNullOrBlank()) {
+            runCatching { File(tempPath).delete() }
+        }
+    }
+
+    val clearPendingVisualCamera: () -> Unit = {
+        val path = pendingVisualCameraPath
+        pendingVisualCameraPath = null
+        pendingVisualCameraUri = null
+        if (!path.isNullOrBlank()) {
+            runCatching { File(path).delete() }
+        }
+    }
+
+    val visualSearchDocLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            submitVisualSearchImage(uri, null)
+        }
+    }
+    val visualSearchGetContentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) {
+            submitVisualSearchImage(uri, null)
+        }
+    }
+    var lastVisualPickerLaunchMs by remember { mutableStateOf(0L) }
+    val launchVisualDocOrContentPicker: () -> Unit = {
+        val openedDoc = runCatching { visualSearchDocLauncher.launch(arrayOf("image/*")) }.isSuccess
+        if (!openedDoc) {
+            runCatching { visualSearchGetContentLauncher.launch("image/*") }
+        }
+    }
+    val visualSearchPhotoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            submitVisualSearchImage(uri, null)
+        } else {
+            val elapsedMs = System.currentTimeMillis() - lastVisualPickerLaunchMs
+            if (lastVisualPickerLaunchMs > 0L && elapsedMs in 0L..250L) {
+                lastVisualPickerLaunchMs = 0L
+                launchVisualDocOrContentPicker()
+            }
+        }
+    }
+    val launchVisualGalleryPicker: () -> Unit = {
+        val canUsePhotoPicker = runCatching {
+            ActivityResultContracts.PickVisualMedia.isPhotoPickerAvailable(context) &&
+                (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                    context.packageManager.resolveActivity(
+                        Intent(MediaStore.ACTION_PICK_IMAGES).apply { type = "image/*" },
+                        0
+                    ) != null)
+        }.getOrDefault(false)
+        if (canUsePhotoPicker) {
+            lastVisualPickerLaunchMs = System.currentTimeMillis()
+            val launched = runCatching {
+                visualSearchPhotoPickerLauncher.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                )
+            }.isSuccess
+            if (!launched) {
+                lastVisualPickerLaunchMs = 0L
+                launchVisualDocOrContentPicker()
+            }
+        } else {
+            launchVisualDocOrContentPicker()
+        }
+    }
+
+    val visualCameraLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture()
+    ) { success ->
+        val uri = pendingVisualCameraUri
+        val path = pendingVisualCameraPath
+        pendingVisualCameraUri = null
+        pendingVisualCameraPath = null
+        if (success && uri != null && path != null && File(path).let { it.exists() && it.length() > 0L }) {
+            submitVisualSearchImage(uri, path)
+        } else if (!path.isNullOrBlank()) {
+            runCatching { File(path).delete() }
+        }
+    }
+    val launchVisualCameraCapture: () -> Unit = {
+        clearPendingVisualCamera()
+        val photoPair = runCatching {
+            val captureDir = File(context.cacheDir, "camera_uploads").apply { mkdirs() }
+            val photoFile = File.createTempFile("vsearch_", ".jpg", captureDir)
+            val photoUri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                photoFile
+            )
+            photoFile.absolutePath to photoUri
+        }.getOrNull()
+        if (photoPair == null) {
+            Toast.makeText(context, strings.imageSearchCameraUnavailable, Toast.LENGTH_SHORT).show()
+        } else {
+            val (path, uri) = photoPair
+            pendingVisualCameraPath = path
+            pendingVisualCameraUri = uri
+            val launched = runCatching {
+                visualCameraLauncher.launch(uri)
+            }.isSuccess
+            if (!launched) {
+                clearPendingVisualCamera()
+                Toast.makeText(context, strings.imageSearchCameraUnavailable, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+    val visualCameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            launchVisualCameraCapture()
+        } else {
+            Toast.makeText(context, strings.imageSearchCameraPermissionDenied, Toast.LENGTH_SHORT).show()
+        }
+    }
+    val requestVisualCamera: () -> Unit = {
+        val granted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            launchVisualCameraCapture()
+        } else {
+            val launched = runCatching {
+                visualCameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+            }.isSuccess
+            if (!launched) {
+                Toast.makeText(context, strings.imageSearchCameraUnavailable, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
     val animDuration = if (state.settings.reduceMotion) 0 else 180
     val isDark = when (state.settings.themeMode) {
         ThemeMode.SYSTEM -> isSystemInDarkTheme()
@@ -440,11 +663,51 @@ fun BrowserScreen(
             value = null
         }
     }
+    val uiStyle = LocalUiSurfaceStyle.current
     val hasCustomWallpaper = shouldLoadWallpaper && wallpaperBitmap != null && !wallpaperBitmap!!.isRecycled
+    val blurredBackdrop by produceState<ImageBitmap?>(
+        initialValue = null,
+        key1 = wallpaperBitmap,
+        key2 = hasCustomWallpaper,
+        key3 = uiStyle
+    ) {
+        val bmp = wallpaperBitmap
+        value = if (hasCustomWallpaper && uiStyle == UiSurfaceStyle.FROSTED && bmp != null && !bmp.isRecycled) {
+            withContext(Dispatchers.Default) {
+                createBlurredBackdropImage(bmp)
+            }
+        } else {
+            null
+        }
+        awaitDispose {
+            value = null
+        }
+    }
+    val isWallpaperLight by produceState(
+        initialValue = !isDark,
+        key1 = wallpaperBitmap,
+        key2 = "${wallpaperConfig.brightness}|${wallpaperConfig.overlayDarkness}|${wallpaperConfig.opacity}|$isDark"
+    ) {
+        val bmp = wallpaperBitmap
+        value = if (bmp != null && !bmp.isRecycled && wallpaperConfig.source != WallpaperSourceType.NONE) {
+            withContext(Dispatchers.IO) {
+                val lum = StartPageClockFormatter.estimateTopRegionLuminance(
+                    bitmap = bmp,
+                    brightness = wallpaperConfig.brightness,
+                    overlayDarkness = wallpaperConfig.overlayDarkness,
+                    opacity = wallpaperConfig.opacity,
+                    baseBackgroundLuminance = if (isDark) 0.08f else 0.94f
+                )
+                StartPageClockFormatter.isLightBackdrop(lum)
+            }
+        } else {
+            !isDark
+        }
+    }
 
     LaunchedEffect(isEditing) {
         if (isEditing) {
-            searchInput = activeTab.url
+            searchInput = if (activeTab.url.startsWith("about:", ignoreCase = true)) "" else activeTab.url
             runCatching { searchFocusRequester.requestFocus() }
         }
     }
@@ -455,10 +718,52 @@ fun BrowserScreen(
         onClearSuggestions()
     }
 
+    var rootPosInRoot by remember { mutableStateOf(Offset.Zero) }
+    var rootSize by remember { mutableStateOf(IntSize.Zero) }
+    val gradientPalette = remember(state.settings.startPageBackground, isDark) {
+        startGradientPalette(state.settings.startPageBackground, isDark)
+    }
+    val backdropState = remember(
+        activeTab.isHome,
+        uiStyle,
+        rootPosInRoot,
+        rootSize,
+        blurredBackdrop,
+        wallpaperConfig,
+        gradientPalette,
+        isDark
+    ) {
+        if (activeTab.isHome && uiStyle == UiSurfaceStyle.FROSTED) {
+            FrostedBackdropState(
+                rootPosInRoot = rootPosInRoot,
+                rootSize = rootSize,
+                blurredWallpaper = blurredBackdrop,
+                wallpaperConfig = wallpaperConfig,
+                gradientTop = gradientPalette.top,
+                gradientMid = gradientPalette.mid,
+                gradientBottom = gradientPalette.bottom,
+                glowPrimary = gradientPalette.glowPrimary,
+                glowSecondary = gradientPalette.glowSecondary,
+                isDark = isDark
+            )
+        } else {
+            null
+        }
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
+            .onGloballyPositioned { coords ->
+                val nextPos = coords.positionInRoot()
+                if ((nextPos - rootPosInRoot).getDistanceSquared() > 0.25f) {
+                    rootPosInRoot = nextPos
+                }
+                if (coords.size != rootSize) {
+                    rootSize = coords.size
+                }
+            }
             .imePadding()
     ) {
         if (activeTab.isHome) {
@@ -471,7 +776,8 @@ fun BrowserScreen(
             )
         }
 
-        Column(modifier = Modifier.fillMaxSize()) {
+        CompositionLocalProvider(LocalFrostedBackdrop provides backdropState) {
+            Column(modifier = Modifier.fillMaxSize()) {
             // Subtle top status & display cutout safe area
             Box(
                 modifier = Modifier
@@ -538,6 +844,9 @@ fun BrowserScreen(
                         history = history,
                         isDark = isDark,
                         hasCustomWallpaper = hasCustomWallpaper,
+                        isWallpaperLight = isWallpaperLight,
+                        isClockActive = activeTab.isHome && state.currentRoute == ScreenRoute.BROWSER && isAppStarted && !isEditing,
+                        isUploadingImage = isUploadingVisualSearch,
                         onOpenUrl = { onSubmitUrl(it) },
                         onOpenPrivacy = onOpenPrivacy,
                         onEditStartPage = { showEditStartPage = true },
@@ -549,7 +858,10 @@ fun BrowserScreen(
                                 if (favKey in st.hiddenDefaultFavorites) st
                                 else st.copy(hiddenDefaultFavorites = st.hiddenDefaultFavorites + favKey)
                             }
-                        }
+                        },
+                        onSearchBarClick = { isEditing = true },
+                        onVoiceSearchClick = launchVoiceSearch,
+                        onImageSearchClick = { showVisualSearchSheet = true }
                     )
 
                     activeTab.isSuspended -> SuspendedTabRecoveryPanel(
@@ -796,7 +1108,7 @@ fun BrowserScreen(
                                         )
                                         val subtitleText = when {
                                             activeTab.isPrivate -> strings.privateSearchBannerHint
-                                            !activeTab.isHome && activeTab.host.isNotBlank() -> activeTab.host
+                                            !activeTab.isHome && !activeTab.url.startsWith("about:", ignoreCase = true) && activeTab.host.isNotBlank() -> activeTab.host
                                             else -> strings.searchOrEnterWebsite
                                         }
                                         Text(
@@ -1017,68 +1329,110 @@ fun BrowserScreen(
             }
 
             // === Floating Bottom Address Bar + Compact Safari Toolbar ===
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(
-                        if (isEditing) MaterialTheme.colorScheme.background
-                        else if (activeTab.isHome) Color.Transparent
-                        else MaterialTheme.colorScheme.surface.copy(alpha = 0.98f)
+            val isFrosted = uiStyle == UiSurfaceStyle.FROSTED
+            val toolbarPalette = frostedSurfacePalette(
+                style = uiStyle,
+                colorScheme = MaterialTheme.colorScheme,
+                onWallpaper = activeTab.isHome && hasCustomWallpaper,
+                isWallpaperLight = isWallpaperLight
+            )
+            Box(modifier = Modifier.fillMaxWidth()) {
+                if (activeTab.isHome && isFrosted && !isEditing) {
+                    FrostedSheenLayer(
+                        palette = toolbarPalette,
+                        shape = RectangleShape,
+                        tintAlphaScale = 0.85f
                     )
-                    .windowInsetsPadding(WindowInsets.navigationBars)
-            ) {
-                // Hairline loading progress bar right above the search bar
-                Box(
+                }
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(2.5.dp)
+                        .background(
+                            when {
+                                isEditing -> MaterialTheme.colorScheme.background
+                                activeTab.isHome && isFrosted -> Color.Transparent
+                                activeTab.isHome -> Color.Transparent
+                                isFrosted -> toolbarPalette.containerColor.copy(alpha = 0.86f)
+                                else -> MaterialTheme.colorScheme.surface.copy(alpha = 0.98f)
+                            }
+                        )
+                        .windowInsetsPadding(WindowInsets.navigationBars)
                 ) {
-                    if (activeTab.isLoading) {
-                        LinearProgressIndicator(
-                            progress = { (activeTab.loadProgress / 100f).coerceIn(0.06f, 1f) },
+                    if (isFrosted && !isEditing) {
+                        HorizontalDivider(
+                            thickness = 0.5.dp,
+                            color = toolbarPalette.borderColor.copy(alpha = 0.55f)
+                        )
+                    }
+
+                    // Bottom search bar & page loading indicator are hidden on New Page when not editing
+                    if (!activeTab.isHome || isEditing) {
+                        // Hairline loading progress bar right above the search bar
+                        Box(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(2.5.dp)
-                                .testTag("page_loading_bar"),
-                            color = if (activeTab.isPrivate) PrivateAccentDark else MaterialTheme.colorScheme.primary,
-                            trackColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
-                        )
-                    }
-                }
+                        ) {
+                            if (activeTab.isLoading) {
+                                LinearProgressIndicator(
+                                    progress = { (activeTab.loadProgress / 100f).coerceIn(0.06f, 1f) },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(2.5.dp)
+                                        .testTag("page_loading_bar"),
+                                    color = if (activeTab.isPrivate) PrivateAccentDark else MaterialTheme.colorScheme.primary,
+                                    trackColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                                )
+                            }
+                        }
 
-                // Floating Pill Address Bar
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 8.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    val pillBg = when {
-                        activeTab.isPrivate && isDark -> PrivatePillDark
-                        activeTab.isPrivate -> Color(0xFFECEBF8)
-                        hasCustomWallpaper -> MaterialTheme.colorScheme.surface.copy(alpha = 0.92f)
-                        else -> MaterialTheme.colorScheme.surface
-                    }
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .widthIn(max = 620.dp)
-                            .height(48.dp)
-                            .shadow(
-                                elevation = if (isDark) 2.dp else 5.dp,
+                        // Floating Pill Address Bar
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 8.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            val pillBg = when {
+                                activeTab.isPrivate && isDark -> PrivatePillDark
+                                activeTab.isPrivate -> Color(0xFFECEBF8)
+                                isFrosted && !isEditing -> Color.Transparent
+                                hasCustomWallpaper -> MaterialTheme.colorScheme.surface.copy(alpha = 0.92f)
+                                else -> MaterialTheme.colorScheme.surface
+                            }
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .widthIn(max = 620.dp)
+                                    .height(48.dp)
+                                    .shadow(
+                                        elevation = if (isDark || isFrosted) 2.dp else 5.dp,
+                                        shape = RoundedCornerShape(24.dp),
+                                        ambientColor = Color.Black.copy(alpha = 0.08f),
+                                        spotColor = Color.Black.copy(alpha = 0.10f)
+                                    )
+                                    .clickable(enabled = !isEditing) { isEditing = true }
+                                    .testTag("omnibox_pill"),
                                 shape = RoundedCornerShape(24.dp),
-                                ambientColor = Color.Black.copy(alpha = 0.08f),
-                                spotColor = Color.Black.copy(alpha = 0.10f)
-                            )
-                            .clickable(enabled = !isEditing) { isEditing = true }
-                            .testTag("omnibox_pill"),
-                        shape = RoundedCornerShape(24.dp),
-                        color = pillBg,
-                        border = BorderStroke(
-                            width = if (isEditing) 1.5.dp else 0.5.dp,
-                            color = if (isEditing) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
-                        )
-                    ) {
+                                color = pillBg,
+                                contentColor = MaterialTheme.colorScheme.onSurface,
+                                border = BorderStroke(
+                                    width = when {
+                                        isEditing -> 1.5.dp
+                                        isFrosted && !activeTab.isPrivate -> toolbarPalette.borderWidth
+                                        else -> 0.5.dp
+                                    },
+                                    color = when {
+                                        isEditing -> MaterialTheme.colorScheme.primary
+                                        isFrosted && !activeTab.isPrivate -> toolbarPalette.borderColor
+                                        else -> MaterialTheme.colorScheme.outlineVariant
+                                    }
+                                )
+                            ) {
+                            Box(modifier = Modifier.fillMaxSize()) {
+                                if (isFrosted && !isEditing && !activeTab.isPrivate) {
+                                    FrostedSheenLayer(toolbarPalette, RoundedCornerShape(24.dp))
+                                }
                         if (isEditing) {
                             Row(
                                 modifier = Modifier
@@ -1175,10 +1529,12 @@ fun BrowserScreen(
                                     modifier = Modifier.testTag("shields_button")
                                 ) {
                                     Box(contentAlignment = Alignment.Center) {
+                                        val isAboutBlank = activeTab.url.startsWith("about:", ignoreCase = true)
                                         Icon(
                                             imageVector = when {
                                                 activeTab.isPrivate -> Icons.Default.VisibilityOff
                                                 activeTab.isHome -> Icons.Default.Shield
+                                                isAboutBlank -> Icons.Default.Public
                                                 activeTab.isHttps -> Icons.Default.Lock
                                                 else -> Icons.Default.LockOpen
                                             },
@@ -1186,6 +1542,7 @@ fun BrowserScreen(
                                             tint = when {
                                                 activeTab.isPrivate -> PrivateAccentDark
                                                 activeTab.isHome -> MaterialTheme.colorScheme.primary
+                                                isAboutBlank -> MaterialTheme.colorScheme.onSurfaceVariant
                                                 activeTab.isHttps -> if (isDark) ShieldGreenDark else ShieldGreenLight
                                                 else -> WarnAmberDark
                                             },
@@ -1202,10 +1559,14 @@ fun BrowserScreen(
                                     horizontalArrangement = Arrangement.Center,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
+                                    val isAboutBlank = activeTab.url.startsWith("about:", ignoreCase = true)
                                     Text(
                                         text = when {
                                             activeTab.isHome && activeTab.isPrivate -> strings.searchPrivately
                                             activeTab.isHome -> strings.searchOrEnterWebsite
+                                            isAboutBlank -> activeTab.title.ifBlank {
+                                                if (state.settings.language == AppLanguage.INDONESIAN) "Memuat..." else "Loading..."
+                                            }
                                             else -> activeTab.host.ifBlank { activeTab.url }
                                         },
                                         style = MaterialTheme.typography.bodyMedium.copy(
@@ -1237,21 +1598,23 @@ fun BrowserScreen(
                                     }
                                 }
 
-                                if (activeTab.isHome) {
-                                    Spacer(Modifier.width(48.dp))
-                                } else {
-                                    IconButton(
-                                        onClick = onReloadOrStop,
-                                        modifier = Modifier.testTag("omnibox_reload_button")
-                                    ) {
-                                        Icon(
-                                            imageVector = if (activeTab.isLoading) Icons.Default.Close else Icons.Default.Refresh,
-                                            contentDescription = if (activeTab.isLoading) "Stop" else "Reload",
-                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.size(19.dp)
-                                        )
+                                    if (activeTab.isHome) {
+                                        Spacer(Modifier.width(48.dp))
+                                    } else {
+                                        IconButton(
+                                            onClick = onReloadOrStop,
+                                            modifier = Modifier.testTag("omnibox_reload_button")
+                                        ) {
+                                            Icon(
+                                                imageVector = if (activeTab.isLoading) Icons.Default.Close else Icons.Default.Refresh,
+                                                contentDescription = if (activeTab.isLoading) "Stop" else "Reload",
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(19.dp)
+                                            )
+                                        }
                                     }
                                 }
+                            }
                             }
                         }
                     }
@@ -1269,13 +1632,14 @@ fun BrowserScreen(
                     ) {
                         val iconColor = when {
                             activeTab.isPrivate -> PrivateAccentDark
-                            hasCustomWallpaper -> Color.White
+                            activeTab.isHome && hasCustomWallpaper && isWallpaperLight -> Color(0xFF111827)
+                            activeTab.isHome && hasCustomWallpaper -> Color.White
                             else -> MaterialTheme.colorScheme.primary
                         }
-                        val disabledColor = if (hasCustomWallpaper) {
-                            Color.White.copy(alpha = 0.42f)
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
+                        val disabledColor = when {
+                            activeTab.isHome && hasCustomWallpaper && isWallpaperLight -> Color(0xFF111827).copy(alpha = 0.35f)
+                            activeTab.isHome && hasCustomWallpaper -> Color.White.copy(alpha = 0.42f)
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
                         }
 
                         IconButton(
@@ -1346,7 +1710,9 @@ fun BrowserScreen(
                     }
                 }
             }
+            }
         }
+    }
     }
 
     if (showEditStartPage) {
@@ -1396,6 +1762,14 @@ fun BrowserScreen(
             onSelectTargetLanguage = { langCode -> onTranslatePage(langCode) },
             onUndo = onUndoTranslation,
             onDismiss = { showTranslateLanguageSheet = false }
+        )
+    }
+
+    if (showVisualSearchSheet) {
+        VisualSearchSourceSheet(
+            onDismiss = { showVisualSearchSheet = false },
+            onTakePhoto = requestVisualCamera,
+            onChooseFromGallery = launchVisualGalleryPicker
         )
     }
 }
@@ -1474,25 +1848,49 @@ internal fun SafariStartPage(
     history: List<HistoryEntity>,
     isDark: Boolean,
     hasCustomWallpaper: Boolean,
+    isWallpaperLight: Boolean = !isDark,
+    isClockActive: Boolean = true,
+    isUploadingImage: Boolean = false,
     onOpenUrl: (String) -> Unit,
     onOpenPrivacy: () -> Unit,
     onEditStartPage: () -> Unit,
     onExitPrivate: () -> Unit,
     onAddFavorite: (String, String) -> Unit,
     onDeleteFavorite: (Long) -> Unit,
-    onHideDefaultFavorite: (String) -> Unit = {}
+    onHideDefaultFavorite: (String) -> Unit = {},
+    onSearchBarClick: () -> Unit = {},
+    onVoiceSearchClick: () -> Unit = {},
+    onImageSearchClick: () -> Unit = {}
 ) {
     val strings = LocalAppStrings.current
+    val uiStyle = LocalUiSurfaceStyle.current
     var showAddFavorite by remember { mutableStateOf(false) }
     var pendingDeleteFav by remember { mutableStateOf<FavoritePreset?>(null) }
     val s = state.settings
     val stats = state.stats
-    val backdropTextShadow = if (hasCustomWallpaper) {
-        Shadow(color = Color.Black.copy(alpha = 0.48f), offset = Offset(0f, 1.5f), blurRadius = 5f)
-    } else null
-    val backdropPrimaryColor = if (hasCustomWallpaper) Color.White else MaterialTheme.colorScheme.onBackground
-    val backdropSecondaryColor = if (hasCustomWallpaper) Color.White.copy(alpha = 0.82f) else MaterialTheme.colorScheme.onSurfaceVariant
-    val cardBgColor = if (hasCustomWallpaper) MaterialTheme.colorScheme.surface.copy(alpha = 0.90f) else MaterialTheme.colorScheme.surface
+    val backdropTextShadow = when {
+        hasCustomWallpaper && isWallpaperLight ->
+            Shadow(color = Color.White.copy(alpha = 0.50f), offset = Offset(0f, 1f), blurRadius = 4f)
+        hasCustomWallpaper ->
+            Shadow(color = Color.Black.copy(alpha = 0.48f), offset = Offset(0f, 1.5f), blurRadius = 6f)
+        else -> null
+    }
+    val backdropPrimaryColor = when {
+        hasCustomWallpaper && isWallpaperLight -> Color(0xFF111827)
+        hasCustomWallpaper -> Color.White
+        else -> MaterialTheme.colorScheme.onBackground
+    }
+    val backdropSecondaryColor = when {
+        hasCustomWallpaper && isWallpaperLight -> Color(0xFF1F2937).copy(alpha = 0.82f)
+        hasCustomWallpaper -> Color.White.copy(alpha = 0.86f)
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val cardPalette = frostedSurfacePalette(
+        style = uiStyle,
+        colorScheme = MaterialTheme.colorScheme,
+        onWallpaper = hasCustomWallpaper,
+        isWallpaperLight = isWallpaperLight
+    )
     val totalBlocked = stats.totalAdsBlocked +
         stats.totalTrackersBlocked +
         stats.totalAnalyticsBlocked +
@@ -1521,23 +1919,24 @@ internal fun SafariStartPage(
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
-                .widthIn(max = 660.dp),
+                .widthIn(max = 660.dp)
+                .testTag("start_page_list"),
             contentPadding = PaddingValues(horizontal = 20.dp, vertical = 20.dp),
-            verticalArrangement = Arrangement.spacedBy(26.dp)
+            verticalArrangement = Arrangement.spacedBy(24.dp)
         ) {
-            // Minimal Brand Wordmark Header (small logo + clean editorial spacing)
-            item {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    if (activeTab.isPrivate) {
+            // Compact Private Mode indicator + exit control (kept above clock only in Private mode)
+            if (activeTab.isPrivate) {
+                item(key = "private_header") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
                         Box(
                             modifier = Modifier
-                                .size(32.dp)
+                                .size(30.dp)
                                 .clip(RoundedCornerShape(9.dp))
                                 .background(PrivateAccentDark),
                             contentAlignment = Alignment.Center
@@ -1546,40 +1945,23 @@ internal fun SafariStartPage(
                                 imageVector = Icons.Default.VisibilityOff,
                                 contentDescription = null,
                                 tint = Color.White,
-                                modifier = Modifier.size(18.dp)
+                                modifier = Modifier.size(16.dp)
                             )
                         }
-                    } else {
-                        Box(
-                            modifier = Modifier
-                                .size(32.dp)
-                                .clip(RoundedCornerShape(9.dp))
-                                .background(Color(0xFF0B2A6F)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Image(
-                                painter = painterResource(id = R.drawable.ic_raswave_logo),
-                                contentDescription = "Raswave logo",
-                                contentScale = ContentScale.Fit,
-                                modifier = Modifier.size(26.dp)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = strings.privateBrowsingTitle,
+                                style = MaterialTheme.typography.titleSmall.copy(shadow = backdropTextShadow),
+                                color = backdropPrimaryColor
                             )
-                        }
-                    }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = if (activeTab.isPrivate) strings.privateBrowsingTitle else "Raswave",
-                            style = MaterialTheme.typography.headlineMedium.copy(shadow = backdropTextShadow),
-                            color = backdropPrimaryColor
-                        )
-                        if (activeTab.isPrivate) {
                             Text(
                                 text = strings.privateBrowsingSubtitle,
                                 style = MaterialTheme.typography.bodySmall.copy(shadow = backdropTextShadow),
-                                color = backdropSecondaryColor
+                                color = backdropSecondaryColor,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
-                    }
-                    if (activeTab.isPrivate) {
                         Surface(
                             onClick = onExitPrivate,
                             shape = RoundedCornerShape(999.dp),
@@ -1607,6 +1989,31 @@ internal fun SafariStartPage(
                         }
                     }
                 }
+            }
+
+            // 1. Digital Clock & Full Localized Date (above search bar and FavWeb)
+            item(key = "clock_date_header") {
+                StartPageClockHeader(
+                    language = s.language,
+                    isActive = isClockActive,
+                    primaryColor = backdropPrimaryColor,
+                    secondaryColor = backdropSecondaryColor,
+                    textShadow = backdropTextShadow
+                )
+            }
+
+            // 2. Search Bar with Voice Search and Image Search (gallery / camera)
+            item(key = "start_page_search_bar") {
+                StartPageSearchBar(
+                    placeholder = if (activeTab.isPrivate) strings.searchPrivatelyPlaceholder else strings.searchOrEnterPlaceholder,
+                    isDark = isDark,
+                    hasCustomWallpaper = hasCustomWallpaper,
+                    isWallpaperLight = isWallpaperLight,
+                    isUploadingImage = isUploadingImage,
+                    onSearchClick = onSearchBarClick,
+                    onVoiceSearchClick = onVoiceSearchClick,
+                    onImageSearchClick = onImageSearchClick
+                )
             }
 
             // Favorites Grid (Safari style with authentic brand logos + add/remove custom)
@@ -1684,27 +2091,37 @@ internal fun SafariStartPage(
                                                         .size(56.dp)
                                                         .clip(RoundedCornerShape(15.dp))
                                                         .background(
-                                                            if (hasCustomWallpaper) {
-                                                                Color.White.copy(alpha = 0.20f)
-                                                            } else {
-                                                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
+                                                            when {
+                                                                uiStyle == UiSurfaceStyle.FROSTED -> Color.Transparent
+                                                                hasCustomWallpaper && isWallpaperLight -> Color.Black.copy(alpha = 0.12f)
+                                                                hasCustomWallpaper -> Color.White.copy(alpha = 0.20f)
+                                                                else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
                                                             }
                                                         )
                                                         .border(
-                                                            width = 1.dp,
-                                                            color = if (hasCustomWallpaper) {
-                                                                Color.White.copy(alpha = 0.35f)
-                                                            } else {
-                                                                MaterialTheme.colorScheme.outlineVariant
+                                                            width = if (uiStyle == UiSurfaceStyle.FROSTED) cardPalette.borderWidth else 1.dp,
+                                                            color = when {
+                                                                uiStyle == UiSurfaceStyle.FROSTED -> cardPalette.borderColor
+                                                                hasCustomWallpaper && isWallpaperLight -> Color.Black.copy(alpha = 0.22f)
+                                                                hasCustomWallpaper -> Color.White.copy(alpha = 0.35f)
+                                                                else -> MaterialTheme.colorScheme.outlineVariant
                                                             },
                                                             shape = RoundedCornerShape(15.dp)
                                                         ),
                                                     contentAlignment = Alignment.Center
                                                 ) {
+                                                    if (uiStyle == UiSurfaceStyle.FROSTED) {
+                                                        FrostedSheenLayer(cardPalette, RoundedCornerShape(15.dp))
+                                                    }
                                                     Icon(
                                                         imageVector = Icons.Default.Add,
                                                         contentDescription = "Add custom favorite",
-                                                        tint = if (hasCustomWallpaper) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        tint = when {
+                                                            uiStyle == UiSurfaceStyle.FROSTED -> MaterialTheme.colorScheme.onSurface
+                                                            hasCustomWallpaper && isWallpaperLight -> Color(0xFF111827)
+                                                            hasCustomWallpaper -> Color.White
+                                                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                                        },
                                                         modifier = Modifier.size(24.dp)
                                                     )
                                                 }
@@ -1743,50 +2160,54 @@ internal fun SafariStartPage(
                                 .fillMaxWidth()
                                 .clickable { onOpenPrivacy() },
                             shape = RoundedCornerShape(18.dp),
-                            color = cardBgColor,
-                            border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant)
+                            color = if (cardPalette.isFrosted) Color.Transparent else cardPalette.containerColor,
+                            contentColor = MaterialTheme.colorScheme.onSurface,
+                            border = BorderStroke(cardPalette.borderWidth, cardPalette.borderColor)
                         ) {
-                            Row(
-                                modifier = Modifier.padding(18.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(16.dp)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(44.dp)
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(MaterialTheme.colorScheme.primaryContainer),
-                                    contentAlignment = Alignment.Center
+                            Box(modifier = Modifier.fillMaxWidth()) {
+                                FrostedSheenLayer(cardPalette, RoundedCornerShape(18.dp))
+                                Row(
+                                    modifier = Modifier.padding(18.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(16.dp)
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Shield,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(22.dp)
-                                    )
-                                }
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = if (totalBlocked == 0L) "Shields Ready" else "$totalBlocked Trackers & Ads Blocked",
-                                        style = MaterialTheme.typography.titleSmall,
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    )
-                                    Spacer(Modifier.height(2.dp))
-                                    val baseSummary = if (stats.loadedRuleCount > 0) {
-                                        "${stats.loadedRuleCount} filter rules · ${if (s.dohEnabled) "DoH active" else "DoH off"}"
-                                    } else {
-                                        "Real-time request filtering active"
+                                    Box(
+                                        modifier = Modifier
+                                            .size(44.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(MaterialTheme.colorScheme.primaryContainer),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Shield,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(22.dp)
+                                        )
                                     }
-                                    val dataSaverSummary = when {
-                                        stats.dataSaverEstimatedBytesSaved > 0L -> " · Data Saver: ${formatBytes(stats.dataSaverEstimatedBytesSaved)} saved*"
-                                        s.dataSaverEnabled -> " · Data Saver on"
-                                        else -> ""
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = if (totalBlocked == 0L) "Shields Ready" else "$totalBlocked Trackers & Ads Blocked",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        )
+                                        Spacer(Modifier.height(2.dp))
+                                        val baseSummary = if (stats.loadedRuleCount > 0) {
+                                            "${stats.loadedRuleCount} filter rules · ${if (s.dohEnabled) "DoH active" else "DoH off"}"
+                                        } else {
+                                            "Real-time request filtering active"
+                                        }
+                                        val dataSaverSummary = when {
+                                            stats.dataSaverEstimatedBytesSaved > 0L -> " · Data Saver: ${formatBytes(stats.dataSaverEstimatedBytesSaved)} saved*"
+                                            s.dataSaverEnabled -> " · Data Saver on"
+                                            else -> ""
+                                        }
+                                        Text(
+                                            text = baseSummary + dataSaverSummary,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
                                     }
-                                    Text(
-                                        text = baseSummary + dataSaverSummary,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
                                 }
                             }
                         }
@@ -1811,28 +2232,32 @@ internal fun SafariStartPage(
                                         .width(120.dp)
                                         .clickable { onOpenUrl(item.url) },
                                     shape = RoundedCornerShape(16.dp),
-                                    color = cardBgColor,
-                                    border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant)
+                                    color = if (cardPalette.isFrosted) Color.Transparent else cardPalette.containerColor,
+                                    contentColor = MaterialTheme.colorScheme.onSurface,
+                                    border = BorderStroke(cardPalette.borderWidth, cardPalette.borderColor)
                                 ) {
-                                    Column(
-                                        modifier = Modifier.padding(12.dp),
-                                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        FaviconBadge(host = host, label = item.title, size = 32.dp, cornerRadius = 8.dp)
-                                        Text(
-                                            text = item.title.ifBlank { host },
-                                            style = MaterialTheme.typography.labelLarge,
-                                            color = MaterialTheme.colorScheme.onSurface,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        Text(
-                                            text = host,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
+                                    Box(modifier = Modifier.fillMaxWidth()) {
+                                        FrostedSheenLayer(cardPalette, RoundedCornerShape(16.dp))
+                                        Column(
+                                            modifier = Modifier.padding(12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            FaviconBadge(host = host, label = item.title, size = 32.dp, cornerRadius = 8.dp)
+                                            Text(
+                                                text = item.title.ifBlank { host },
+                                                style = MaterialTheme.typography.labelLarge,
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = host,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -1850,7 +2275,10 @@ internal fun SafariStartPage(
                             style = MaterialTheme.typography.titleMedium.copy(shadow = backdropTextShadow),
                             color = backdropPrimaryColor
                         )
-                        InsetGroupedSection {
+                        InsetGroupedSection(
+                            onWallpaper = hasCustomWallpaper,
+                            isWallpaperLight = isWallpaperLight
+                        ) {
                             readingList.take(4).forEachIndexed { idx, item ->
                                 Row(
                                     modifier = Modifier
@@ -1867,7 +2295,13 @@ internal fun SafariStartPage(
                                     )
                                     Spacer(Modifier.width(12.dp))
                                     Column(modifier = Modifier.weight(1f)) {
-                                        Text(item.title, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(
+                                            text = item.title,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
                                         Text(UrlSanitizer.extractHost(item.url), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
                                     }
                                 }
@@ -1887,7 +2321,10 @@ internal fun SafariStartPage(
                             style = MaterialTheme.typography.titleMedium.copy(shadow = backdropTextShadow),
                             color = backdropPrimaryColor
                         )
-                        InsetGroupedSection {
+                        InsetGroupedSection(
+                            onWallpaper = hasCustomWallpaper,
+                            isWallpaperLight = isWallpaperLight
+                        ) {
                             history.take(4).forEachIndexed { idx, item ->
                                 Row(
                                     modifier = Modifier
@@ -1899,7 +2336,13 @@ internal fun SafariStartPage(
                                     FaviconBadge(host = UrlSanitizer.extractHost(item.url), label = item.title, size = 28.dp, cornerRadius = 7.dp)
                                     Spacer(Modifier.width(12.dp))
                                     Column(modifier = Modifier.weight(1f)) {
-                                        Text(item.title, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(
+                                            text = item.title,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
                                         Text(formatTimeShort(item.visitedAt), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
                                 }
@@ -1921,26 +2364,30 @@ internal fun SafariStartPage(
                     Surface(
                         onClick = onEditStartPage,
                         shape = RoundedCornerShape(999.dp),
-                        color = cardBgColor,
-                        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+                        color = if (cardPalette.isFrosted) Color.Transparent else cardPalette.containerColor,
+                        contentColor = MaterialTheme.colorScheme.onSurface,
+                        border = BorderStroke(cardPalette.borderWidth, cardPalette.borderColor),
                         modifier = Modifier.testTag("edit_start_page_button")
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Tune,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Text(
-                                text = strings.editStartPage,
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
+                        Box {
+                            FrostedSheenLayer(cardPalette, RoundedCornerShape(999.dp))
+                            Row(
+                                modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Tune,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = strings.editStartPage,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
                         }
                     }
                 }
@@ -2320,12 +2767,17 @@ internal fun EditStartPageSheet(
     onOpenWallpaperStudio: () -> Unit
 ) {
     val strings = LocalAppStrings.current
+    val uiStyle = LocalUiSurfaceStyle.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = MaterialTheme.colorScheme.background
+        containerColor = if (uiStyle == UiSurfaceStyle.FROSTED) {
+            MaterialTheme.colorScheme.background.copy(alpha = 0.92f)
+        } else {
+            MaterialTheme.colorScheme.background
+        }
     ) {
         Column(
             modifier = Modifier

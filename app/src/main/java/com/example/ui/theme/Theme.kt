@@ -10,8 +10,13 @@ import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import com.example.core.UiSurfaceStyle
+
+val LocalUiSurfaceStyle = staticCompositionLocalOf { UiSurfaceStyle.STANDARD }
 
 private val DarkColorScheme = darkColorScheme(
     primary = RustBlueDark,
@@ -89,6 +94,7 @@ val RustLightShapes = Shapes(
 fun RustLightTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
     dynamicColor: Boolean = false,
+    uiSurfaceStyle: UiSurfaceStyle = UiSurfaceStyle.STANDARD,
     content: @Composable () -> Unit
 ) {
     val context = LocalContext.current
@@ -100,10 +106,12 @@ fun RustLightTheme(
         else -> LightColorScheme
     }
 
-    MaterialTheme(
-        colorScheme = colorScheme,
-        typography = RustLightTypography,
-        shapes = RustLightShapes,
-        content = content
-    )
+    CompositionLocalProvider(LocalUiSurfaceStyle provides uiSurfaceStyle) {
+        MaterialTheme(
+            colorScheme = colorScheme,
+            typography = RustLightTypography,
+            shapes = RustLightShapes,
+            content = content
+        )
+    }
 }
