@@ -29,7 +29,10 @@ use crate::onboarding::{
     evaluate_onboarding_transition, should_show_onboarding, validate_onboarding_summary,
 };
 use crate::performance::PerformanceEngine;
-use crate::permission_analyzer::{analyze_download_risk, evaluate_site_permission};
+use crate::permission_analyzer::{
+    analyze_download_risk, canonicalize_origin, evaluate_site_permission,
+    evaluate_site_permission_policy,
+};
 use crate::redirect_analyzer::analyze_redirect;
 use crate::security::{build_privacy_headers, classify_url_risk};
 use crate::security_audit::SecurityAuditLog;

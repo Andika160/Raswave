@@ -1,19 +1,16 @@
+## Raswave v1.25.9
+
+### Perbaikan
+- Memperbaiki kegagalan kompilasi core Rust (`jni_bridge`) pada alur build APK rilis dengan melengkapi impor fungsi validasi origin dan evaluasi kebijakan izin situs.
+
 ## Raswave v1.25.8
 
 ### Perbaikan & Peningkatan
-- Mengaktifkan dukungan **Notifikasi Situs** (`window.Notification`) di Pengaturan Situs dan Pengaturan Cepat Situs sehingga pengguna dapat memilih **Tanya setiap kali**, **Diizinkan**, atau **Diblokir** per domain.
-- Situs HTTPS yang diberi izin kini dapat menampilkan dialog izin notifikasi Raswave, meminta izin notifikasi Android bila belum aktif, dan mengirimkan notifikasi sistem saat tab terbuka (dengan keterangan jujur bahwa Web Push latar belakang belum didukung Android WebView).
+- Mengaktifkan **Notifikasi Situs** di Pengaturan Situs dan Pengaturan Cepat Situs dengan pilihan **Tanya setiap kali**, **Diizinkan**, atau **Diblokir** per domain.
+- Situs HTTPS yang diizinkan kini dapat menampilkan dialog izin dan mengirim notifikasi saat tab terbuka.
 
 ## Raswave v1.25.7
 
 ### Baru & Pembaruan
-- Menambahkan menu **Pengaturan Situs** di Pengaturan untuk mengatur izin tiap website (Kamera, Mikrofon, Lokasi, Clipboard, Pop-up, Download otomatis, Pemutaran suara otomatis, JavaScript, Cookie, Penyimpanan situs, dan Akses file) beserta izin default global.
-- Menambahkan panel **Pengaturan Cepat Situs** bernuansa Frosted Glass dari ikon keamanan di bilah alamat, lengkap dengan status HTTPS, kontrol cepat Kamera/Mikrofon/Lokasi, serta tombol **Semua pengaturan situs**.
-- Menambahkan dialog izin situs yang jelas sebelum aplikasi meminta izin perangkat Android, dengan pemblokiran otomatis pada situs HTTP tidak aman, penolakan resource tidak dikenal, dan isolasi izin sementara untuk Mode Privat.
-
-## Raswave v1.25.6
-
-### Perbaikan
-- Menyamakan ekstensi dan format asli gambar wallpaper bawaan menjadi JPG agar tidak lagi memicu salah deteksi keamanan/malware.
-- Memperbaiki fitur pencarian suara (mikrofon) di Beranda agar mendukung layanan suara bawaan langsung di dalam aplikasi maupun lewat aplikasi suara sistem.
-- Memperbaiki pencarian gambar Google Lens agar cookie sesi, User-Agent, dan orientasi foto ikut terkirim sehingga gambar yang dicari serta hasilnya tampil normal.
+- Menambahkan menu **Pengaturan Situs** untuk mengatur izin tiap website (Kamera, Mikrofon, Lokasi, Notifikasi, Clipboard, Pop-up, Download otomatis, Suara otomatis, JavaScript, Cookie, Penyimpanan situs, dan Akses file).
+- Menambahkan panel **Pengaturan Cepat Situs** bernuansa Frosted Glass dari ikon keamanan di bilah alamat.
