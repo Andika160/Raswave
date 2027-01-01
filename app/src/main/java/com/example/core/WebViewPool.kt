@@ -44,11 +44,13 @@ import java.io.ByteArrayInputStream
 import java.io.File
 import java.lang.ref.WeakReference
 import java.net.URI
+import java.security.SecureRandom
 import java.util.Collections
 import java.util.LinkedHashMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import org.json.JSONObject
 import kotlin.math.abs
 
 data class WebFileChooserRequest(
@@ -64,6 +66,14 @@ data class WebContextMenuRequest(
     val isPrivateTab: Boolean,
     val linkUrl: String? = null,
     val imageUrl: String? = null
+)
+
+data class PendingExternalAppPrompt(
+    val tabId: Long,
+    val url: String,
+    val scheme: String,
+    val targetLabel: String,
+    val fallbackUrl: String? = null
 )
 
 /**
@@ -429,6 +439,8 @@ interface WebViewCallbacks {
         androidPrivacyBlocked = false,
         micInUseByOtherApp = false
     )
+    fun onRequestExternalAppLaunch(prompt: PendingExternalAppPrompt) {}
+    fun onNavigateFallbackUrl(tabId: Long, url: String) {}
 }
 
 /**
@@ -460,6 +472,15 @@ class WebViewPool(
     private val pendingStateSaves = ConcurrentHashMap<Long, Runnable>()
     private val temporarySessionGrants = ConcurrentHashMap<Long, MutableSet<String>>()
     private val activeMicGrantTabs = ConcurrentHashMap.newKeySet<Long>()
+    private val blobHelperNonces = ConcurrentHashMap<Long, String>()
+    private val nonceRandom = SecureRandom()
+
+    private fun getOrCreateBlobNonce(tabId: Long): String =
+        blobHelperNonces.computeIfAbsent(tabId) {
+            val bytes = ByteArray(16)
+            nonceRandom.nextBytes(bytes)
+            bytes.joinToString("") { "%02x".format(it) }
+        }
     private data class AppliedWebViewConfig(
         val jsAllowed: Boolean,
         val isDesktop: Boolean,
@@ -956,9 +977,19 @@ class WebViewPool(
     private fun configureWebView(wv: WebView, tab: TabItem) {
         val tabId = tab.id
         applySettings(wv, tab, callbacks.getCurrentSettings())
-        runCatching { wv.addJavascriptInterface(NotificationJsBridge(tabId), "__rwNotifBridge") }
-        runCatching { wv.addJavascriptInterface(PermissionsJsBridge(tabId), "__rwPermBridge") }
-        runCatching { wv.addJavascriptInterface(BlobDownloadJsBridge(tabId), "__rwBlobBridge") }
+        val blobNonce = getOrCreateBlobNonce(tabId)
+        val blobHookJs = buildBlobDownloadHookJs(blobNonce)
+        val supportsWebMessageListener = runCatching {
+            WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
+        }.getOrDefault(false)
+        if (supportsWebMessageListener) {
+            registerAuthenticatedMessageListeners(wv, tabId)
+        } else {
+            // Fallback strictly for legacy WebView < 81 without WebMessageListener support.
+            runCatching { wv.addJavascriptInterface(NotificationJsBridge(tabId), "__rwNotifBridge") }
+            runCatching { wv.addJavascriptInterface(PermissionsJsBridge(tabId), "__rwPermBridge") }
+            runCatching { wv.addJavascriptInterface(BlobDownloadJsBridge(tabId), "__rwBlobBridge") }
+        }
         if (runCatching { WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT) }.getOrDefault(false)) {
             runCatching {
                 WebViewCompat.addDocumentStartJavaScript(
@@ -970,7 +1001,7 @@ class WebViewPool(
             runCatching {
                 WebViewCompat.addDocumentStartJavaScript(
                     wv,
-                    BLOB_DOWNLOAD_HOOK_JS,
+                    blobHookJs,
                     setOf("*")
                 )
             }
@@ -1319,6 +1350,15 @@ class WebViewPool(
                     recoveryShownForTabUrl.remove(tabId)
                 }
                 if (u.isNotBlank() && !u.startsWith("about:")) {
+                    val prevOrigin = SitePermissionOriginValidator.canonicalize(lastMainFrameUrl[tabId].orEmpty())?.origin
+                    val nextOrigin = SitePermissionOriginValidator.canonicalize(u)?.origin
+                    if (prevOrigin != null && nextOrigin != null && prevOrigin != nextOrigin) {
+                        val nonce = blobHelperNonces[tabId]
+                        if (!nonce.isNullOrBlank()) {
+                            val qNonce = JSONObject.quote(nonce)
+                            view?.evaluateJavascript("window.__rwClearCapturedBlobs && window.__rwClearCapturedBlobs($qNonce);", null)
+                        }
+                    }
                     currentPageHosts[tabId] = UrlSanitizer.extractHost(u)
                     recordMainFrameUrl(tabId, u, clearPrevious = false)
                 }
@@ -1373,10 +1413,11 @@ class WebViewPool(
                     }
                     if (canonicalOrigin.isNotEmpty()) {
                         view?.evaluateJavascript(FingerprintShield.buildPermissionsBridgeScript(), null)
+                        pushPermissionStatesToView(view, tabId, canonicalOrigin)
                         val notifJsState = currentNotificationJsState(tabId, canonicalOrigin)
                         view?.evaluateJavascript(FingerprintShield.buildNotificationBridgeScript(notifJsState), null)
                     }
-                    view?.evaluateJavascript(BLOB_DOWNLOAD_HOOK_JS, null)
+                    view?.evaluateJavascript(buildBlobDownloadHookJs(getOrCreateBlobNonce(tabId)), null)
                     if (view != null) {
                         injectMatchingExtensions(view, u, ExtensionRunAt.DOCUMENT_START)
                     }
@@ -1430,9 +1471,10 @@ class WebViewPool(
                         callbacks.onSitePermissionState(tabId, finishedOrigin, SitePermissionCategory.JAVASCRIPT) == PermissionState.ALLOW
                     ) {
                         view.evaluateJavascript(FingerprintShield.buildPermissionsBridgeScript(), null)
+                        pushPermissionStatesToView(view, tabId, finishedOrigin)
                         val notifJsState = currentNotificationJsState(tabId, finishedOrigin)
                         view.evaluateJavascript(FingerprintShield.buildNotificationBridgeScript(notifJsState), null)
-                        view.evaluateJavascript(BLOB_DOWNLOAD_HOOK_JS, null)
+                        view.evaluateJavascript(buildBlobDownloadHookJs(getOrCreateBlobNonce(tabId)), null)
                     }
                     injectMatchingExtensions(view, u, ExtensionRunAt.DOCUMENT_END)
                 }
@@ -2123,22 +2165,16 @@ class WebViewPool(
             val topInfo = lastMainFrameUrl[tabId]
                 ?.takeIf { it.isNotBlank() }
                 ?.let { SitePermissionOriginValidator.canonicalize(it) }
+                ?: return "denied"
             val frameInfo = frameOrigin
                 ?.takeIf { it.isNotBlank() }
                 ?.let { SitePermissionOriginValidator.canonicalize(it) }
-            val effectiveInfo = when {
-                frameInfo != null && topInfo != null -> {
-                    if (frameInfo.origin == topInfo.origin ||
-                        UrlSanitizer.isSameSite(frameInfo.host, topInfo.host)
-                    ) {
-                        frameInfo
-                    } else {
-                        topInfo
-                    }
-                }
-                frameInfo != null -> frameInfo
-                topInfo != null -> topInfo
-                else -> return "denied"
+            val effectiveInfo = if (frameInfo != null &&
+                (frameInfo.origin == topInfo.origin || UrlSanitizer.isSameSite(frameInfo.host, topInfo.host))
+            ) {
+                frameInfo
+            } else {
+                topInfo
             }
             if (!effectiveInfo.isSecureContext || effectiveInfo.isSuspiciousPunycode) {
                 return "denied"
@@ -2164,6 +2200,142 @@ class WebViewPool(
                 PolicyAction.ALLOW -> "granted"
                 PolicyAction.DENY, PolicyAction.UNSUPPORTED -> "denied"
                 PolicyAction.PROMPT_SITE, PolicyAction.PROMPT_ANDROID -> "prompt"
+            }
+        }
+    }
+
+    private fun isOriginMatchingTopFrame(tabId: Long, sourceOrigin: String): Boolean {
+        val topInfo = SitePermissionOriginValidator.canonicalize(lastMainFrameUrl[tabId].orEmpty()) ?: return false
+        val srcInfo = SitePermissionOriginValidator.canonicalize(sourceOrigin) ?: return false
+        return srcInfo.origin == topInfo.origin
+    }
+
+    private fun evaluateSinglePermissionForOrigin(
+        tabId: Long,
+        originUrl: String,
+        normalizedCode: String
+    ): String {
+        val category = when (normalizedCode) {
+            "MICROPHONE" -> SitePermissionCategory.MICROPHONE
+            "CAMERA" -> SitePermissionCategory.CAMERA
+            "GEOLOCATION" -> SitePermissionCategory.LOCATION
+            "NOTIFICATIONS" -> SitePermissionCategory.NOTIFICATIONS
+            "CLIPBOARD" -> SitePermissionCategory.CLIPBOARD
+            else -> return "denied"
+        }
+        val info = SitePermissionOriginValidator.canonicalize(originUrl) ?: return "denied"
+        if (!info.isSecureContext || info.isSuspiciousPunycode) return "denied"
+        val androidGranted = when (category) {
+            SitePermissionCategory.MICROPHONE -> hasAndroidPermission(Manifest.permission.RECORD_AUDIO)
+            SitePermissionCategory.CAMERA -> hasAndroidPermission(Manifest.permission.CAMERA)
+            SitePermissionCategory.LOCATION -> hasAnyLocationPermission()
+            SitePermissionCategory.NOTIFICATIONS -> SiteNotificationDispatcher.hasRuntimeNotificationPermission(context)
+            SitePermissionCategory.CLIPBOARD -> true
+            else -> false
+        }
+        if (androidGranted && hasTemporarySessionGrant(tabId, info.origin, category.code)) {
+            return "granted"
+        }
+        val outcome = callbacks.onEvaluateSitePermission(
+            tabId = tabId,
+            originUrl = info.origin,
+            permissionCode = category.code,
+            androidRuntimeGranted = androidGranted
+        )
+        return when (outcome.action) {
+            PolicyAction.ALLOW -> "granted"
+            PolicyAction.DENY, PolicyAction.UNSUPPORTED -> "denied"
+            PolicyAction.PROMPT_SITE, PolicyAction.PROMPT_ANDROID -> "prompt"
+        }
+    }
+
+    private fun buildPermissionStatesJson(tabId: Long, originUrl: String): JSONObject {
+        val codes = listOf("MICROPHONE", "CAMERA", "GEOLOCATION", "NOTIFICATIONS", "CLIPBOARD")
+        return JSONObject().apply {
+            for (c in codes) {
+                put(c, evaluateSinglePermissionForOrigin(tabId, originUrl, c))
+            }
+        }
+    }
+
+    private fun pushPermissionStatesToView(view: WebView?, tabId: Long, originUrl: String) {
+        if (view == null || originUrl.isBlank()) return
+        val statesJson = buildPermissionStatesJson(tabId, originUrl).toString()
+        view.evaluateJavascript("window.__rwApplyPermStates && window.__rwApplyPermStates($statesJson);", null)
+    }
+
+    private fun registerAuthenticatedMessageListeners(wv: WebView, tabId: Long) {
+        runCatching {
+            WebViewCompat.addWebMessageListener(wv, "__rwNotifMsg", setOf("*")) { _, message, sourceOrigin, isMainFrame, _ ->
+                if (!pool.containsKey(tabId) || !isMainFrame) return@addWebMessageListener
+                val src = sourceOrigin?.toString().orEmpty()
+                if (!isOriginMatchingTopFrame(tabId, src)) return@addWebMessageListener
+                val raw = message.data ?: return@addWebMessageListener
+                if (raw.length > 4096) return@addWebMessageListener
+                val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return@addWebMessageListener
+                val action = obj.optString("action")
+                when (action) {
+                    "requestPermission" -> {
+                        NotificationJsBridge(tabId).requestPermission(obj.optString("key"))
+                    }
+                    "show" -> {
+                        NotificationJsBridge(tabId).showNotification(
+                            obj.optString("title"),
+                            obj.optString("body"),
+                            obj.optString("tag")
+                        )
+                    }
+                    "close" -> {
+                        NotificationJsBridge(tabId).closeNotification(obj.optString("tag"))
+                    }
+                }
+            }
+        }
+        runCatching {
+            WebViewCompat.addWebMessageListener(wv, "__rwPermMsg", setOf("*")) { _, message, sourceOrigin, isMainFrame, replyProxy ->
+                if (!pool.containsKey(tabId)) return@addWebMessageListener
+                val topInfo = SitePermissionOriginValidator.canonicalize(lastMainFrameUrl[tabId].orEmpty())
+                    ?: return@addWebMessageListener
+                val srcInfo = SitePermissionOriginValidator.canonicalize(sourceOrigin?.toString().orEmpty())
+                    ?: return@addWebMessageListener
+                val effectiveOrigin = if (isMainFrame || srcInfo.origin == topInfo.origin || UrlSanitizer.isSameSite(srcInfo.host, topInfo.host)) {
+                    srcInfo.origin
+                } else {
+                    return@addWebMessageListener
+                }
+                val raw = message.data ?: return@addWebMessageListener
+                if (raw.length > 512) return@addWebMessageListener
+                val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return@addWebMessageListener
+                when (obj.optString("action")) {
+                    "sync" -> {
+                        val payload = JSONObject().put("states", buildPermissionStatesJson(tabId, effectiveOrigin))
+                        runCatching { replyProxy.postMessage(payload.toString()) }
+                    }
+                    "query" -> {
+                        val code = obj.optString("code").trim().uppercase()
+                        val state = evaluateSinglePermissionForOrigin(tabId, effectiveOrigin, code)
+                        val payload = JSONObject().put("code", code).put("state", state)
+                        runCatching { replyProxy.postMessage(payload.toString()) }
+                    }
+                }
+            }
+        }
+        runCatching {
+            WebViewCompat.addWebMessageListener(wv, "__rwBlobMsg", setOf("*")) { _, message, sourceOrigin, isMainFrame, _ ->
+                if (!pool.containsKey(tabId)) return@addWebMessageListener
+                val src = sourceOrigin?.toString().orEmpty()
+                if (!isMainFrame && !isOriginMatchingTopFrame(tabId, src)) return@addWebMessageListener
+                val raw = message.data ?: return@addWebMessageListener
+                if (raw.length > 512 * 1024) return@addWebMessageListener
+                val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return@addWebMessageListener
+                val bridge = BlobDownloadJsBridge(tabId)
+                when (obj.optString("action")) {
+                    "recordDownloadName" -> bridge.recordDownloadName(obj.optString("href"), obj.optString("fileName"))
+                    "onStart" -> bridge.onStart(obj.optString("token"), obj.optString("mimeType"), obj.optDouble("totalBytes", 0.0))
+                    "onChunk" -> bridge.onChunk(obj.optString("token"), obj.optString("chunk"))
+                    "onFinish" -> bridge.onFinish(obj.optString("token"))
+                    "onError" -> bridge.onError(obj.optString("token"), obj.optString("reason"))
+                }
             }
         }
     }
@@ -2298,7 +2470,12 @@ class WebViewPool(
             tempFile = tempFile
         )
         activeBlobCaptures[token] = capture
-        val js = buildBlobFetchScript(blobUrl, token, AppDownloadManager.MAX_BLOB_DOWNLOAD_BYTES)
+        val js = buildBlobFetchScript(
+            blobUrl = blobUrl,
+            token = token,
+            maxBytes = AppDownloadManager.MAX_BLOB_DOWNLOAD_BYTES,
+            helperNonce = getOrCreateBlobNonce(tabId)
+        )
         wv.evaluateJavascript(js, null)
     }
 
@@ -2435,8 +2612,12 @@ class WebViewPool(
         }
     }
 
-    private fun buildBlobFetchScript(blobUrl: String, token: String, maxBytes: Long): String =
-        Companion.buildBlobFetchScript(blobUrl, token, maxBytes)
+    private fun buildBlobFetchScript(
+        blobUrl: String,
+        token: String,
+        maxBytes: Long,
+        helperNonce: String = ""
+    ): String = Companion.buildBlobFetchScript(blobUrl, token, maxBytes, helperNonce)
 
     private fun currentNotificationJsState(tabId: Long, canonicalOrigin: String): String {
         if (canonicalOrigin.isBlank()) return "denied"
@@ -2942,6 +3123,7 @@ class WebViewPool(
         if (!UrlSanitizer.isAllowedExternalAppScheme(rawUrl)) return false
         val trimmed = rawUrl.trim()
         val lower = trimmed.lowercase()
+        val tabId = pool.entries.firstOrNull { it.value === fallbackWebView }?.key ?: -1L
         return try {
             if (lower.startsWith("intent://")) {
                 val parsed = Intent.parseUri(trimmed, Intent.URI_INTENT_SCHEME).apply {
@@ -2952,38 +3134,77 @@ class WebViewPool(
                 }
                 val innerScheme = parsed.data?.scheme?.lowercase().orEmpty()
                 if (innerScheme in UrlSanitizer.BLOCKED_APP_SCHEMES) return false
+                val fallbackUrl = parsed.getStringExtra("browser_fallback_url")
+                    ?.takeIf { UrlSanitizer.isSafeWebUrl(it) }
+                val targetLabel = parsed.`package`?.takeIf { it.isNotBlank() }
+                    ?: parsed.data?.host?.takeIf { it.isNotBlank() }
+                    ?: innerScheme.ifBlank { "intent" }
+                callbacks.onRequestExternalAppLaunch(
+                    PendingExternalAppPrompt(
+                        tabId = tabId,
+                        url = trimmed,
+                        scheme = innerScheme.ifBlank { "intent" },
+                        targetLabel = targetLabel,
+                        fallbackUrl = fallbackUrl
+                    )
+                )
+                true
+            } else {
+                val uri = Uri.parse(trimmed)
+                val scheme = uri.scheme?.lowercase().orEmpty()
+                if (scheme.isBlank() || scheme in UrlSanitizer.BLOCKED_APP_SCHEMES) return false
+                val targetLabel = uri.host?.takeIf { it.isNotBlank() } ?: uri.schemeSpecificPart.take(40)
+                callbacks.onRequestExternalAppLaunch(
+                    PendingExternalAppPrompt(
+                        tabId = tabId,
+                        url = trimmed,
+                        scheme = scheme,
+                        targetLabel = targetLabel.ifBlank { scheme },
+                        fallbackUrl = null
+                    )
+                )
+                true
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
 
+    fun launchConfirmedExternalApp(prompt: PendingExternalAppPrompt): Boolean {
+        if (!UrlSanitizer.isAllowedExternalAppScheme(prompt.url)) return false
+        val trimmed = prompt.url.trim()
+        val lower = trimmed.lowercase()
+        return runCatching {
+            if (lower.startsWith("intent://")) {
+                val parsed = Intent.parseUri(trimmed, Intent.URI_INTENT_SCHEME).apply {
+                    addCategory(Intent.CATEGORY_BROWSABLE)
+                    component = null
+                    selector = null
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                val innerScheme = parsed.data?.scheme?.lowercase().orEmpty()
+                if (innerScheme in UrlSanitizer.BLOCKED_APP_SCHEMES) return false
                 val launched = runCatching {
-                    hostContext.startActivity(parsed)
+                    context.startActivity(parsed)
                     true
                 }.getOrDefault(false)
-                if (launched) return true
-
-                val fallbackUrl = parsed.getStringExtra("browser_fallback_url")
-                if (!fallbackUrl.isNullOrBlank() && UrlSanitizer.isSafeWebUrl(fallbackUrl)) {
-                    val wvRef = WeakReference(fallbackWebView)
-                    fallbackWebView?.post {
-                        val targetWv = wvRef.get()
-                        if (targetWv != null && !isInstanceDestroyed(targetWv)) {
-                            targetWv.loadUrl(fallbackUrl)
-                        }
-                    }
-                    return true
+                if (launched) return@runCatching true
+                val fallback = prompt.fallbackUrl ?: parsed.getStringExtra("browser_fallback_url")
+                if (!fallback.isNullOrBlank() && UrlSanitizer.isSafeWebUrl(fallback) && prompt.tabId >= 0L) {
+                    callbacks.onNavigateFallbackUrl(prompt.tabId, fallback)
+                    true
+                } else {
+                    false
                 }
-                false
             } else {
                 val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(trimmed)).apply {
                     addCategory(Intent.CATEGORY_BROWSABLE)
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
-                runCatching {
-                    hostContext.startActivity(viewIntent)
-                    true
-                }.getOrDefault(false)
+                context.startActivity(viewIntent)
+                true
             }
-        } catch (_: Throwable) {
-            false
-        }
+        }.getOrDefault(false)
     }
 
     private fun dataSaverBlockedBytes(
@@ -3008,11 +3229,39 @@ class WebViewPool(
          *   `__rwReleaseBlob(url)` so references are released immediately once download completes.
          * - Never calls `preventDefault()` or alters page behavior.
          */
-        const val BLOB_DOWNLOAD_HOOK_JS: String = """
+        private fun jsStringLiteral(value: String): String = buildString(value.length + 2) {
+            append('"')
+            for (ch in value) {
+                when (ch) {
+                    '\\' -> append("\\\\")
+                    '"' -> append("\\\"")
+                    '\n' -> append("\\n")
+                    '\r' -> append("\\r")
+                    '\t' -> append("\\t")
+                    '\b' -> append("\\b")
+                    '\u000C' -> append("\\f")
+                    '\u2028' -> append("\\u2028")
+                    '\u2029' -> append("\\u2029")
+                    else -> if (ch.code < 0x20) {
+                        append("\\u").append(ch.code.toString(16).padStart(4, '0'))
+                    } else {
+                        append(ch)
+                    }
+                }
+            }
+            append('"')
+        }
+
+        val BLOB_DOWNLOAD_HOOK_JS: String = buildBlobDownloadHookJs("")
+
+        fun buildBlobDownloadHookJs(helperNonce: String = ""): String {
+            val escapedNonce = jsStringLiteral(helperNonce)
+            return """
             (function() {
                 try {
                     if (window.__rwBlobHooked) return;
                     window.__rwBlobHooked = true;
+                    var HELPER_NONCE = $escapedNonce;
                     var MAX_CACHE_BYTES = 67108864;
                     var RECENT_REVOKE_MAX_BYTES = 26214400;
                     var MAX_ENTRIES = 24;
@@ -3170,16 +3419,30 @@ class WebViewPool(
                         wrapUrlApi(window.webkitURL);
                     }
 
-                    window.__rwGetCapturedBlob = function(url) {
+                    window.__rwGetCapturedBlob = function(url, nonce) {
                         try {
+                            if (HELPER_NONCE && nonce !== HELPER_NONCE) return null;
                             var entry = cache[String(url || "")];
                             return entry ? entry.blob : null;
                         } catch (_) {
                             return null;
                         }
                     };
-                    window.__rwReleaseBlob = function(url) {
-                        try { return releaseUrl(String(url || "")); } catch (_) { return false; }
+                    window.__rwReleaseBlob = function(url, nonce) {
+                        try {
+                            if (HELPER_NONCE && nonce !== HELPER_NONCE) return false;
+                            return releaseUrl(String(url || ""));
+                        } catch (_) { return false; }
+                    };
+                    window.__rwClearCapturedBlobs = function(nonce) {
+                        try {
+                            if (HELPER_NONCE && nonce !== HELPER_NONCE) return false;
+                            var snapshot = keys.slice();
+                            for (var i = 0; i < snapshot.length; i++) {
+                                releaseUrl(snapshot[i]);
+                            }
+                            return true;
+                        } catch (_) { return false; }
                     };
 
                     function reportAnchor(el) {
@@ -3187,11 +3450,17 @@ class WebViewPool(
                         var href = el.href || el.getAttribute("href") || "";
                         var hrefStr = href ? String(href) : "";
                         var entry = /^blob:/i.test(hrefStr) ? pinBlob(hrefStr) : null;
-                        var bridge = window.__rwBlobBridge;
-                        if (!bridge || typeof bridge.recordDownloadName !== "function") return;
                         var name = el.getAttribute("download") || el.download || (entry && entry.name) || "";
                         if (name && hrefStr) {
-                            bridge.recordDownloadName(hrefStr, String(name));
+                            if (window.__rwBlobMsg && typeof window.__rwBlobMsg.postMessage === "function") {
+                                window.__rwBlobMsg.postMessage(JSON.stringify({
+                                    action: "recordDownloadName",
+                                    href: hrefStr,
+                                    fileName: String(name)
+                                }));
+                            } else if (window.__rwBlobBridge && typeof window.__rwBlobBridge.recordDownloadName === "function") {
+                                window.__rwBlobBridge.recordDownloadName(hrefStr, String(name));
+                            }
                         }
                     }
 
@@ -3222,17 +3491,38 @@ class WebViewPool(
                     }
                 } catch (_) {}
             })();
-        """
+            """.trimIndent()
+        }
 
-        fun buildBlobFetchScript(blobUrl: String, token: String, maxBytes: Long): String {
-            val escapedUrl = org.json.JSONObject.quote(blobUrl)
-            val escapedToken = org.json.JSONObject.quote(token)
+        fun buildBlobFetchScript(
+            blobUrl: String,
+            token: String,
+            maxBytes: Long,
+            helperNonce: String = ""
+        ): String {
+            val escapedUrl = jsStringLiteral(blobUrl)
+            val escapedToken = jsStringLiteral(token)
+            val escapedNonce = jsStringLiteral(helperNonce)
             return """
                 (function() {
-                    var bridge = window.__rwBlobBridge;
-                    if (!bridge) return;
+                    var msgChannel = window.__rwBlobMsg;
+                    var legacyBridge = window.__rwBlobBridge;
+                    if ((!msgChannel || typeof msgChannel.postMessage !== "function") && !legacyBridge) return;
+                    var send = function(action, payload) {
+                        if (msgChannel && typeof msgChannel.postMessage === "function") {
+                            payload.action = action;
+                            msgChannel.postMessage(JSON.stringify(payload));
+                            return;
+                        }
+                        if (!legacyBridge) return;
+                        if (action === "onStart") legacyBridge.onStart(payload.token, payload.mimeType, payload.totalBytes);
+                        else if (action === "onChunk") legacyBridge.onChunk(payload.token, payload.chunk);
+                        else if (action === "onFinish") legacyBridge.onFinish(payload.token);
+                        else if (action === "onError") legacyBridge.onError(payload.token, payload.reason);
+                    };
                     var url = $escapedUrl;
                     var token = $escapedToken;
+                    var nonce = $escapedNonce;
                     var maxBytes = $maxBytes;
                     var chunkSize = 262144;
                     var done = false;
@@ -3241,7 +3531,7 @@ class WebViewPool(
                         if (!win || depth > 3) return null;
                         try {
                             if (typeof win.__rwGetCapturedBlob === "function") {
-                                var b = win.__rwGetCapturedBlob(targetUrl);
+                                var b = win.__rwGetCapturedBlob(targetUrl, nonce);
                                 if (b) return b;
                             }
                         } catch (_) {}
@@ -3261,7 +3551,7 @@ class WebViewPool(
                         if (!win || depth > 3) return;
                         try {
                             if (typeof win.__rwReleaseBlob === "function") {
-                                win.__rwReleaseBlob(targetUrl);
+                                win.__rwReleaseBlob(targetUrl, nonce);
                             }
                         } catch (_) {}
                         try {
@@ -3278,14 +3568,14 @@ class WebViewPool(
                         if (done) return;
                         done = true;
                         releaseCapturedBlob(window, url, 0);
-                        try { bridge.onError(token, String(reason || "Blob read failed")); } catch (_) {}
+                        try { send("onError", { token: token, reason: String(reason || "Blob read failed") }); } catch (_) {}
                     }
 
                     function finish() {
                         if (done) return;
                         done = true;
                         releaseCapturedBlob(window, url, 0);
-                        try { bridge.onFinish(token); } catch (_) {}
+                        try { send("onFinish", { token: token }); } catch (_) {}
                     }
 
                     function streamBlob(blob) {
@@ -3293,7 +3583,7 @@ class WebViewPool(
                         if (!blob) { fail("Blob unavailable"); return; }
                         if (blob.size > maxBytes) { fail("File exceeds 64 MB limit"); return; }
                         try {
-                            bridge.onStart(token, blob.type || "application/octet-stream", blob.size || 0);
+                            send("onStart", { token: token, mimeType: blob.type || "application/octet-stream", totalBytes: blob.size || 0 });
                         } catch (e) {
                             fail(String(e || "Bridge start failed"));
                             return;
@@ -3311,7 +3601,7 @@ class WebViewPool(
                                     var res = reader.result || "";
                                     var idx = typeof res === "string" ? res.indexOf(",") : -1;
                                     if (idx < 0) { fail("Read error"); return; }
-                                    bridge.onChunk(token, res.substring(idx + 1));
+                                    send("onChunk", { token: token, chunk: res.substring(idx + 1) });
                                     offset = end;
                                     next();
                                 } catch (e) {
@@ -3811,6 +4101,7 @@ class WebViewPool(
         continueCacheModeOverride.remove(tabId)
         temporarySessionGrants.remove(tabId)
         activeMicGrantTabs.remove(tabId)
+        blobHelperNonces.remove(tabId)
         downloadNameHints.remove(tabId)
         val staleTokens = activeBlobCaptures.entries.filter { it.value.tabId == tabId }.map { it.key }
         staleTokens.forEach { abortBlobCapture(it, reason = null) }
@@ -3838,6 +4129,11 @@ class WebViewPool(
             runCatching { wv.removeJavascriptInterface("__rwNotifBridge") }
             runCatching { wv.removeJavascriptInterface("__rwPermBridge") }
             runCatching { wv.removeJavascriptInterface("__rwBlobBridge") }
+            if (runCatching { WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER) }.getOrDefault(false)) {
+                runCatching { WebViewCompat.removeWebMessageListener(wv, "__rwNotifMsg") }
+                runCatching { WebViewCompat.removeWebMessageListener(wv, "__rwPermMsg") }
+                runCatching { WebViewCompat.removeWebMessageListener(wv, "__rwBlobMsg") }
+            }
             wv.setDownloadListener(null)
             wv.setOnTouchListener(null)
             wv.setOnLongClickListener(null)

@@ -5,6 +5,7 @@ import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Environment
 import android.provider.DocumentsContract
 import androidx.core.content.FileProvider
 import java.io.File
@@ -89,15 +90,30 @@ object AppFileOpener {
         if (localPath.startsWith("mediastore://")) return null
 
         val file = File(localPath)
-        if (!file.exists() || !file.canRead()) return null
+        if (!file.exists() || !file.isFile || !file.canRead()) return null
+        if (!isAllowedDownloadFile(context, file)) return null
 
         val providerUri = runCatching {
-            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file.canonicalFile)
         }.getOrNull()
         if (providerUri != null) return providerUri
 
         // Fallback for removable SD card or unmapped paths: stage into cacheDir and serve via FileProvider.
-        return copyFileToCache(context, file, safeName, subDir = if (forApk) "updates" else "shared")
+        return copyFileToCache(context, file.canonicalFile, safeName, subDir = if (forApk) "updates" else "shared")
+    }
+
+    internal fun isAllowedDownloadFile(context: Context, file: File): Boolean {
+        val canonical = runCatching { file.canonicalFile }.getOrNull() ?: return false
+        val allowedRoots = buildList {
+            runCatching { context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)?.canonicalFile }.getOrNull()?.let(::add)
+            runCatching { File(context.filesDir, "downloads").canonicalFile }.getOrNull()?.let(::add)
+            runCatching { File(context.cacheDir, "updates").canonicalFile }.getOrNull()?.let(::add)
+            runCatching { File(context.cacheDir, "shared").canonicalFile }.getOrNull()?.let(::add)
+            runCatching { Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)?.canonicalFile }.getOrNull()?.let(::add)
+        }
+        return allowedRoots.any { root ->
+            canonical.path.startsWith(root.path + File.separator)
+        }
     }
 
     fun launchOpenIntent(

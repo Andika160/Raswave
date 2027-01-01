@@ -59,6 +59,7 @@ data class BrowserUiState(
     val selectedSitePermissionOrigin: String? = null,
     val protectedSiteCounts: Map<String, Int> = emptyMap(),
     val pendingDownload: PendingDownloadPrompt? = null,
+    val pendingExternalAppPrompt: PendingExternalAppPrompt? = null,
     val extensions: List<BrowserExtension> = emptyList(),
     val isInstallingExtension: Boolean = false,
     val coldStartMs: Long = 0L,
@@ -459,13 +460,34 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
         val data = intent.dataString?.trim() ?: return
         if (intent.action == Intent.ACTION_VIEW && (data.startsWith("http://", true) || data.startsWith("https://", true))) {
+            val sanitized = UrlSanitizer.stripTrackingParams(data).first
+            if (!UrlSanitizer.isSafeWebUrl(sanitized)) return
+            val host = UrlSanitizer.extractHost(sanitized)
+            if (host.isNotBlank() && adBlockEngine.isKnownThreatDomain(host)) {
+                _uiState.update {
+                    it.copy(
+                        securityWarning = SecurityWarningState(
+                            url = sanitized,
+                            host = host,
+                            reason = "Blocked locally by Raswave Malvertising / Crypto-Miner list.",
+                            isCertificateError = false
+                        )
+                    )
+                }
+                return
+            }
+            val finalUrl = if (_uiState.value.settings.httpsFirst && sanitized.startsWith("http://", true)) {
+                UrlSanitizer.upgradeToHttps(sanitized)
+            } else {
+                sanitized
+            }
             synchronized(intentLock) {
                 if (!coldStartCompleted) {
-                    pendingExternalUrls.add(data)
+                    pendingExternalUrls.add(finalUrl)
                     return
                 }
             }
-            createNewTab(url = data, isPrivate = false)
+            createNewTab(url = finalUrl, isPrivate = false)
         }
     }
 
@@ -983,7 +1005,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     closedTabStack = newClosed,
                     privateSessionPermissions = it.privateSessionPermissions - tabId,
                     pendingWebPermissionPrompt = it.pendingWebPermissionPrompt?.takeUnless { p -> p.tabId == tabId },
-                    pendingAndroidPermissionGrant = it.pendingAndroidPermissionGrant?.takeUnless { p -> p.tabId == tabId }
+                    pendingAndroidPermissionGrant = it.pendingAndroidPermissionGrant?.takeUnless { p -> p.tabId == tabId },
+                    pendingExternalAppPrompt = it.pendingExternalAppPrompt?.takeUnless { p -> p.tabId == tabId }
                 )
             }
         } else {
@@ -1003,7 +1026,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     closedTabStack = newClosed,
                     privateSessionPermissions = it.privateSessionPermissions - tabId,
                     pendingWebPermissionPrompt = it.pendingWebPermissionPrompt?.takeUnless { p -> p.tabId == tabId },
-                    pendingAndroidPermissionGrant = it.pendingAndroidPermissionGrant?.takeUnless { p -> p.tabId == tabId }
+                    pendingAndroidPermissionGrant = it.pendingAndroidPermissionGrant?.takeUnless { p -> p.tabId == tabId },
+                    pendingExternalAppPrompt = it.pendingExternalAppPrompt?.takeUnless { p -> p.tabId == tabId }
                 )
             }
         }
@@ -2674,16 +2698,17 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             showToast("Script cannot be empty")
             return
         }
-        val parsed = ExtensionEngine.parseUserScript(cleaned, fallbackName = name)
+        val parsed = runCatching {
+            ExtensionEngine.parseUserScript(cleaned, fallbackName = name)
+        }.getOrElse { err ->
+            showToast("Install rejected: ${err.message ?: "invalid userscript"}")
+            return
+        }
         val updated = _uiState.value.extensions + parsed
         _uiState.update { it.copy(extensions = updated) }
         ExtensionEngine.saveCustomExtensions(app, updated)
         ExtensionEngine.saveEnabledStates(app, updated)
-        val active = _uiState.value.activeTab
-        if (!active.isHome && !active.isSuspended) {
-            webViewPool.injectExtensionsNow(active.id)
-        }
-        showToast("Installed ${parsed.name}")
+        showToast("Installed ${parsed.name} (disabled — review and enable to activate)")
     }
 
     fun installExtensionFromUrl(url: String) {
@@ -4015,6 +4040,61 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 pendingAndroidPermissionGrant = st.pendingAndroidPermissionGrant?.takeUnless { it.requestId == requestId }
             )
         }
+    }
+
+    override fun onRequestExternalAppLaunch(prompt: PendingExternalAppPrompt) {
+        _uiState.update { it.copy(pendingExternalAppPrompt = prompt) }
+    }
+
+    override fun onNavigateFallbackUrl(tabId: Long, url: String) {
+        val sanitized = UrlSanitizer.stripTrackingParams(url.trim()).first
+        if (!UrlSanitizer.isSafeWebUrl(sanitized)) return
+        val host = UrlSanitizer.extractHost(sanitized)
+        if (host.isNotBlank() && adBlockEngine.isKnownThreatDomain(host)) {
+            _uiState.update {
+                it.copy(
+                    securityWarning = SecurityWarningState(
+                        url = sanitized,
+                        host = host,
+                        reason = "Blocked locally by Raswave Malvertising / Crypto-Miner list.",
+                        isCertificateError = false
+                    )
+                )
+            }
+            return
+        }
+        val finalUrl = if (_uiState.value.settings.httpsFirst && sanitized.startsWith("http://", true)) {
+            UrlSanitizer.upgradeToHttps(sanitized)
+        } else {
+            sanitized
+        }
+        val tab = _uiState.value.tabs.firstOrNull { it.id == tabId } ?: return
+        if (tab.id == _uiState.value.activeTabId) {
+            loadUrlInActiveTab(finalUrl)
+        } else {
+            val updated = tab.copy(
+                url = finalUrl,
+                title = host.ifBlank { finalUrl },
+                isHttps = finalUrl.startsWith("https://", true),
+                isLoading = true,
+                loadProgress = 10
+            )
+            replaceTab(updated)
+            webViewPool.getExisting(tabId)?.let { webViewPool.loadUrl(updated, finalUrl) }
+        }
+    }
+
+    fun confirmExternalAppLaunch() {
+        val prompt = _uiState.value.pendingExternalAppPrompt ?: return
+        _uiState.update { it.copy(pendingExternalAppPrompt = null) }
+        val launched = webViewPool.launchConfirmedExternalApp(prompt)
+        if (!launched && prompt.fallbackUrl.isNullOrBlank()) {
+            showToast("No app found to open ${prompt.scheme}: link")
+        }
+    }
+
+    fun dismissExternalAppLaunch() {
+        _uiState.update { it.copy(pendingExternalAppPrompt = null) }
     }
 
     override fun onPermissionDeniedNotice(

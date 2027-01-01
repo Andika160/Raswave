@@ -9,9 +9,12 @@ import android.provider.Settings
 import com.example.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
 
 /**
  * GitHub Releases updater for Raswave (`Andika160/Raswave`).
@@ -22,6 +25,23 @@ object AppUpdater {
 
     const val GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/Andika160/Raswave/releases/latest"
     const val GITHUB_RELEASES_LIST_URL = "https://api.github.com/repos/Andika160/Raswave/releases?per_page=10"
+    private const val MAX_JSON_BYTES = 512 * 1024
+    private const val MAX_APK_BYTES = 150L * 1024L * 1024L
+    private const val REPO_RELEASE_PATH_PREFIX = "/Andika160/Raswave/releases/download/"
+
+    private fun readUtf8WithLimit(stream: InputStream, maxBytes: Int): String {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        while (true) {
+            val n = stream.read(buf)
+            if (n == -1) break
+            total += n
+            if (total > maxBytes) error("Response payload exceeds ${maxBytes / 1024} KB limit")
+            out.write(buf, 0, n)
+        }
+        return out.toString(Charsets.UTF_8.name())
+    }
 
     fun githubReleaseByTagUrl(versionName: String): String {
         val clean = versionName.trim().removePrefix("v").removePrefix("V")
@@ -155,7 +175,7 @@ object AppUpdater {
                 if (!resp.isSuccessful) {
                     return@withContext GithubReleaseCheckResult.Error("GitHub HTTP ${resp.code}")
                 }
-                val body = resp.body?.string().orEmpty()
+                val body = resp.body?.byteStream()?.use { readUtf8WithLimit(it, MAX_JSON_BYTES) }.orEmpty()
                 val release = if (includeBeta) {
                     val trimmed = body.trim()
                     if (!trimmed.startsWith("[")) {
@@ -197,15 +217,13 @@ object AppUpdater {
                 .build()
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use null
-                val body = resp.body?.string().orEmpty()
+                val body = resp.body?.byteStream()?.use { readUtf8WithLimit(it, MAX_JSON_BYTES) }.orEmpty()
                 parseGithubReleaseChannel(body)
             }
         }.getOrNull()
     }
 
-    private val ALLOWED_GITHUB_HOSTS = setOf(
-        "github.com",
-        "api.github.com",
+    private val ALLOWED_GITHUB_ASSET_HOSTS = setOf(
         "objects.githubusercontent.com",
         "release-assets.githubusercontent.com"
     )
@@ -213,9 +231,17 @@ object AppUpdater {
     fun isAllowedGithubDownloadUrl(rawUrl: String): Boolean {
         val trimmed = rawUrl.trim()
         if (!trimmed.startsWith("https://", ignoreCase = true)) return false
-        val host = UrlSanitizer.extractHost(trimmed)
+        val parsed = trimmed.toHttpUrlOrNull() ?: return false
+        if (!parsed.isHttps) return false
+        val host = parsed.host.lowercase().trimEnd('.')
         if (host.isBlank()) return false
-        return host in ALLOWED_GITHUB_HOSTS || host.endsWith(".githubusercontent.com")
+        val path = parsed.encodedPath
+        return when {
+            host == "github.com" -> path.startsWith(REPO_RELEASE_PATH_PREFIX, ignoreCase = true)
+            host == "api.github.com" -> path.startsWith("/repos/Andika160/Raswave/releases/assets/", ignoreCase = true)
+            host in ALLOWED_GITHUB_ASSET_HOSTS -> true
+            else -> false
+        }
     }
 
     suspend fun downloadAndVerifyUpdateApk(
@@ -245,6 +271,9 @@ object AppUpdater {
                 }
                 val body = resp.body ?: error("Empty response")
                 val total = body.contentLength()
+                if (total > MAX_APK_BYTES) {
+                    error("Ukuran APK melebihi batas aman 150 MB")
+                }
                 var downloaded = 0L
                 var lastReported = -1
                 body.byteStream().use { input ->
@@ -253,8 +282,12 @@ object AppUpdater {
                         while (true) {
                             val read = input.read(buf)
                             if (read == -1) break
-                            output.write(buf, 0, read)
                             downloaded += read
+                            if (downloaded > MAX_APK_BYTES) {
+                                destFile.delete()
+                                error("Ukuran APK melebihi batas aman 150 MB")
+                            }
+                            output.write(buf, 0, read)
                             if (total > 0L) {
                                 val pct = ((downloaded * 100L) / total).toInt().coerceIn(0, 100)
                                 if (pct != lastReported) {
@@ -295,8 +328,21 @@ object AppUpdater {
             val temp = File(File(context.cacheDir, "updates").apply { if (!exists()) mkdirs() }, "inspect_tmp.apk")
             val copied = runCatching {
                 context.contentResolver.openInputStream(Uri.parse(localPathOrUri))?.use { ins ->
-                    FileOutputStream(temp).use { out -> ins.copyTo(out) }
-                    true
+                    var copiedBytes = 0L
+                    FileOutputStream(temp).use { out ->
+                        val buf = ByteArray(32 * 1024)
+                        while (true) {
+                            val n = ins.read(buf)
+                            if (n == -1) break
+                            copiedBytes += n
+                            if (copiedBytes > MAX_APK_BYTES) {
+                                temp.delete()
+                                return@use false
+                            }
+                            out.write(buf, 0, n)
+                        }
+                        true
+                    }
                 } ?: false
             }.getOrDefault(false)
             if (!copied) return@runCatching null
@@ -350,36 +396,37 @@ object AppUpdater {
 
     private fun verifyApkSignatureMatchesInstalled(context: Context, apkFile: File): Boolean {
         return runCatching {
-            val installedDigests = readPackageSignatureDigests(context.packageManager, context.packageName)
+            val installedInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.packageManager.getPackageInfo(
+                    context.packageName,
+                    PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong())
+                )
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                @Suppress("DEPRECATION")
+                context.packageManager.getPackageInfo(context.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+            } else {
+                @Suppress("DEPRECATION")
+                context.packageManager.getPackageInfo(context.packageName, PackageManager.GET_SIGNATURES)
+            }
             val archiveInfo = readArchivePackageInfo(context, apkFile) ?: return false
-            val archiveDigests = extractSignatureDigests(archiveInfo)
+            val installedDigests = extractActiveSignerDigests(installedInfo)
+            val archiveDigests = extractActiveSignerDigests(archiveInfo)
             installedDigests.isNotEmpty() &&
                 archiveDigests.isNotEmpty() &&
-                archiveDigests.any { it in installedDigests }
+                archiveDigests == installedDigests
         }.getOrDefault(false)
     }
 
-    private fun readPackageSignatureDigests(pm: PackageManager, pkgName: String): Set<String> {
-        val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            pm.getPackageInfo(
-                pkgName,
-                PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong())
-            )
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            @Suppress("DEPRECATION")
-            pm.getPackageInfo(pkgName, PackageManager.GET_SIGNING_CERTIFICATES)
-        } else {
-            @Suppress("DEPRECATION")
-            pm.getPackageInfo(pkgName, PackageManager.GET_SIGNATURES)
-        }
-        return extractSignatureDigests(info)
-    }
-
-    private fun extractSignatureDigests(pkgInfo: android.content.pm.PackageInfo): Set<String> {
+    private fun extractActiveSignerDigests(pkgInfo: android.content.pm.PackageInfo): Set<String> {
         val signatures = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             val signingInfo = pkgInfo.signingInfo ?: return emptySet()
-            if (signingInfo.hasMultipleSigners()) signingInfo.apkContentsSigners
-            else signingInfo.signingCertificateHistory
+            if (signingInfo.hasMultipleSigners()) {
+                signingInfo.apkContentsSigners
+            } else {
+                val history = signingInfo.signingCertificateHistory
+                if (history.isNullOrEmpty()) return emptySet()
+                arrayOf(history.last())
+            }
         } else {
             @Suppress("DEPRECATION")
             pkgInfo.signatures

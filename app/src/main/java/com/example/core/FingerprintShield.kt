@@ -192,13 +192,25 @@ object FingerprintShield {
                             }
                         };
                         var delivered = false;
-                        if (window.__rwNotifPermState === 'granted' &&
-                            window.__rwNotifBridge &&
-                            typeof window.__rwNotifBridge.showNotification === 'function') {
-                            try {
-                                delivered = !!window.__rwNotifBridge.showNotification(self.title, self.body, self.tag);
-                            } catch(_) {
-                                delivered = false;
+                        if (window.__rwNotifPermState === 'granted') {
+                            if (window.__rwNotifMsg && typeof window.__rwNotifMsg.postMessage === 'function') {
+                                try {
+                                    window.__rwNotifMsg.postMessage(JSON.stringify({
+                                        action: 'show',
+                                        title: self.title,
+                                        body: self.body,
+                                        tag: self.tag
+                                    }));
+                                    delivered = true;
+                                } catch(_) {
+                                    delivered = false;
+                                }
+                            } else if (window.__rwNotifBridge && typeof window.__rwNotifBridge.showNotification === 'function') {
+                                try {
+                                    delivered = !!window.__rwNotifBridge.showNotification(self.title, self.body, self.tag);
+                                } catch(_) {
+                                    delivered = false;
+                                }
                             }
                         }
                         setTimeout(function() {
@@ -207,7 +219,12 @@ object FingerprintShield {
                     };
                     RwNotification.prototype.close = function() {
                         try {
-                            if (window.__rwNotifBridge && typeof window.__rwNotifBridge.closeNotification === 'function') {
+                            if (window.__rwNotifMsg && typeof window.__rwNotifMsg.postMessage === 'function') {
+                                window.__rwNotifMsg.postMessage(JSON.stringify({
+                                    action: 'close',
+                                    tag: this.tag || ''
+                                }));
+                            } else if (window.__rwNotifBridge && typeof window.__rwNotifBridge.closeNotification === 'function') {
                                 window.__rwNotifBridge.closeNotification(this.tag || '');
                             }
                         } catch(_) {}
@@ -250,7 +267,19 @@ object FingerprintShield {
                                 }
                                 resolve(result);
                             };
-                            if (window.__rwNotifBridge && typeof window.__rwNotifBridge.requestPermission === 'function') {
+                            if (window.__rwNotifMsg && typeof window.__rwNotifMsg.postMessage === 'function') {
+                                var msgKey = 'rw_' + (++window.__rwNotifSeq);
+                                window.__rwNotifCallbacks[msgKey] = finish;
+                                try {
+                                    window.__rwNotifMsg.postMessage(JSON.stringify({
+                                        action: 'requestPermission',
+                                        key: msgKey
+                                    }));
+                                } catch(_) {
+                                    delete window.__rwNotifCallbacks[msgKey];
+                                    finish('denied');
+                                }
+                            } else if (window.__rwNotifBridge && typeof window.__rwNotifBridge.requestPermission === 'function') {
                                 var key = 'rw_' + (++window.__rwNotifSeq);
                                 window.__rwNotifCallbacks[key] = finish;
                                 try {
@@ -295,8 +324,54 @@ object FingerprintShield {
                 };
                 var tracked = [];
 
+                var permCache = window.__rwPermStates || Object.create(null);
+                window.__rwPermStates = permCache;
+
+                var bindPermListener = function() {
+                    if (window.__rwPermMsgBound) return;
+                    if (window.__rwPermMsg && typeof window.__rwPermMsg.onmessage !== 'undefined') {
+                        window.__rwPermMsgBound = true;
+                        window.__rwPermMsg.onmessage = function(ev) {
+                            try {
+                                var payload = JSON.parse(ev && ev.data ? String(ev.data) : '{}');
+                                if (payload && payload.states && typeof payload.states === 'object') {
+                                    for (var k in payload.states) {
+                                        var v = payload.states[k];
+                                        if (v === 'granted' || v === 'denied' || v === 'prompt') {
+                                            permCache[k] = v;
+                                        }
+                                    }
+                                    if (typeof window.__rwRefreshPermStatuses === 'function') {
+                                        window.__rwRefreshPermStatuses();
+                                    }
+                                } else if (payload && payload.code && (payload.state === 'granted' || payload.state === 'denied' || payload.state === 'prompt')) {
+                                    permCache[payload.code] = payload.state;
+                                    if (typeof window.__rwRefreshPermStatuses === 'function') {
+                                        window.__rwRefreshPermStatuses();
+                                    }
+                                }
+                            } catch(_) {}
+                        };
+                        try {
+                            window.__rwPermMsg.postMessage(JSON.stringify({ action: 'sync' }));
+                        } catch(_) {}
+                    }
+                };
+                bindPermListener();
+
                 var queryNativeState = function(permCode) {
                     try {
+                        bindPermListener();
+                        if (window.__rwPermMsg && typeof window.__rwPermMsg.postMessage === 'function') {
+                            try {
+                                window.__rwPermMsg.postMessage(JSON.stringify({ action: 'query', code: permCode }));
+                            } catch(_) {}
+                            var cached = permCache[permCode];
+                            if (cached === 'granted' || cached === 'denied' || cached === 'prompt') {
+                                return cached;
+                            }
+                            return 'prompt';
+                        }
                         if (window.__rwPermBridge && typeof window.__rwPermBridge.getPermissionState === 'function') {
                             var st = window.__rwPermBridge.getPermissionState(permCode, location.origin || '');
                             if (st === 'granted' || st === 'denied' || st === 'prompt') {
@@ -349,6 +424,19 @@ object FingerprintShield {
                     return statusObj;
                 };
 
+                window.__rwApplyPermStates = function(states) {
+                    if (!states || typeof states !== 'object') return;
+                    for (var k in states) {
+                        var v = states[k];
+                        if (v === 'granted' || v === 'denied' || v === 'prompt') {
+                            permCache[k] = v;
+                        }
+                    }
+                    if (typeof window.__rwRefreshPermStatuses === 'function') {
+                        window.__rwRefreshPermStatuses();
+                    }
+                };
+
                 window.__rwRefreshPermStatuses = function() {
                     for (var i = 0; i < tracked.length; i++) {
                         var item = tracked[i];
@@ -369,7 +457,9 @@ object FingerprintShield {
                     try {
                         var rawName = descriptor && descriptor.name ? String(descriptor.name).toLowerCase() : '';
                         var permCode = permMap[rawName];
-                        if (permCode && window.__rwPermBridge && typeof window.__rwPermBridge.getPermissionState === 'function') {
+                        var hasMsg = window.__rwPermMsg && typeof window.__rwPermMsg.postMessage === 'function';
+                        var hasLegacy = window.__rwPermBridge && typeof window.__rwPermBridge.getPermissionState === 'function';
+                        if (permCode && (hasMsg || hasLegacy)) {
                             return Promise.resolve(makeStatus(rawName, permCode));
                         }
                     } catch(_) {}
@@ -442,14 +532,6 @@ object FingerprintShield {
         val clampedSize = fontSizeSp.coerceIn(14, 28)
         return """
         (function() {
-            function escHtml(s) {
-                return String(s || '')
-                    .replace(/&/g, '&amp;')
-                    .replace(/</g, '&lt;')
-                    .replace(/>/g, '&gt;')
-                    .replace(/"/g, '&quot;')
-                    .replace(/'/g, '&#39;');
-            }
             var existingRoot = document.getElementById('__rw_reader_root');
             if (existingRoot) {
                 existingRoot.style.setProperty('--rw-bg', '${p.bg}');
@@ -467,7 +549,18 @@ object FingerprintShield {
             var article = document.querySelector('article') || document.querySelector('main') || document.body;
             var title = document.title || location.hostname;
             var nodes = article ? article.querySelectorAll('h1, h2, h3, h4, p, li, blockquote, pre, img') : [];
-            var html = '';
+            var inner = document.createElement('div');
+            inner.id = '__rw_reader_inner';
+            var bar = document.createElement('div');
+            bar.className = 'rl-bar';
+            bar.textContent = 'RASWAVE READER MODE \u00B7 ' + (location.hostname || '');
+            inner.appendChild(bar);
+            var h1 = document.createElement('h1');
+            h1.textContent = String(title || '');
+            inner.appendChild(h1);
+
+            var allowedTags = { h1: true, h2: true, h3: true, h4: true, p: true, li: true, blockquote: true, pre: true };
+            var appendedCount = 0;
             var seenText = Object.create(null);
             for (var i = 0; i < nodes.length; i++) {
                 var n = nodes[i];
@@ -480,13 +573,23 @@ object FingerprintShield {
                     var h = n.naturalHeight || n.height || 0;
                     if ((w > 0 && w < 120) || (h > 0 && h < 80)) continue;
                     var alt = (n.alt || '').trim();
-                    html += '<figure class="rl-fig"><img src="' + escHtml(src) + '" alt="' + escHtml(alt) + '" loading="lazy"/>';
+                    var fig = document.createElement('figure');
+                    fig.className = 'rl-fig';
+                    var img = document.createElement('img');
+                    img.setAttribute('src', src);
+                    img.setAttribute('alt', alt);
+                    img.setAttribute('loading', 'lazy');
+                    fig.appendChild(img);
                     if (alt.length >= 3 && alt.length <= 160) {
-                        html += '<figcaption>' + escHtml(alt) + '</figcaption>';
+                        var cap = document.createElement('figcaption');
+                        cap.textContent = alt;
+                        fig.appendChild(cap);
                     }
-                    html += '</figure>';
+                    inner.appendChild(fig);
+                    appendedCount++;
                     continue;
                 }
+                if (!allowedTags[tag]) continue;
                 var txt = (n.innerText || '').trim();
                 if (txt.length < 2) continue;
                 if (tag === 'p' || tag === 'li') {
@@ -494,11 +597,16 @@ object FingerprintShield {
                     if (seenText[key]) continue;
                     seenText[key] = true;
                 }
-                html += '<' + tag + '>' + escHtml(txt) + '</' + tag + '>';
+                var el = document.createElement(tag);
+                el.textContent = txt;
+                inner.appendChild(el);
+                appendedCount++;
             }
-            if (!html) {
+            if (appendedCount === 0) {
                 var fallbackText = article ? (article.innerText || '') : '';
-                html = '<p>' + escHtml((fallbackText || 'No readable text found.').slice(0, 14000)) + '</p>';
+                var fb = document.createElement('p');
+                fb.textContent = (fallbackText || 'No readable text found.').slice(0, 14000);
+                inner.appendChild(fb);
             }
             var style = document.getElementById('__rw_reader_style');
             if (!style) {
@@ -534,8 +642,7 @@ object FingerprintShield {
             root.style.setProperty('--rw-border', '${p.border}');
             root.style.setProperty('--rw-quote-bg', '${p.quoteBg}');
             root.style.setProperty('--rw-font-size', '${clampedSize}px');
-            root.innerHTML = '<div id="__rw_reader_inner"><div class="rl-bar">RASWAVE READER MODE &middot; ' +
-                escHtml(location.hostname || '') + '</div><h1>' + escHtml(title) + '</h1>' + html + '</div>';
+            root.appendChild(inner);
             document.documentElement.appendChild(root);
             root.scrollTop = 0;
         })();

@@ -1323,10 +1323,9 @@ class RustLightCoreTest {
         assertEquals(listOf(com.example.core.DohProvider.ADGUARD.endpoint), adguardChain)
 
         val readerJs = com.example.core.FingerprintShield.READER_MODE_JS
-        assertTrue(readerJs.contains("function escHtml(s)"))
-        assertTrue(readerJs.contains(".replace(/&/g, '&amp;')"))
-        assertTrue(readerJs.contains(".replace(/\"/g, '&quot;')"))
-        assertTrue(readerJs.contains(".replace(/'/g, '&#39;')"))
+        assertFalse(readerJs.contains("innerHTML"))
+        assertTrue(readerJs.contains("createElement"))
+        assertTrue(readerJs.contains("textContent"))
     }
 
     @Test
@@ -1521,7 +1520,8 @@ class RustLightCoreTest {
         val sepiaSmall = FingerprintShield.buildReaderModeEnterJs(ReaderTheme.SEPIA, 8)
         assertTrue(sepiaSmall.contains("#F4ECD8"))
         assertTrue(sepiaSmall.contains("'14px'"))
-        assertTrue(sepiaSmall.contains("function escHtml(s)"))
+        assertFalse(sepiaSmall.contains("innerHTML"))
+        assertTrue(sepiaSmall.contains("createElement"))
         assertTrue(sepiaSmall.contains("__rw_reader_root"))
 
         val lightLarge = FingerprintShield.buildReaderModeUpdateJs(ReaderTheme.LIGHT, 42)

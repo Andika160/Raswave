@@ -822,6 +822,39 @@ object MicrophoneEnvironmentInspector {
 object SiteNotificationDispatcher {
     const val CHANNEL_ID = "raswave_site_notifications"
     private const val NOTIFICATION_ID_BASE = 42_000
+    private const val MAX_NOTIFS_PER_WINDOW = 3
+    private const val RATE_WINDOW_MS = 10_000L
+    private const val MAX_TRACKED_ORIGINS = 128
+    private val recentNotificationsByOrigin = java.util.concurrent.ConcurrentHashMap<String, ArrayDeque<Long>>()
+
+    internal fun checkAndRecordRateLimit(
+        origin: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (recentNotificationsByOrigin.size > MAX_TRACKED_ORIGINS) {
+            recentNotificationsByOrigin.entries.removeIf { (_, deque) ->
+                synchronized(deque) {
+                    while (deque.isNotEmpty() && nowMs - deque.first() > RATE_WINDOW_MS) {
+                        deque.removeFirst()
+                    }
+                    deque.isEmpty()
+                }
+            }
+        }
+        val queue = recentNotificationsByOrigin.computeIfAbsent(origin) { ArrayDeque() }
+        synchronized(queue) {
+            while (queue.isNotEmpty() && nowMs - queue.first() > RATE_WINDOW_MS) {
+                queue.removeFirst()
+            }
+            if (queue.size >= MAX_NOTIFS_PER_WINDOW) return false
+            queue.addLast(nowMs)
+            return true
+        }
+    }
+
+    internal fun resetRateLimitsForTest() {
+        recentNotificationsByOrigin.clear()
+    }
 
     fun hasRuntimeNotificationPermission(context: Context): Boolean {
         val postGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -865,6 +898,7 @@ object SiteNotificationDispatcher {
         val originInfo = SitePermissionOriginValidator.canonicalize(originUrl) ?: return false
         if (!originInfo.isSecureContext || originInfo.isSuspiciousPunycode) return false
         if (!hasRuntimeNotificationPermission(context)) return false
+        if (!checkAndRecordRateLimit(originInfo.origin)) return false
         val safeTitle = title.trim().take(120).ifEmpty { originInfo.host }
         val safeBody = body.trim().take(300)
         val safeTag = tag.trim().take(80)

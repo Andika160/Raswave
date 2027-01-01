@@ -874,6 +874,43 @@ class MainActivity : ComponentActivity() {
                         }
                     )
                 }
+
+                state.pendingExternalAppPrompt?.let { prompt ->
+                    val isId = state.settings.language == AppLanguage.INDONESIAN
+                    val displayTarget = prompt.targetLabel.ifBlank { "${prompt.scheme}://" }
+                    AlertDialog(
+                        modifier = Modifier.testTag("external_app_dialog"),
+                        onDismissRequest = viewModel::dismissExternalAppLaunch,
+                        title = {
+                            Text(if (isId) "Buka aplikasi lain?" else "Open external app?")
+                        },
+                        text = {
+                            Text(
+                                if (isId) {
+                                    "Halaman ini ingin membuka tautan $displayTarget (${prompt.scheme}:) di luar Raswave. Lanjutkan hanya jika Anda memercayai sumber ini."
+                                } else {
+                                    "This page wants to open $displayTarget (${prompt.scheme}:) outside Raswave. Continue only if you trust this source."
+                                }
+                            )
+                        },
+                        confirmButton = {
+                            Button(
+                                onClick = viewModel::confirmExternalAppLaunch,
+                                modifier = Modifier.testTag("external_app_open_button")
+                            ) {
+                                Text(if (isId) "Buka" else "Open")
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(
+                                onClick = viewModel::dismissExternalAppLaunch,
+                                modifier = Modifier.testTag("external_app_cancel_button")
+                            ) {
+                                Text(if (isId) "Batal" else "Cancel")
+                            }
+                        }
+                    )
+                }
                 }
             }
         }

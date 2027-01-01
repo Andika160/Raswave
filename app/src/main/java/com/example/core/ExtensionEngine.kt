@@ -3,10 +3,15 @@ package com.example.core
 import android.content.Context
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.Dns
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.net.InetAddress
+import java.net.UnknownHostException
+import java.security.MessageDigest
 import java.util.UUID
 
 enum class ExtensionRunAt(val code: String) {
@@ -25,7 +30,8 @@ data class BrowserExtension(
     val runAt: ExtensionRunAt = ExtensionRunAt.DOCUMENT_END,
     val script: String,
     val enabled: Boolean = false,
-    val isBuiltIn: Boolean = false
+    val isBuiltIn: Boolean = false,
+    val sha256: String = ""
 ) {
     fun localizedDescription(language: AppLanguage): String = when (language) {
         AppLanguage.INDONESIAN -> descriptionId.ifBlank { descriptionEn }
@@ -42,12 +48,48 @@ object ExtensionEngine {
     private const val LEGACY_RECORD_SEP = "\n<<<RASWAVE_EXT_REC>>>\n"
     private const val LEGACY_FIELD_SEP = "\n<<<RASWAVE_EXT_FLD>>>\n"
 
+    private const val MAX_SCRIPT_BYTES = 512_000
+
+    private val safeDns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            val resolved = Dns.SYSTEM.lookup(hostname)
+                .filterNot { DohResolver.isBlockedPrivateAddress(it) }
+            if (resolved.isEmpty()) {
+                throw UnknownHostException("Blocked private or loopback host")
+            }
+            return resolved
+        }
+    }
+
     private val httpClient by lazy {
         SharedHttpPool.client(
             connectTimeoutSecs = 8L,
             readTimeoutSecs = 12L,
-            followRedirects = true
+            followRedirects = true,
+            dns = safeDns
         )
+    }
+
+    fun computeSha256(content: String): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        val bytes = md.digest(content.toByteArray(Charsets.UTF_8))
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
+
+    private fun readUtf8WithLimit(stream: java.io.InputStream, maxBytes: Int): String {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        while (true) {
+            val read = stream.read(buf)
+            if (read == -1) break
+            total += read
+            if (total > maxBytes) {
+                error("Script too large (max ${maxBytes / 1000} KB)")
+            }
+            out.write(buf, 0, read)
+        }
+        return out.toString(Charsets.UTF_8.name())
     }
 
     val builtInExtensions: List<BrowserExtension> = listOf(
@@ -254,6 +296,7 @@ object ExtensionEngine {
                     put("runAt", ext.runAt.code)
                     put("enabled", ext.enabled)
                     put("script", ext.script)
+                    put("sha256", ext.sha256.ifBlank { computeSha256(ext.script) })
                 }
             )
         }
@@ -280,6 +323,9 @@ object ExtensionEngine {
             val descEn = obj.optString("descriptionEn")
             val descId = obj.optString("descriptionId").ifBlank { descEn }
             val runAtCode = obj.optString("runAt")
+            val storedHash = obj.optString("sha256").trim().lowercase()
+            val actualHash = computeSha256(script)
+            val hashValid = storedHash.isEmpty() || storedHash == actualHash
             out.add(
                 BrowserExtension(
                     id = id,
@@ -294,9 +340,10 @@ object ExtensionEngine {
                     } else {
                         ExtensionRunAt.DOCUMENT_END
                     },
-                    enabled = obj.optBoolean("enabled", true),
+                    enabled = hashValid && obj.optBoolean("enabled", true),
                     script = script,
-                    isBuiltIn = false
+                    isBuiltIn = false,
+                    sha256 = actualHash
                 )
             )
         }
@@ -337,8 +384,8 @@ object ExtensionEngine {
     suspend fun fetchScriptFromUrl(rawUrl: String): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val trimmed = rawUrl.trim()
-            require(trimmed.startsWith("https://", true)) {
-                "URL skrip ekstensi harus menggunakan https://"
+            require(DohResolver.isValidPublicHttpsDohEndpoint(trimmed)) {
+                "URL skrip ekstensi harus HTTPS publik yang valid"
             }
             val req = Request.Builder()
                 .url(trimmed)
@@ -346,12 +393,13 @@ object ExtensionEngine {
                 .build()
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) error("HTTP ${resp.code}")
-                require(resp.request.url.isHttps) {
-                    "Redirect skrip ekstensi menuju koneksi tidak aman (HTTP)"
+                val finalUrl = resp.request.url.toString()
+                require(resp.request.url.isHttps && DohResolver.isValidPublicHttpsDohEndpoint(finalUrl)) {
+                    "Redirect skrip ekstensi menuju koneksi atau host tidak aman"
                 }
-                val body = resp.body?.string().orEmpty()
+                val bodyStream = resp.body?.byteStream() ?: error("Empty script response")
+                val body = bodyStream.use { readUtf8WithLimit(it, MAX_SCRIPT_BYTES) }
                 require(body.isNotBlank()) { "Empty script response" }
-                require(body.length <= 512_000) { "Script too large (max 512 KB)" }
                 body
             }
         }
@@ -362,7 +410,17 @@ object ExtensionEngine {
         fallbackName: String = "Custom Extension",
         id: String = "ext_${UUID.randomUUID().toString().take(8)}"
     ): BrowserExtension {
-        NativeBridge.parseUserScript(rawScript, fallbackName)?.let { parsed ->
+        val cleanedScript = rawScript.trim()
+        val hasExplicitMatchDirective = hasExplicitMatchHeader(cleanedScript)
+        require(hasExplicitMatchDirective) {
+            "Userscript wajib mencantumkan minimal satu @match atau @include domain spesifik"
+        }
+        val scriptHash = computeSha256(cleanedScript)
+        NativeBridge.parseUserScript(cleanedScript, fallbackName)?.let { parsed ->
+            val explicitPatterns = parsed.matchPatterns.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+            require(explicitPatterns.isNotEmpty()) {
+                "Userscript wajib mencantumkan minimal satu @match atau @include domain spesifik"
+            }
             return BrowserExtension(
                 id = id,
                 name = parsed.name,
@@ -370,11 +428,12 @@ object ExtensionEngine {
                 author = "User",
                 descriptionEn = parsed.description.ifBlank { "Custom user extension" },
                 descriptionId = parsed.description.ifBlank { "Ekstensi skrip kustom pengguna" },
-                matchPatterns = parsed.matchPatterns,
+                matchPatterns = explicitPatterns,
                 runAt = parsed.runAt,
-                script = rawScript.trim(),
-                enabled = true,
-                isBuiltIn = false
+                script = cleanedScript,
+                enabled = false,
+                isBuiltIn = false,
+                sha256 = scriptHash
             )
         }
         val lines = rawScript.lines()
@@ -430,7 +489,10 @@ object ExtensionEngine {
             }
         }
 
-        val finalMatches = matches.ifEmpty { listOf("*://*/*") }.distinct()
+        val finalMatches = matches.distinct()
+        require(finalMatches.isNotEmpty()) {
+            "Userscript wajib mencantumkan minimal satu @match atau @include domain spesifik"
+        }
         return BrowserExtension(
             id = id,
             name = name,
@@ -440,10 +502,32 @@ object ExtensionEngine {
             descriptionId = description.ifBlank { "Ekstensi skrip kustom pengguna" },
             matchPatterns = finalMatches,
             runAt = runAt,
-            script = rawScript.trim(),
-            enabled = true,
-            isBuiltIn = false
+            script = cleanedScript,
+            enabled = false,
+            isBuiltIn = false,
+            sha256 = scriptHash
         )
+    }
+
+    private fun hasExplicitMatchHeader(rawScript: String): Boolean {
+        var inHeader = false
+        for (line in rawScript.lines().take(120)) {
+            val trimmed = line.trim()
+            if (trimmed.contains("==UserScript==")) {
+                inHeader = true
+                continue
+            }
+            if (trimmed.contains("==/UserScript==")) break
+            if (inHeader && trimmed.startsWith("//")) {
+                val meta = trimmed.removePrefix("//").trim()
+                if ((meta.startsWith("@match") && meta.removePrefix("@match").trim().isNotEmpty()) ||
+                    (meta.startsWith("@include") && meta.removePrefix("@include").trim().isNotEmpty())
+                ) {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     fun matchesUrl(patterns: List<String>, url: String): Boolean {
@@ -512,9 +596,29 @@ object ExtensionEngine {
         }
     }
 
-    private fun wildcardMatch(pattern: String, text: String): Boolean {
-        val regexStr = pattern.split('*').joinToString(".*") { Regex.escape(it) }
-        return runCatching { Regex("^$regexStr$").matches(text) }.getOrDefault(false)
+    internal fun wildcardMatch(pattern: String, text: String): Boolean {
+        var p = 0
+        var t = 0
+        var starIdx = -1
+        var matchIdx = 0
+        while (t < text.length) {
+            if (p < pattern.length && pattern[p] == text[t]) {
+                p++
+                t++
+            } else if (p < pattern.length && pattern[p] == '*') {
+                starIdx = p
+                matchIdx = t
+                p++
+            } else if (starIdx != -1) {
+                p = starIdx + 1
+                matchIdx++
+                t = matchIdx
+            } else {
+                return false
+            }
+        }
+        while (p < pattern.length && pattern[p] == '*') p++
+        return p == pattern.length
     }
 
     private fun loadEnabledMap(context: Context): Map<String, Boolean> {

@@ -1,3 +1,17 @@
+## Raswave v1.25.16
+
+### Keamanan & Pengerasan
+- **H-1 — Bridge WebView terautentikasi**: Memigrasikan bridge notifikasi, izin situs, dan unduhan `blob:` ke `WebViewCompat.addWebMessageListener` dengan verifikasi `isMainFrame` dan `sourceOrigin` (fallback legacy tetap diperkeras bila WebView lama tidak mendukung).
+- **H-2 — Keamanan ekstensi/userscript**: Membatasi ukuran unduhan skrip (512 KB) sebelum alokasi string, memblokir IP privat/SSRF saat mengambil skrip, mewajibkan header `@match`/`@include` eksplisit, menyimpan serta memverifikasi hash `sha256`, dan menonaktifkan ekstensi baru secara default hingga ditinjau pengguna.
+- **H-3 — Isolasi akses file lokal**: Memvalidasi path kanonikal (`isAllowedDownloadFile`) sebelum `FileProvider.getUriForFile` atau salin ke cache serta menghapus jalur luas `Download/` dari `file_paths.xml`.
+- **M-1 — Pembaruan dependensi jaringan**: Memperbarui `okhttp` dan `logging-interceptor` ke `4.12.0` serta mengunci `okio:3.9.1` (mitigasi CVE-2023-3635).
+- **M-2 — Perlindungan SSRF pada DoH**: Memfilter alamat privat/loopback/CGNAT/ULA/IPv4-mapped pada `DohResolver` dan `DohWebTunnel`, memperketat validasi endpoint HTTPS publik, serta membatasi pembacaan JSON DoH (64 KB).
+- **M-3 — Pembatasan laju notifikasi situs**: Menambahkan rate limiter per origin (maks 3 notifikasi per 10 detik, batas 128 origin).
+- **M-4 — Konfirmasi intent aplikasi eksternal**: Menampilkan dialog konfirmasi sebelum membuka tautan skema eksternal dan merutekan `browser_fallback_url` melalui sanitasi URL, daftar blokir ancaman, dan HTTPS-First.
+- **M-5 — Pengerasan pembaruan aplikasi**: Menghapus wildcard `*.githubusercontent.com`, membatasi path rilis resmi, membatasi ukuran JSON (512 KB) dan APK (150 MB), serta mencocokkan himpunan digest penanda tangan aktif secara eksak.
+- **M-6 — Proteksi transfer perangkat**: Mengecualikan `database` dan `sharedpref` dari aturan `<device-transfer>` pada `data_extraction_rules.xml`.
+- **L-1 s.d. L-5 — Pengerasan tambahan**: Menambahkan header `X-Content-Type-Options: nosniff` & CSP ketat pada respons internal `DohWebTunnel`, token pemulihan sekali pakai ber-TTL dengan `MessageDigest.isEqual`, pencocokan wildcard linear anti-ReDoS, pesan error jaringan generik, nonce per-tab untuk helper cache `blob:`, sanitasi & cek ancaman pada `ACTION_VIEW`, serta refactoring Reader Mode ke API DOM aman tanpa `innerHTML`.
+
 ## Raswave v1.25.15
 
 ### Perbaikan

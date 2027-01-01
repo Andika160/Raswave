@@ -9,6 +9,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
+import java.io.ByteArrayOutputStream
 import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
@@ -16,7 +17,8 @@ import java.net.InetAddress
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.net.UnknownHostException
-import java.util.UUID
+import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
@@ -115,7 +117,53 @@ object DohWebTunnel {
     val forceTunnelHosts: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val cooldownHosts = ConcurrentHashMap<String, Long>()
 
-    val recoveryActionToken: String = UUID.randomUUID().toString().replace("-", "")
+    private const val MAX_DOH_JSON_BYTES = 64 * 1024
+    private const val RECOVERY_TOKEN_TTL_MS = 5 * 60 * 1000L
+    private const val MAX_ISSUED_RECOVERY_TOKENS = 64
+    private val secureRandom = SecureRandom()
+    private val issuedRecoveryTokens = ConcurrentHashMap<String, Long>()
+
+    private fun generateRandomHexToken(): String {
+        val bytes = ByteArray(16)
+        secureRandom.nextBytes(bytes)
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
+
+    fun issueRecoveryToken(nowMs: Long = System.currentTimeMillis()): String {
+        if (issuedRecoveryTokens.size >= MAX_ISSUED_RECOVERY_TOKENS) {
+            issuedRecoveryTokens.entries.removeIf { it.value <= nowMs }
+            if (issuedRecoveryTokens.size >= MAX_ISSUED_RECOVERY_TOKENS) {
+                val iter = issuedRecoveryTokens.entries.iterator()
+                repeat(16) {
+                    if (iter.hasNext()) {
+                        iter.next()
+                        iter.remove()
+                    }
+                }
+            }
+        }
+        val token = generateRandomHexToken()
+        issuedRecoveryTokens[token] = nowMs + RECOVERY_TOKEN_TTL_MS
+        return token
+    }
+
+    private fun consumeIssuedRecoveryToken(token: String, nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (token.isBlank()) return false
+        var matchedKey: String? = null
+        val targetBytes = token.toByteArray(Charsets.UTF_8)
+        for ((k, exp) in issuedRecoveryTokens.entries) {
+            if (exp <= nowMs) {
+                issuedRecoveryTokens.remove(k, exp)
+                continue
+            }
+            if (MessageDigest.isEqual(k.toByteArray(Charsets.UTF_8), targetBytes)) {
+                matchedKey = k
+            }
+        }
+        return if (matchedKey != null) issuedRecoveryTokens.remove(matchedKey) != null else false
+    }
+
+    val recoveryActionToken: String = generateRandomHexToken()
 
     private val bootstrapDns = object : Dns {
         override fun lookup(hostname: String): List<InetAddress> {
@@ -139,22 +187,28 @@ object DohWebTunnel {
         override fun lookup(hostname: String): List<InetAddress> {
             val trimmed = hostname.trim()
             if (trimmed.isEmpty()) throw UnknownHostException("Empty host")
-            if (isIpLiteral(trimmed)) {
-                return Dns.SYSTEM.lookup(trimmed)
+            val candidates = if (isIpLiteral(trimmed)) {
+                Dns.SYSTEM.lookup(trimmed)
+            } else {
+                val clean = UrlSanitizer.normalizeHost(trimmed)
+                val pinned = bootstrapAddressesFor(clean)
+                if (pinned.isNotEmpty()) {
+                    pinned
+                } else {
+                    val cfg = activeConfig
+                    if (!cfg.enabled) {
+                        Dns.SYSTEM.lookup(trimmed)
+                    } else {
+                        val resolved = resolveHostAddressesViaDoh(clean, cfg)
+                        if (resolved.isNotEmpty()) resolved else Dns.SYSTEM.lookup(trimmed)
+                    }
+                }
             }
-            val clean = UrlSanitizer.normalizeHost(trimmed)
-            val pinned = bootstrapAddressesFor(clean)
-            if (pinned.isNotEmpty()) return pinned
-
-            val cfg = activeConfig
-            if (!cfg.enabled) {
-                return Dns.SYSTEM.lookup(trimmed)
+            val publicOnly = candidates.filterNot { DohResolver.isBlockedPrivateAddress(it) }
+            if (publicOnly.isEmpty()) {
+                throw UnknownHostException("Blocked private or loopback destination")
             }
-
-            val resolved = resolveHostAddressesViaDoh(clean, cfg)
-            if (resolved.isNotEmpty()) return resolved
-
-            return Dns.SYSTEM.lookup(trimmed)
+            return publicOnly
         }
     }
 
@@ -321,15 +375,27 @@ object DohWebTunnel {
                     .build()
                 bootstrapHttpClient.newCall(req).execute().use { res ->
                     if (!res.isSuccessful) return@runCatching null
-                    val body = res.body?.string().orEmpty()
-                    parseDohARecords(body)
+                    val bodyStream = res.body?.byteStream() ?: return@runCatching null
+                    val out = ByteArrayOutputStream()
+                    val buf = ByteArray(4096)
+                    var total = 0
+                    bodyStream.use { input ->
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n == -1) break
+                            total += n
+                            if (total > MAX_DOH_JSON_BYTES) return@runCatching null
+                            out.write(buf, 0, n)
+                        }
+                    }
+                    parseDohARecords(out.toString(Charsets.UTF_8.name()))
                 }
             }.getOrNull()
 
             if (parsed != null && !parsed.blocked && parsed.ips.isNotEmpty()) {
                 val addresses = parsed.ips.mapNotNull { ip ->
                     runCatching { InetAddress.getByName(ip) }.getOrNull()
-                }
+                }.filterNot { DohResolver.isBlockedPrivateAddress(it) }
                 if (addresses.isNotEmpty()) {
                     SharedHttpPool.putCachedDns(
                         cacheKey = cacheKey,
@@ -551,12 +617,12 @@ object DohWebTunnel {
                 latencyMs = System.currentTimeMillis() - callStartMs,
                 success = false,
                 statusCode = -6,
-                errorDesc = e.message ?: e.javaClass.simpleName
+                errorDesc = e.javaClass.simpleName
             )
             return TunnelFetchResult.Failure(
                 host = initialHost,
                 url = currentUrl,
-                reason = e.message?.take(120) ?: e.javaClass.simpleName
+                reason = "Network connection failed"
             )
         } catch (t: Throwable) {
             markCooldown(initialHost)
@@ -564,12 +630,12 @@ object DohWebTunnel {
                 latencyMs = System.currentTimeMillis() - callStartMs,
                 success = false,
                 statusCode = -1,
-                errorDesc = t.message ?: t.javaClass.simpleName
+                errorDesc = t.javaClass.simpleName
             )
             return TunnelFetchResult.Failure(
                 host = initialHost,
                 url = currentUrl,
-                reason = t.message?.take(120) ?: t.javaClass.simpleName
+                reason = "Secure tunnel unavailable"
             )
         }
     }
@@ -686,8 +752,8 @@ object DohWebTunnel {
     }
 
     private fun buildClientRedirectResponse(targetUrl: String): WebResourceResponse {
-        val htmlUrl = escapeHtml(targetUrl)
-        val jsUrl = escapeJsString(targetUrl)
+        val safeTarget = if (UrlSanitizer.isSafeWebUrl(targetUrl)) targetUrl else "about:blank"
+        val htmlUrl = escapeHtml(safeTarget)
         val html = """
             <!doctype html>
             <html><head>
@@ -695,7 +761,6 @@ object DohWebTunnel {
             <meta http-equiv="refresh" content="0;url=$htmlUrl">
             <title>Redirecting...</title>
             </head><body>
-            <script>window.location.replace("$jsUrl");</script>
             <p><a href="$htmlUrl">Continue</a></p>
             </body></html>
         """.trimIndent()
@@ -704,7 +769,11 @@ object DohWebTunnel {
             "UTF-8",
             200,
             "OK",
-            mapOf("Cache-Control" to "no-store"),
+            mapOf(
+                "Cache-Control" to "no-store",
+                "X-Content-Type-Options" to "nosniff",
+                "Content-Security-Policy" to "default-src 'none'; base-uri 'none'; form-action 'none'"
+            ),
             html.byteInputStream(Charsets.UTF_8)
         )
     }
@@ -760,7 +829,7 @@ object DohWebTunnel {
 
     fun parseRecoveryAction(
         rawUrl: String,
-        expectedToken: String = recoveryActionToken
+        expectedToken: String? = null
     ): RecoveryAction? {
         if (!rawUrl.startsWith("raswave-action://", ignoreCase = true)) return null
         val afterScheme = rawUrl.substring("raswave-action://".length)
@@ -768,7 +837,13 @@ object DohWebTunnel {
         val queryString = afterScheme.substringAfter('?', "").substringBefore('#')
         val params = parseQueryParams(queryString)
         val token = params["token"].orEmpty()
-        if (token.isBlank() || token != expectedToken) return null
+        if (token.isBlank()) return null
+        val tokenValid = if (expectedToken != null) {
+            MessageDigest.isEqual(token.toByteArray(Charsets.UTF_8), expectedToken.toByteArray(Charsets.UTF_8))
+        } else {
+            consumeIssuedRecoveryToken(token)
+        }
+        if (!tokenValid) return null
 
         return when (actionHost) {
             "retry" -> {
@@ -994,19 +1069,25 @@ object DohWebTunnel {
         isIndonesian: Boolean,
         isDarkTheme: Boolean
     ): WebResourceResponse {
+        val pageToken = issueRecoveryToken()
         val html = buildRecoveryHtml(
             failedUrl = failedUrl,
             host = host,
             errorDetail = errorDetail,
             isIndonesian = isIndonesian,
-            isDarkTheme = isDarkTheme
+            isDarkTheme = isDarkTheme,
+            actionToken = pageToken
         )
         return WebResourceResponse(
             "text/html",
             "UTF-8",
             200,
             "OK",
-            mapOf("Cache-Control" to "no-store"),
+            mapOf(
+                "Cache-Control" to "no-store",
+                "X-Content-Type-Options" to "nosniff",
+                "Content-Security-Policy" to "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
+            ),
             html.byteInputStream(Charsets.UTF_8)
         )
     }
