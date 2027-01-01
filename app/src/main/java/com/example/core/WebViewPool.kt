@@ -1376,6 +1376,7 @@ class WebViewPool(
                         val notifJsState = currentNotificationJsState(tabId, canonicalOrigin)
                         view?.evaluateJavascript(FingerprintShield.buildNotificationBridgeScript(notifJsState), null)
                     }
+                    view?.evaluateJavascript(BLOB_DOWNLOAD_HOOK_JS, null)
                     if (view != null) {
                         injectMatchingExtensions(view, u, ExtensionRunAt.DOCUMENT_START)
                     }
@@ -1895,7 +1896,7 @@ class WebViewPool(
             val micDiag = callbacks.onDiagnoseMicrophone(
                 tabId = tabId,
                 originUrl = originInfo.origin,
-                ownBrowserHasActiveMic = tabId in activeMicGrantTabs
+                ownBrowserHasActiveMic = activeMicGrantTabs.isNotEmpty()
             )
             when (micDiag.status) {
                 MicrophoneDiagnosticStatus.INVALID_ORIGIN,
@@ -1993,6 +1994,10 @@ class WebViewPool(
             }
             runCatching { request.grant(approvedResources.toTypedArray()) }
                 .onFailure { runCatching { request.deny() } }
+            wv.evaluateJavascript(
+                "window.__rwRefreshPermStatuses && window.__rwRefreshPermStatuses();",
+                null
+            )
             return
         }
 
@@ -2430,73 +2435,8 @@ class WebViewPool(
         }
     }
 
-    private fun buildBlobFetchScript(blobUrl: String, token: String, maxBytes: Long): String {
-        val escapedUrl = org.json.JSONObject.quote(blobUrl)
-        val escapedToken = org.json.JSONObject.quote(token)
-        return """
-            (function() {
-                var bridge = window.__rwBlobBridge;
-                if (!bridge) return;
-                var url = $escapedUrl;
-                var token = $escapedToken;
-                var maxBytes = $maxBytes;
-                var chunkSize = 262144;
-                function streamBlob(blob) {
-                    if (!blob) { bridge.onError(token, "Blob unavailable"); return; }
-                    if (blob.size > maxBytes) { bridge.onError(token, "File exceeds 64 MB limit"); return; }
-                    bridge.onStart(token, blob.type || "application/octet-stream", blob.size || 0);
-                    var offset = 0;
-                    function next() {
-                        if (offset >= blob.size) { bridge.onFinish(token); return; }
-                        var end = Math.min(offset + chunkSize, blob.size);
-                        var slice = blob.slice(offset, end);
-                        var reader = new FileReader();
-                        reader.onloadend = function() {
-                            try {
-                                var res = reader.result || "";
-                                var idx = typeof res === "string" ? res.indexOf(",") : -1;
-                                if (idx < 0) { bridge.onError(token, "Read error"); return; }
-                                bridge.onChunk(token, res.substring(idx + 1));
-                                offset = end;
-                                next();
-                            } catch (e) {
-                                bridge.onError(token, String(e || "Chunk error"));
-                            }
-                        };
-                        reader.onerror = function() { bridge.onError(token, "FileReader error"); };
-                        reader.readAsDataURL(slice);
-                    }
-                    next();
-                }
-                function viaXhr() {
-                    try {
-                        var xhr = new XMLHttpRequest();
-                        xhr.open("GET", url, true);
-                        xhr.responseType = "blob";
-                        xhr.onload = function() {
-                            if (xhr.status === 0 || (xhr.status >= 200 && xhr.status < 300)) {
-                                streamBlob(xhr.response);
-                            } else {
-                                bridge.onError(token, "HTTP " + xhr.status);
-                            }
-                        };
-                        xhr.onerror = function() { bridge.onError(token, "XHR error"); };
-                        xhr.send();
-                    } catch (e) {
-                        bridge.onError(token, String(e || "XHR exception"));
-                    }
-                }
-                if (typeof fetch === "function") {
-                    fetch(url).then(function(r) {
-                        if (!r.ok) throw new Error("HTTP " + r.status);
-                        return r.blob();
-                    }).then(streamBlob).catch(function() { viaXhr(); });
-                } else {
-                    viaXhr();
-                }
-            })();
-        """.trimIndent()
-    }
+    private fun buildBlobFetchScript(blobUrl: String, token: String, maxBytes: Long): String =
+        Companion.buildBlobFetchScript(blobUrl, token, maxBytes)
 
     private fun currentNotificationJsState(tabId: Long, canonicalOrigin: String): String {
         if (canonicalOrigin.isBlank()) return "denied"
@@ -2627,7 +2567,7 @@ class WebViewPool(
                                 MicrophoneDiagnosticStatus.PRIVACY_CONTROLS_DISABLED.code
                             MicrophoneEnvironmentInspector.isMicrophoneBusyByOtherApp(
                                 context,
-                                ownBrowserHasActiveMic = handle.tabId in activeMicGrantTabs
+                                ownBrowserHasActiveMic = activeMicGrantTabs.isNotEmpty()
                             ) -> MicrophoneDiagnosticStatus.MIC_IN_USE.code
                             else -> null
                         }
@@ -3060,42 +3000,374 @@ class WebViewPool(
 
     companion object {
         /**
-         * Passive `<a download>` filename recorder: observes real clicks and programmatic
-         * `HTMLAnchorElement.prototype.click()` without calling preventDefault or modifying
-         * page behavior so sites like ChatGPT keep their exact file names (e.g. `skill-v1.2.md`).
+         * Passive `<a download>` + `URL.createObjectURL` / `revokeObjectURL` recorder:
+         * - Keeps a bounded JS reference to recently created `Blob`/`File` objects (max 24, <= 64 MB)
+         *   so `buildBlobFetchScript` can stream bytes directly without `fetch`/`XHR` even when the
+         *   site enforces strict `connect-src` CSP or calls `URL.revokeObjectURL()` synchronously.
+         * - Defers `URL.revokeObjectURL()` briefly for pinned/recent blobs and exposes
+         *   `__rwReleaseBlob(url)` so references are released immediately once download completes.
+         * - Never calls `preventDefault()` or alters page behavior.
          */
         const val BLOB_DOWNLOAD_HOOK_JS: String = """
             (function() {
                 try {
                     if (window.__rwBlobHooked) return;
                     window.__rwBlobHooked = true;
-                    function reportAnchor(el) {
-                        if (!el || !el.getAttribute) return;
-                        var bridge = window.__rwBlobBridge;
-                        if (!bridge || typeof bridge.recordDownloadName !== "function") return;
-                        var name = el.getAttribute("download") || el.download || "";
-                        var href = el.href || el.getAttribute("href") || "";
-                        if (name && href) {
-                            bridge.recordDownloadName(String(href), String(name));
+                    var MAX_CACHE_BYTES = 67108864;
+                    var RECENT_REVOKE_MAX_BYTES = 26214400;
+                    var MAX_ENTRIES = 24;
+                    var UNPINNED_TTL_MS = 60000;
+                    var PINNED_REVOKE_DELAY_MS = 30000;
+                    var RECENT_REVOKE_DELAY_MS = 12000;
+                    var cache = Object.create(null);
+                    var keys = [];
+                    var origRevokeMap = Object.create(null);
+
+                    function prune(now) {
+                        for (var i = keys.length - 1; i >= 0; i--) {
+                            var k = keys[i];
+                            var entry = cache[k];
+                            if (!entry) {
+                                keys.splice(i, 1);
+                                continue;
+                            }
+                            var age = now - (entry.pinned ? entry.pinnedAt : entry.createdAt);
+                            var maxAge = entry.pinned ? PINNED_REVOKE_DELAY_MS + 30000 : UNPINNED_TTL_MS;
+                            if (age > maxAge) {
+                                releaseUrl(k);
+                            }
+                        }
+                        while (keys.length > MAX_ENTRIES) {
+                            var evictIdx = -1;
+                            for (var j = 0; j < keys.length; j++) {
+                                if (!cache[keys[j]] || !cache[keys[j]].pinned) {
+                                    evictIdx = j;
+                                    break;
+                                }
+                            }
+                            if (evictIdx < 0) evictIdx = 0;
+                            releaseUrl(keys[evictIdx]);
                         }
                     }
+
+                    function releaseUrl(url) {
+                        if (!url) return false;
+                        var entry = cache[url];
+                        var existed = !!entry;
+                        if (entry && entry.revokeTimer) {
+                            try { clearTimeout(entry.revokeTimer); } catch (_) {}
+                            entry.revokeTimer = null;
+                        }
+                        delete cache[url];
+                        var idx = keys.indexOf(url);
+                        if (idx >= 0) keys.splice(idx, 1);
+                        if (entry && entry.deferredRevoke) {
+                            var fn = entry.origRevoke || origRevokeMap[url];
+                            delete origRevokeMap[url];
+                            if (typeof fn === "function") {
+                                try { fn(url); } catch (_) {}
+                            }
+                        }
+                        return existed;
+                    }
+
+                    function pinBlob(url) {
+                        if (!url || !/^blob:/i.test(url)) return null;
+                        var entry = cache[url];
+                        if (entry) {
+                            entry.pinned = true;
+                            entry.pinnedAt = Date.now();
+                            return entry;
+                        }
+                        return null;
+                    }
+
+                    function storeBlob(url, obj, origRevoke) {
+                        try {
+                            if (!url || !/^blob:/i.test(url) || typeof Blob === "undefined" || !(obj instanceof Blob)) return;
+                            if (typeof obj.size === "number" && obj.size > MAX_CACHE_BYTES) return;
+                            var now = Date.now();
+                            prune(now);
+                            var fileName = (typeof obj.name === "string" && obj.name) ? obj.name : "";
+                            cache[url] = {
+                                blob: obj,
+                                name: fileName,
+                                createdAt: now,
+                                pinned: false,
+                                pinnedAt: 0,
+                                deferredRevoke: false,
+                                revokeTimer: null,
+                                origRevoke: origRevoke
+                            };
+                            var idx = keys.indexOf(url);
+                            if (idx >= 0) keys.splice(idx, 1);
+                            keys.push(url);
+                        } catch (_) {}
+                    }
+
+                    function wrapUrlApi(api) {
+                        if (!api || typeof api.createObjectURL !== "function") return;
+                        var origCreate = api.createObjectURL.bind(api);
+                        var origRevoke = typeof api.revokeObjectURL === "function" ? api.revokeObjectURL.bind(api) : null;
+                        try {
+                            Object.defineProperty(api, "createObjectURL", {
+                                configurable: true,
+                                writable: true,
+                                value: function(obj) {
+                                    var url = origCreate(obj);
+                                    storeBlob(url, obj, origRevoke);
+                                    return url;
+                                }
+                            });
+                        } catch (_) {
+                            try {
+                                api.createObjectURL = function(obj) {
+                                    var url = origCreate(obj);
+                                    storeBlob(url, obj, origRevoke);
+                                    return url;
+                                };
+                            } catch (__) {}
+                        }
+                        if (origRevoke) {
+                            var wrappedRevoke = function(url) {
+                                try {
+                                    var key = String(url || "");
+                                    var entry = cache[key];
+                                    if (entry) {
+                                        var age = Date.now() - entry.createdAt;
+                                        var size = typeof entry.blob.size === "number" ? entry.blob.size : 0;
+                                        var keep = entry.pinned || (age < 10000 && size <= RECENT_REVOKE_MAX_BYTES);
+                                        if (keep) {
+                                            entry.deferredRevoke = true;
+                                            entry.origRevoke = origRevoke;
+                                            origRevokeMap[key] = origRevoke;
+                                            if (!entry.revokeTimer) {
+                                                var delay = entry.pinned ? PINNED_REVOKE_DELAY_MS : RECENT_REVOKE_DELAY_MS;
+                                                entry.revokeTimer = setTimeout(function() { releaseUrl(key); }, delay);
+                                            }
+                                            return;
+                                        }
+                                        releaseUrl(key);
+                                        return;
+                                    }
+                                } catch (_) {}
+                                return origRevoke(url);
+                            };
+                            try {
+                                Object.defineProperty(api, "revokeObjectURL", {
+                                    configurable: true,
+                                    writable: true,
+                                    value: wrappedRevoke
+                                });
+                            } catch (_) {
+                                try { api.revokeObjectURL = wrappedRevoke; } catch (__) {}
+                            }
+                        }
+                    }
+
+                    wrapUrlApi(window.URL);
+                    if (window.webkitURL && window.webkitURL !== window.URL) {
+                        wrapUrlApi(window.webkitURL);
+                    }
+
+                    window.__rwGetCapturedBlob = function(url) {
+                        try {
+                            var entry = cache[String(url || "")];
+                            return entry ? entry.blob : null;
+                        } catch (_) {
+                            return null;
+                        }
+                    };
+                    window.__rwReleaseBlob = function(url) {
+                        try { return releaseUrl(String(url || "")); } catch (_) { return false; }
+                    };
+
+                    function reportAnchor(el) {
+                        if (!el || !el.getAttribute) return;
+                        var href = el.href || el.getAttribute("href") || "";
+                        var hrefStr = href ? String(href) : "";
+                        var entry = /^blob:/i.test(hrefStr) ? pinBlob(hrefStr) : null;
+                        var bridge = window.__rwBlobBridge;
+                        if (!bridge || typeof bridge.recordDownloadName !== "function") return;
+                        var name = el.getAttribute("download") || el.download || (entry && entry.name) || "";
+                        if (name && hrefStr) {
+                            bridge.recordDownloadName(hrefStr, String(name));
+                        }
+                    }
+
                     document.addEventListener("click", function(ev) {
                         var t = ev && ev.target;
                         if (t && typeof t.closest === "function") {
-                            var a = t.closest("a[download]");
+                            var a = t.closest("a[download], a[href^='blob:']");
                             if (a) reportAnchor(a);
                         }
                     }, true);
-                    if (typeof HTMLAnchorElement !== "undefined" && HTMLAnchorElement.prototype && HTMLAnchorElement.prototype.click) {
-                        var origClick = HTMLAnchorElement.prototype.click;
-                        HTMLAnchorElement.prototype.click = function() {
-                            try { reportAnchor(this); } catch (_) {}
-                            return origClick.apply(this, arguments);
-                        };
+                    if (typeof HTMLAnchorElement !== "undefined" && HTMLAnchorElement.prototype) {
+                        if (HTMLAnchorElement.prototype.click) {
+                            var origClick = HTMLAnchorElement.prototype.click;
+                            HTMLAnchorElement.prototype.click = function() {
+                                try { reportAnchor(this); } catch (_) {}
+                                return origClick.apply(this, arguments);
+                            };
+                        }
+                        if (HTMLAnchorElement.prototype.dispatchEvent) {
+                            var origDispatch = HTMLAnchorElement.prototype.dispatchEvent;
+                            HTMLAnchorElement.prototype.dispatchEvent = function(ev) {
+                                try {
+                                    if (ev && ev.type === "click") reportAnchor(this);
+                                } catch (_) {}
+                                return origDispatch.apply(this, arguments);
+                            };
+                        }
                     }
                 } catch (_) {}
             })();
         """
+
+        fun buildBlobFetchScript(blobUrl: String, token: String, maxBytes: Long): String {
+            val escapedUrl = org.json.JSONObject.quote(blobUrl)
+            val escapedToken = org.json.JSONObject.quote(token)
+            return """
+                (function() {
+                    var bridge = window.__rwBlobBridge;
+                    if (!bridge) return;
+                    var url = $escapedUrl;
+                    var token = $escapedToken;
+                    var maxBytes = $maxBytes;
+                    var chunkSize = 262144;
+                    var done = false;
+
+                    function findCapturedBlob(win, targetUrl, depth) {
+                        if (!win || depth > 3) return null;
+                        try {
+                            if (typeof win.__rwGetCapturedBlob === "function") {
+                                var b = win.__rwGetCapturedBlob(targetUrl);
+                                if (b) return b;
+                            }
+                        } catch (_) {}
+                        try {
+                            var frames = win.frames;
+                            if (frames && frames.length) {
+                                for (var i = 0; i < frames.length; i++) {
+                                    var found = findCapturedBlob(frames[i], targetUrl, depth + 1);
+                                    if (found) return found;
+                                }
+                            }
+                        } catch (_) {}
+                        return null;
+                    }
+
+                    function releaseCapturedBlob(win, targetUrl, depth) {
+                        if (!win || depth > 3) return;
+                        try {
+                            if (typeof win.__rwReleaseBlob === "function") {
+                                win.__rwReleaseBlob(targetUrl);
+                            }
+                        } catch (_) {}
+                        try {
+                            var frames = win.frames;
+                            if (frames && frames.length) {
+                                for (var i = 0; i < frames.length; i++) {
+                                    releaseCapturedBlob(frames[i], targetUrl, depth + 1);
+                                }
+                            }
+                        } catch (_) {}
+                    }
+
+                    function fail(reason) {
+                        if (done) return;
+                        done = true;
+                        releaseCapturedBlob(window, url, 0);
+                        try { bridge.onError(token, String(reason || "Blob read failed")); } catch (_) {}
+                    }
+
+                    function finish() {
+                        if (done) return;
+                        done = true;
+                        releaseCapturedBlob(window, url, 0);
+                        try { bridge.onFinish(token); } catch (_) {}
+                    }
+
+                    function streamBlob(blob) {
+                        if (done) return;
+                        if (!blob) { fail("Blob unavailable"); return; }
+                        if (blob.size > maxBytes) { fail("File exceeds 64 MB limit"); return; }
+                        try {
+                            bridge.onStart(token, blob.type || "application/octet-stream", blob.size || 0);
+                        } catch (e) {
+                            fail(String(e || "Bridge start failed"));
+                            return;
+                        }
+                        var offset = 0;
+                        function next() {
+                            if (done) return;
+                            if (offset >= blob.size) { finish(); return; }
+                            var end = Math.min(offset + chunkSize, blob.size);
+                            var slice = blob.slice(offset, end);
+                            var reader = new FileReader();
+                            reader.onloadend = function() {
+                                if (done) return;
+                                try {
+                                    var res = reader.result || "";
+                                    var idx = typeof res === "string" ? res.indexOf(",") : -1;
+                                    if (idx < 0) { fail("Read error"); return; }
+                                    bridge.onChunk(token, res.substring(idx + 1));
+                                    offset = end;
+                                    next();
+                                } catch (e) {
+                                    fail(String(e || "Chunk error"));
+                                }
+                            };
+                            reader.onerror = function() { fail("FileReader error"); };
+                            reader.readAsDataURL(slice);
+                        }
+                        next();
+                    }
+
+                    function viaXhr(fetchReason) {
+                        if (done) return;
+                        try {
+                            var xhr = new XMLHttpRequest();
+                            xhr.open("GET", url, true);
+                            xhr.responseType = "blob";
+                            xhr.onload = function() {
+                                if (xhr.status === 0 || (xhr.status >= 200 && xhr.status < 300)) {
+                                    streamBlob(xhr.response);
+                                } else {
+                                    fail(fetchReason ? (fetchReason + "; HTTP " + xhr.status) : ("HTTP " + xhr.status));
+                                }
+                            };
+                            xhr.onerror = function() {
+                                var xhrMsg = "Blob revoked or blocked (status " + xhr.status + ")";
+                                fail(fetchReason ? (fetchReason + "; " + xhrMsg) : xhrMsg);
+                            };
+                            xhr.send();
+                        } catch (e) {
+                            var excMsg = String(e || "XHR exception");
+                            fail(fetchReason ? (fetchReason + "; " + excMsg) : excMsg);
+                        }
+                    }
+
+                    var cached = findCapturedBlob(window, url, 0);
+                    if (cached) {
+                        streamBlob(cached);
+                        return;
+                    }
+
+                    if (typeof fetch === "function") {
+                        fetch(url).then(function(r) {
+                            if (!r.ok) throw new Error("HTTP " + r.status);
+                            return r.blob();
+                        }).then(streamBlob).catch(function(err) {
+                            var reason = err && err.message ? ((err.name || "FetchError") + ": " + err.message) : String(err || "fetch failed");
+                            viaXhr(reason);
+                        });
+                    } else {
+                        viaXhr("");
+                    }
+                })();
+            """.trimIndent()
+        }
 
         fun filterApprovedMediaResources(
             requestedResources: List<String>,

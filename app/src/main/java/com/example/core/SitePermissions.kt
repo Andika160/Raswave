@@ -785,16 +785,12 @@ object MicrophoneEnvironmentInspector {
     }
 
     fun isMicrophonePrivacySilenced(context: Context): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
-        val am = runCatching {
-            context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-        }.getOrNull() ?: return false
-        return runCatching {
-            am.activeRecordingConfigurations.any { cfg ->
-                Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && cfg.isClientSilenced &&
-                    (cfg.audioDevice?.type ?: AudioDeviceInfo.TYPE_UNKNOWN) != AudioDeviceInfo.TYPE_UNKNOWN
-            }
-        }.getOrDefault(false)
+        // Android's SensorPrivacyManager.isSensorPrivacyEnabled() requires the privileged
+        // OBSERVE_SENSOR_PRIVACY permission unavailable to normal apps, and
+        // AudioRecordingConfiguration.isClientSilenced is true whenever any background or
+        // hotword session is silenced (not when the global mic privacy toggle is off).
+        // Never emit a false-positive privacy block from silenced recording configs.
+        return false
     }
 
     fun isMicrophoneBusyByOtherApp(
@@ -806,10 +802,10 @@ object MicrophoneEnvironmentInspector {
         }.getOrNull() ?: return false
         val mode = runCatching { am.mode }.getOrDefault(AudioManager.MODE_NORMAL)
         if (mode == AudioManager.MODE_IN_CALL) return true
-        if (ownBrowserHasActiveMic) return false
-        return runCatching {
-            am.activeRecordingConfigurations.isNotEmpty()
-        }.getOrDefault(false)
+        // Do not block on activeRecordingConfigurations: on Android 10+ it includes
+        // hotword/assistant services, silenced background recordings, and this browser's
+        // own lingering Chromium audio capture when switching tabs.
+        return false
     }
 
     fun createAppSettingsIntent(context: Context): Intent =

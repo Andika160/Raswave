@@ -19,6 +19,7 @@ import com.example.core.BrowserSettings
 import com.example.core.BrowserUiState
 import com.example.core.BrowserViewModel
 import com.example.core.MicrophoneDiagnosticStatus
+import com.example.core.MicrophoneEnvironmentInspector
 import com.example.core.PendingAndroidPermissionGrant
 import com.example.core.PendingWebPermissionPrompt
 import com.example.core.PermissionDiagnosticAlert
@@ -850,4 +851,25 @@ class SitePermissionsTest {
             assertNull(vm.uiState.value.permissionDiagnosticAlert)
         }
     }
+
+    @Test
+    fun `manifest declares modify audio settings and environment inspector avoids false positives`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val pm = context.packageManager
+        val pkgInfo = pm.getPackageInfo(context.packageName, android.content.pm.PackageManager.GET_PERMISSIONS)
+        val perms = pkgInfo.requestedPermissions?.toSet().orEmpty()
+        assertTrue(perms.contains(Manifest.permission.RECORD_AUDIO))
+        assertTrue(perms.contains(Manifest.permission.MODIFY_AUDIO_SETTINGS))
+
+        assertFalse(MicrophoneEnvironmentInspector.isMicrophonePrivacySilenced(context))
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
+        am.mode = android.media.AudioManager.MODE_NORMAL
+        assertFalse(MicrophoneEnvironmentInspector.isMicrophoneBusyByOtherApp(context, ownBrowserHasActiveMic = false))
+        am.mode = android.media.AudioManager.MODE_IN_COMMUNICATION
+        assertFalse(MicrophoneEnvironmentInspector.isMicrophoneBusyByOtherApp(context, ownBrowserHasActiveMic = false))
+        am.mode = android.media.AudioManager.MODE_IN_CALL
+        assertTrue(MicrophoneEnvironmentInspector.isMicrophoneBusyByOtherApp(context, ownBrowserHasActiveMic = false))
+        am.mode = android.media.AudioManager.MODE_NORMAL
+    }
 }
+

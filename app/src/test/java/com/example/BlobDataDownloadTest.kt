@@ -92,13 +92,35 @@ class BlobDataDownloadTest {
     }
 
     @Test
-    fun `passive blob download hook observes anchor download without blocking site handlers`() {
+    fun `passive blob download hook caches blobs safely without blocking site handlers`() {
         val js = WebViewPool.BLOB_DOWNLOAD_HOOK_JS
         assertTrue(js.contains("__rwBlobBridge"))
         assertTrue(js.contains("recordDownloadName"))
         assertTrue(js.contains("a[download]"))
         assertTrue(js.contains("HTMLAnchorElement.prototype.click"))
+        assertTrue(js.contains("HTMLAnchorElement.prototype.dispatchEvent"))
+        assertTrue(js.contains("createObjectURL"))
+        assertTrue(js.contains("revokeObjectURL"))
+        assertTrue(js.contains("__rwGetCapturedBlob"))
+        assertTrue(js.contains("__rwReleaseBlob"))
         assertFalse(js.contains("preventDefault"))
         assertNull(PendingDownloadPrompt("blob:https://chatgpt.com/1", "skill-v1.2.md", null, "text/markdown", 10L).stagedFilePath)
     }
+
+    @Test
+    fun `blob fetch script streams cached blob first and reports detailed fallback errors`() {
+        val blobUrl = "blob:https://chatgpt.com/550e8400-e29b-41d4-a716-446655440000"
+        val script = WebViewPool.buildBlobFetchScript(blobUrl, "tok-1", AppDownloadManager.MAX_BLOB_DOWNLOAD_BYTES)
+        assertTrue(script.contains("findCapturedBlob"))
+        assertTrue(script.contains("win.frames"))
+        assertTrue(script.contains("releaseCapturedBlob"))
+        assertTrue(script.contains("FileReader"))
+        assertTrue(script.contains("readAsDataURL"))
+        assertTrue(script.contains("Blob revoked or blocked"))
+        assertTrue(script.contains("var done = false;"))
+        // Ensure direct cached blob lookup runs before fetch/XHR fallback.
+        assertTrue(script.indexOf("findCapturedBlob(window, url, 0)") < script.indexOf("fetch(url)"))
+        assertFalse(script.contains("\"XHR error\""))
+    }
 }
+

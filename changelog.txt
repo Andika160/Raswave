@@ -1,3 +1,10 @@
+## Raswave v1.25.15
+
+### Perbaikan
+- Memperbaiki error **"Download failed (XHR error)"** saat mengunduh file `blob:` dari situs seperti ChatGPT (`skill-v1.2.md`) dan Muse AI dengan menangkap referensi `Blob`/`File` langsung dari `URL.createObjectURL` (cache terbatas, maks 24 entri / 64 MB), menunda sementara `URL.revokeObjectURL` hingga pembacaan selesai, mendukung `dispatchEvent('click')`, serta membaca `Blob` di *iframe* same-origin tanpa terhalang CSP `connect-src` atau pencabutan URL dini.
+- Memperbaiki pelaporan error *blob* agar menampilkan penyebab sebenarnya dari `fetch`/`XHR` dan langsung melepas referensi memori setelah unduhan selesai atau gagal.
+- Memperbaiki akses mikrofon WebView pada situs HTTPS (ChatGPT, Claude, Muse AI) dengan menambahkan izin `MODIFY_AUDIO_SETTINGS` di manifest, menghapus blokir positif palsu dari `activeRecordingConfigurations`/`isClientSilenced`, dan melacak status mikrofon aktif lintas tab agar tidak dianggap dipakai aplikasi lain (tetap memblokir hanya saat panggilan telepon `MODE_IN_CALL` aktif).
+
 ## Raswave v1.25.14
 
 ### Perbaikan & Peningkatan
